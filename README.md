@@ -353,6 +353,8 @@ same licence (CC BY-NC-SA 4.0, non-commercial):
 - **Who is in the lobby, and where they are,** in `Multi/status.ini` for LinkoArts' F10 (its Party list): a
   `[player]` section each, `state` = `playing` (packets come), `lost` (none for 3 s), `connecting` (in the lobby,
   still loading) or `left` (in the last minute), and `me` = this player's name.
+- **A public lobby can be shared through MurCHAT:** with no code, `Multi/status.ini` also has its `room`
+  and `node_id`, which LinkoArts Launcher turns into an invite friends can join.
 - **The status line's key is a setting**, `hud_key` (F8 by default): a LinkoArts build uses F8
   for its car camera, and its launcher sets F3.
 

@@ -127,6 +127,15 @@ impl Live {
             one_line(&status.note),
         );
         let mut text = text;
+        // LinkoArts: a public lobby has no code; its room and node let LinkoArts Launcher
+        // invite friends into it through MurCHAT.
+        if status.connected && status.code.is_empty() && !status.room.is_empty() {
+            text.push_str(&format!(
+                "room={}\nnode_id={}\n",
+                one_line(&status.room),
+                one_line(&status.node_id)
+            ));
+        }
         if status.connected {
             text.push_str(&format!("me={}\n", one_line(&status.name)));
             for (name, state) in members(&status.name, &status.players, ages, left) {
@@ -249,6 +258,18 @@ mod tests {
         assert!(text.contains("role=host\n"));
         assert!(text.contains("node=ROCKNITE EU-FR 1\n"));
         assert!(text.contains("code=ABC234\n"));
+        assert!(!text.contains("room="));
+        // A public lobby (no code): its room and node, for LinkoArts Launcher's invites.
+        let public = Status {
+            code: String::new(),
+            room: "public::abc".into(),
+            node_id: "rs-eu-fr-one".into(),
+            ..connected.clone()
+        };
+        live.publish(&public, 2);
+        let text = std::fs::read_to_string(&status).unwrap();
+        assert!(text.contains("room=public::abc\nnode_id=rs-eu-fr-one\n"));
+        live.publish(&connected, 2);
         assert!(text.contains("players=2\n"));
         assert!(text.contains("ping=48\n"));
         assert!(text.contains("note=Multi: lobby ABC234 second line\n"));
