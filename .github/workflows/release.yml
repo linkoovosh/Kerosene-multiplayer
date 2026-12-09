@@ -1,0 +1,70 @@
+name: Release (LinkoArts)
+
+# LinkoArts' version of Kerosene Multi (by Satanas1275, CC BY-NC-SA 4.0, non-commercial): a tag
+# v<author's version>-linkoarts.<n> on the `linkoarts` branch builds Multi.asi on GitHub (on nobody's
+# own PC) and publishes it as a release, for LinkoArts Launcher's Mods tab. Free, like the original.
+
+on:
+  push:
+    tags: ["v*-linkoarts.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+      - name: Test
+        run: cargo test --release --locked --lib
+      - name: Build the mod
+        run: cargo build --release --locked --lib
+      - name: Pack
+        id: pack
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "v0-linkoarts.dev" }
+          $version = $tag.TrimStart('v')
+          $stage = Join-Path $PWD 'out\kerosene-multi'
+          New-Item -ItemType Directory -Force "$stage\mods\Multi" | Out-Null
+          Copy-Item target\release\kerosene_multi.dll "$stage\mods\Multi.asi"
+          Copy-Item settings.example.ini "$stage\mods\Multi\settings.ini"
+          Copy-Item LICENSE "$stage\LICENSE"
+          Copy-Item README.md "$stage\README.md"
+          $hash = (Get-FileHash "$stage\mods\Multi.asi" -Algorithm SHA256).Hash.ToLower()
+          $text = "Kerosene Multi by Satanas1275 (https://github.com/Satanas1275/Kerosene-multiplayer), LinkoArts' version $version`r`n" +
+                  "Built by GitHub Actions from https://github.com/$env:GITHUB_REPOSITORY at commit $env:GITHUB_SHA`r`n" +
+                  "Licence: CC BY-NC-SA 4.0 (LICENSE) - non-commercial; LinkoArts' changes are listed in README.md`r`n" +
+                  "mods\Multi.asi SHA-256 $hash`r`n" +
+                  "Needs Kerosene's ViceHook.dll in the same mods folder. Talks to the ROCKNITE relay nodes while it is on.`r`n"
+          [IO.File]::WriteAllText("$stage\SOURCE.txt", $text, (New-Object Text.UTF8Encoding($false)))
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = Join-Path $PWD "out\kerosene-multi-$version.zip"
+          [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)
+          $short = $env:GITHUB_SHA.Substring(0, 9)
+          $body = "**Kerosene Multi by [Satanas1275](https://github.com/Satanas1275/Kerosene-multiplayer)**, LinkoArts' version $version, built by GitHub Actions from [$short](https://github.com/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA). CC BY-NC-SA 4.0: free, non-commercial.`n`n" +
+                  "LinkoArts' changes (see README, ""LinkoArts' changes""): Kerosene spawns reach the lobby, other players look as in their own game, walking puppets walk, who is in the lobby and their state for LinkoArts' F10 Party list, the status line's key is a setting.`n`n" +
+                  "For LinkoArts Launcher's Mods tab, which installs it with Kerosene (it needs Kerosene's ViceHook.dll). Off until it is switched on; while on it talks to the ROCKNITE relay nodes.`n`n" +
+                  "``mods\Multi.asi`` SHA-256 ``$hash``"
+          [IO.File]::WriteAllText((Join-Path $PWD 'out\release-body.md'), $body, (New-Object Text.UTF8Encoding($false)))
+          "tag=$tag" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+          "zip=$zip" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kerosene-multi
+          path: out/*.zip
+          if-no-files-found: error
+      - name: Publish
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.pack.outputs.tag }}" "${{ steps.pack.outputs.zip }}" --title "Kerosene Multi ${{ steps.pack.outputs.tag }} (LinkoArts)" --notes-file out/release-body.md --repo "$env:GITHUB_REPOSITORY"

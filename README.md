@@ -1,5 +1,9 @@
 # Kerosene Multi
 
+> **This is LinkoArts' version** of [Satanas1275's Kerosene Multi](https://github.com/Satanas1275/Kerosene-multiplayer)
+> (branch `linkoarts`; CC BY-NC-SA 4.0, free, non-commercial). What LinkoArts changed is at the end:
+> [LinkoArts' changes](#linkoarts-changes). Everything else is the author's.
+
 Co-op for America on ViceHook: the players of a lobby see each other in free roam.
 Built as `Multi.asi`, installed beside `ViceHook.dll`.
 
@@ -352,7 +356,9 @@ same licence (CC BY-NC-SA 4.0, non-commercial):
 - **The status line's key is a setting**, `hud_key` (F8 by default): a LinkoArts build uses F8
   for its car camera, and its launcher sets F3.
 
-Not tried in the game yet: built and its tests run on Windows.
+Tried by LinkoArts' author with LinkoArts build 0.39 and LinkoArts Launcher 0.6.5 before the first
+release; its tests run on Windows. Releases (`v<author's version>-linkoarts.<n>`) are built by GitHub
+Actions from this branch ([`.github/workflows/release.yml`](.github/workflows/release.yml)), free.
 
 ## Licence
 
