@@ -29,6 +29,8 @@ pub struct Local {
     pub vehicle: Option<Ride>,
     /// The gun in this player's hands, and whether it is firing.
     pub gun: Gun,
+    /// The model the player's ped is (`0`: unknown).
+    pub model: u64,
 }
 
 /// Another player, as their packets describe them.
@@ -44,6 +46,8 @@ pub struct Peer {
     pub vehicle: Option<Ride>,
     /// The gun this peer has in hand, as their own game read it.
     pub gun: Gun,
+    /// The model their ped is, when their mod says (`0`: draw `ped_model`).
+    pub model: u64,
 }
 
 /// What the HUD says, and what `multiprobe` prints.
@@ -132,6 +136,11 @@ pub struct Shared {
     fired: Mutex<Vec<Shot>>,
     /// Rounds the other players fired, waiting for the fiber to fire them here.
     shots: Mutex<Vec<(String, Shot)>>,
+    /// LinkoArts: the peds and vehicles this player's mods made (Kerosene's spawn event), for
+    /// the net thread to send whatever this player's role; `None` until there was one.
+    local_spawns: Mutex<Option<Vec<Seen>>>,
+    /// What each other player's mods made, and when it arrived.
+    spawns: Mutex<HashMap<String, (Vec<Seen>, Instant)>>,
 }
 
 /// The public lobby list, and what went wrong fetching it.
@@ -156,6 +165,8 @@ impl Shared {
             world: Mutex::new(None),
             local_remotes: Mutex::new(None),
             remotes: Mutex::new(None),
+            local_spawns: Mutex::new(None),
+            spawns: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             status: Mutex::new(Status::default()),
             commands: Mutex::new(Vec::new()),
@@ -335,12 +346,46 @@ impl Shared {
         if let Ok(mut peers) = self.peers.lock() {
             peers.remove(uid);
         }
+        if let Ok(mut spawns) = self.spawns.lock() {
+            spawns.remove(uid);
+        }
     }
 
     pub fn clear_peers(&self) {
         if let Ok(mut peers) = self.peers.lock() {
             peers.clear();
         }
+        if let Ok(mut spawns) = self.spawns.lock() {
+            spawns.clear();
+        }
+    }
+
+    /// What this player's own mods made, as the fiber last read it.
+    pub fn set_local_spawns(&self, list: Option<Vec<Seen>>) {
+        if let Ok(mut slot) = self.local_spawns.lock() {
+            *slot = list;
+        }
+    }
+
+    pub fn local_spawns(&self) -> Option<Vec<Seen>> {
+        self.local_spawns.lock().ok().and_then(|l| l.clone())
+    }
+
+    /// What another player's mods made, as their last packet said.
+    pub fn set_peer_spawns(&self, uid: &str, list: Vec<Seen>) {
+        if let Ok(mut spawns) = self.spawns.lock() {
+            spawns.insert(uid.to_string(), (list, Instant::now()));
+        }
+    }
+
+    /// Every other player's spawns while fresh, by player.
+    pub fn peer_spawns(&self) -> Vec<(String, Vec<Seen>)> {
+        let Ok(spawns) = self.spawns.lock() else { return Vec::new() };
+        spawns
+            .iter()
+            .filter(|(_, (_, at))| at.elapsed() <= REMOTES_ALIVE)
+            .map(|(uid, (list, _))| (uid.clone(), list.clone()))
+            .collect()
     }
 
     pub fn peers(&self) -> Vec<(String, Peer)> {
@@ -379,6 +424,7 @@ mod tests {
             seen: Instant::now(),
             vehicle: None,
             gun: Gun::default(),
+            model: 0,
         }
     }
 
@@ -482,6 +528,21 @@ mod tests {
     }
 
     #[test]
+    fn a_players_spawns_are_kept_by_player_and_go_with_them() {
+        let s = Shared::new();
+        assert!(s.peer_spawns().is_empty());
+        s.set_peer_spawns("a", vec![Seen::vehicle(7, [1.0; 3], 0.0)]);
+        s.set_peer_spawns("b", vec![Seen::ped(8, [2.0; 3], 0.0)]);
+        assert_eq!(s.peer_spawns().len(), 2);
+        s.drop_peer("a");
+        let left = s.peer_spawns();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].0, "b");
+        s.clear_peers();
+        assert!(s.peer_spawns().is_empty());
+    }
+
+    #[test]
     fn the_local_state_is_the_last_one_written() {
         let s = Shared::new();
         assert!(s.local().is_none());
@@ -493,6 +554,7 @@ mod tests {
             at: Instant::now(),
             vehicle: None,
             gun: Gun::default(),
+            model: 0,
         }));
         assert_eq!(s.local().unwrap().p, [1.0, 2.0, 3.0]);
         s.set_local(None);

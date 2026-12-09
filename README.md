@@ -327,6 +327,28 @@ target/x86_64-pc-windows-msvc/release/multiprobe.exe --create --seconds 30
 - A play run inside an isolated network namespace cannot reach the nodes; run it
   on the real network.
 
+## LinkoArts' changes
+
+This branch (`linkoarts`) is Satanas1275's Kerosene Multi with changes by LinkoArts, under the
+same licence (CC BY-NC-SA 4.0, non-commercial):
+
+- **What a player spawns from Kerosene's menu reaches the lobby.** `Multi.asi` is also a Kerosene
+  addon ([`src/addon.rs`](src/addon.rs), addon API 1.1, Kerosene 0.10.0 and later) and hears
+  `KEROSENE_EVENT_ENTITY_SPAWNED`. A client sends the peds and vehicles Kerosene made for it that
+  still exist (16 nearest within 400 m) on a packet of its own, `{"t":"o","o":[...]}`, as often as
+  the street (`ent_hz`); every other player draws them as puppets, one set per player, the way a
+  client draws the host's street, and the host leaves them out of its street. The host's own
+  spawns already go in its street, so it sends none: a lobby with the author's version still sees
+  them as before, and that version ignores the new packet.
+- **The other players look as they do in their own game.** The state packet carries the model of
+  the player's ped (`"pm"`); the puppet is made of it (on foot) and falls back to `ped_model`
+  when this game will not make it within ten seconds.
+- **A walking player's puppet walks.** Its pace is measured between two packets instead of one
+  frame (a packet's step over one frame read as a run, so the puppet ran and walked by turns), and
+  it is sent 0.35 s of its pace ahead of the packet, so it does not stop on each one.
+
+Not tried in the game yet: built and its tests run on Windows.
+
 ## Licence
 
 The mod's own code is under the Creative Commons

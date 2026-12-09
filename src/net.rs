@@ -478,6 +478,7 @@ fn relay(
                 // same gun in the puppet's: a player carrying a rifle reads as
                 // one from across the street, not as a man with empty hands.
                 packet = packet.with_gun(local.gun);
+                packet = packet.with_model(local.model);
                 // The host's game owns the clock, the weather and the police;
                 // the other clients copy them (see `game::follow`).
                 if role == HOST
@@ -512,6 +513,18 @@ fn relay(
                     json!({
                         "lobby_id": lobby_id,
                         "data": { "t": "e", "r": HOST, "e": list },
+                    }),
+                ))?;
+            }
+            // LinkoArts: what this player's mods made, whatever its role, on a packet of its
+            // own (`t` = "o"): a client's spawns are not in the host's street, and a mod
+            // without this ignores the packet.
+            if let Some(list) = shared.local_spawns() {
+                ws.send_text(&proto::envelope(
+                    "relay",
+                    json!({
+                        "lobby_id": lobby_id,
+                        "data": { "t": "o", "o": list },
                     }),
                 ))?;
             }
@@ -746,6 +759,15 @@ fn handle(
                 }
                 return Ok(false);
             }
+            // Another player's own spawns (`t` = "o"), from whoever sent them.
+            if data.get("t").and_then(Value::as_str) == Some("o") {
+                if let Some(list) = data.get("o")
+                    && let Ok(list) = serde_json::from_value::<Vec<Seen>>(list.clone())
+                {
+                    shared.set_peer_spawns(&from, list);
+                }
+                return Ok(false);
+            }
             // The host's neighbourhood is its own packet kind (`t` = "e").
             if data.get("t").and_then(Value::as_str) == Some("e") {
                 let host = data.get("r").and_then(Value::as_str) == Some(HOST);
@@ -782,6 +804,7 @@ fn handle(
                     seen: Instant::now(),
                     vehicle: state.v,
                     gun: state.g.unwrap_or_else(Gun::default),
+                    model: state.pm,
                 },
             );
             Ok(false)
@@ -1114,5 +1137,31 @@ mod tests {
         );
         handle(&shared, &client, &mut players, &mut ping, &log).unwrap();
         assert!(shared.remotes().is_none());
+    }
+
+    #[test]
+    fn any_players_spawns_are_taken_and_kept_by_player() {
+        let shared = Shared::new();
+        let mut players = Vec::new();
+        let mut ping = 0;
+        let log: Log = Arc::new(|_| {});
+        let client = relay_of(
+            "anon_client",
+            r#"{"t":"o","o":[{"m":77,"p":[4,5,6],"h":1.0,"k":1}]}"#,
+        );
+        handle(&shared, &client, &mut players, &mut ping, &log).unwrap();
+        let all = shared.peer_spawns();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0, "anon_client");
+        assert_eq!(all[0].1[0].m, 77);
+        // Not a player's state: nobody is drawn for it.
+        assert!(shared.peers().is_empty());
+        // A state with the player's model carries it to the peer.
+        let state = relay_of(
+            "anon_client",
+            r#"{"t":"s","n":"Ann","p":[0,0,0],"h":0,"hp":200,"a":true,"pm":1234}"#,
+        );
+        handle(&shared, &state, &mut players, &mut ping, &log).unwrap();
+        assert_eq!(shared.peers()[0].1.model, 1234);
     }
 }

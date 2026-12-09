@@ -1716,7 +1716,21 @@ struct Puppet {
     to_h: f32,
     seen_at: Instant,
     vel: [f32; 3],
+    /// LinkoArts: the model the ped was made of, and a model of the player's that this game
+    /// would not make (drawn with `ped_model` instead).
+    model: u64,
+    refused: u64,
+    /// The walking pace from two packets apart: where the last one put the player, when it
+    /// came, and the speed (m/s) and the way it says the player is going.
+    pace_p: [f32; 3],
+    pace_at: Instant,
+    pace: f32,
+    pace_v: [f32; 3],
 }
+
+/// How far ahead of the last packet a walking player's puppet is sent, in seconds of its pace:
+/// aimed at the packet itself, it reached it, stopped and set off again on the next one.
+const WALK_LEAD: f32 = 0.35;
 
 /// A puppet drawn for one of the host's own peds or vehicles: what it looked
 /// like in the last packet, and where it is drawn.
@@ -1832,16 +1846,42 @@ impl Neighbourhood {
         dt: f32,
         now: Instant,
     ) {
+        let list = shared.remotes();
+        unsafe { self.follow_list(hook, spawner, cfg, list, !cfg.local_population, dt, now) };
+    }
+
+    /// The puppets this copy has drawn: the peds, the cars and their drivers.
+    fn made(&self) -> Vec<Entity> {
+        self.puppets
+            .values()
+            .flat_map(|r| [r.entity, r.driver.unwrap_or_default()])
+            .filter(Entity::valid)
+            .collect()
+    }
+
+    /// Draws `list` (a world's entities, or `None` while nothing came) as puppets; `quiet`
+    /// holds this game's own pedestrians and traffic at zero while a list is coming in.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn follow_list(
+        &mut self,
+        hook: &Hook,
+        spawner: &mut create::Spawner,
+        cfg: &Config,
+        list: Option<Vec<entities::Seen>>,
+        quiet: bool,
+        dt: f32,
+        now: Instant,
+    ) {
         if !cfg.entities {
             return;
         }
         // The client's own city goes quiet only while the host's world is
         // actually coming in: alone, or with the host gone, it is its own again.
         let hearing = self.heard.map(|at| now.duration_since(at) < HEARD_EVERY).unwrap_or(false);
-        if !cfg.local_population && hearing {
+        if quiet && hearing {
             unsafe { quiet_city(hook) };
         }
-        match shared.remotes() {
+        match list {
             Some(list) => {
                 self.heard = Some(now);
                 for change in self.tracker.step(&list) {
@@ -1985,6 +2025,110 @@ impl Neighbourhood {
                 };
             }
         }
+    }
+}
+
+// ---- LinkoArts: what the players' mods spawned ------------------------------
+//
+// The host's street reaches the clients, but what a client spawns from Kerosene's menu (a car,
+// a crowd, bodyguards) stayed in the client's own game: the host's street does not have it, and
+// a client sends no street. Kerosene tells this mod each ped and vehicle it creates
+// (`crate::addon`); a client sends those that still exist on a packet of its own (`t` = "o"),
+// and every other player draws them as puppets, one copy per player, the way a client draws the
+// host's street. The host's own spawns already go in its street, so it sends none of these: a
+// lobby with the author's version still sees the host's spawns as before.
+
+/// The most own spawns one packet carries, nearest first.
+const MAX_OWN_SPAWNS: usize = 16;
+/// How far from the player an own spawn is still sent.
+const OWN_SPAWN_RADIUS: f32 = 400.0;
+
+struct Spawns {
+    /// The puppets drawn for each other player's spawns, by player.
+    crowds: HashMap<String, Neighbourhood>,
+    next_read: Instant,
+    /// What the log last said of Kerosene's spawn events.
+    said: Option<bool>,
+}
+
+impl Spawns {
+    fn new() -> Spawns {
+        Spawns { crowds: HashMap::new(), next_read: Instant::now(), said: None }
+    }
+
+    /// This player's own spawns that still exist, for the others when this player is a client.
+    /// Returns them all (with whether each is a vehicle), for the host's street to leave out
+    /// nothing it did before.
+    unsafe fn publish(&mut self, hook: &Hook, shared: &Shared, ped: Entity, cfg: &Config, now: Instant) {
+        let took = crate::addon::subscribed();
+        if took.is_some() && took != self.said {
+            self.said = took;
+            log_line(
+                hook,
+                if took == Some(true) {
+                    "spawns: Kerosene tells this mod what it spawns; a client sends them to the lobby"
+                } else {
+                    "spawns: this Kerosene has no spawn events (0.10 or newer has them); spawns stay local"
+                },
+            );
+        }
+        crate::addon::keep(|s| unsafe { exists(hook, Entity { a: s.entity[0], b: s.entity[1] }) });
+        if !cfg.entities || now < self.next_read {
+            return;
+        }
+        self.next_read = now + Duration::from_millis(1000 / cfg.ent_hz.clamp(1, 10) as u64);
+        let mine = crate::addon::spawned();
+        if shared.status().role == "host" || !ped.valid() || (mine.is_empty() && shared.local_spawns().is_none()) {
+            shared.set_local_spawns(None);
+            return;
+        }
+        let here = unsafe { coords(hook, ped) };
+        let own_car = unsafe { vehicle_in(hook, ped) };
+        let mut list: Vec<entities::Seen> = Vec::new();
+        for s in &mine {
+            let e = Entity { a: s.entity[0], b: s.entity[1] };
+            // The car the player sits in crosses over as the player's ride; a spawned ped in a
+            // car is drawn by the car, which brings a driver of its own.
+            if Some(e) == own_car || (!s.vehicle && unsafe { riding(hook, e) }) {
+                continue;
+            }
+            let seen = unsafe { seen_of(hook, e) };
+            if seen.m != 0 && apart(here, seen.p) <= OWN_SPAWN_RADIUS {
+                list.push(seen);
+            }
+        }
+        list.sort_by(|a, b| apart(here, a.p).total_cmp(&apart(here, b.p)));
+        list.truncate(MAX_OWN_SPAWNS);
+        shared.set_local_spawns(Some(list));
+    }
+
+    /// The other players' spawns, drawn here.
+    unsafe fn follow(
+        &mut self,
+        hook: &Hook,
+        spawner: &mut create::Spawner,
+        shared: &Shared,
+        cfg: &Config,
+        dt: f32,
+        now: Instant,
+    ) {
+        let fresh = shared.peer_spawns();
+        for (uid, list) in &fresh {
+            let crowd = self.crowds.entry(uid.clone()).or_insert_with(Neighbourhood::new);
+            unsafe { crowd.follow_list(hook, spawner, cfg, Some(list.clone()), false, dt, now) };
+        }
+        for (uid, crowd) in self.crowds.iter_mut() {
+            if !fresh.iter().any(|(u, _)| u == uid) {
+                // Gone quiet: the puppets stay a moment, then go (as the host's street does).
+                unsafe { crowd.follow_list(hook, spawner, cfg, None, false, dt, now) };
+            }
+        }
+        self.crowds.retain(|_, crowd| crowd.heard.is_some() || !crowd.puppets.is_empty());
+    }
+
+    /// Every puppet drawn for the other players' spawns.
+    fn made(&self) -> Vec<Entity> {
+        self.crowds.values().flat_map(Neighbourhood::made).collect()
     }
 }
 
@@ -2200,6 +2344,7 @@ unsafe extern "system" fn script_main() {
     let mut puppets: HashMap<String, Puppet> = HashMap::new();
     let mut applied = Applied::new();
     let mut neighbourhood = Neighbourhood::new();
+    let mut spawns = Spawns::new();
     let mut combat = Gunplay::new();
     let mut last = Instant::now();
     loop {
@@ -2216,6 +2361,7 @@ unsafe extern "system" fn script_main() {
                 &mut puppets,
                 &mut applied,
                 &mut neighbourhood,
+                &mut spawns,
                 &mut combat,
                 dt,
                 now,
@@ -2235,6 +2381,7 @@ unsafe fn tick(
     puppets: &mut HashMap<String, Puppet>,
     applied: &mut Applied,
     neighbourhood: &mut Neighbourhood,
+    spawns: &mut Spawns,
     combat: &mut Gunplay,
     dt: f32,
     now: Instant,
@@ -2259,6 +2406,7 @@ unsafe fn tick(
             at: now,
             vehicle,
             gun,
+            model: unsafe { cell(hook, id::GET_ENTITY_MODEL, &ped.cells()) },
         }));
         // What this game has: the host sends it, the clients copy it.
         shared.set_local_world(Some(unsafe { world_of(hook, ped) }));
@@ -2272,14 +2420,19 @@ unsafe fn tick(
         unsafe { combat.fire(hook, shared, ped, gun, now) };
     }
     // The puppets this mod drew are ours, not the world's to read back.
-    let made: Vec<Entity> = puppets
+    // So are the copies of the other players' spawns.
+    let mut made: Vec<Entity> = puppets
         .values()
         .flat_map(|puppet| [puppet.entity, puppet.ride.unwrap_or_default()])
         .collect();
+    made.extend(spawns.made());
     // The world's peds and vehicles: ours out when we are the host, the host's
     // in when we are a client.
     unsafe { neighbourhood.publish(hook, shared, ped, cfg, now, &made) };
     unsafe { neighbourhood.follow(hook, spawner, shared, cfg, dt, now) };
+    // What the players' mods spawned: ours out when we are a client, the others' in.
+    unsafe { spawns.publish(hook, shared, ped, cfg, now) };
+    unsafe { spawns.follow(hook, spawner, shared, cfg, dt, now) };
 
     if let Some(note) = unsafe { models.poll(hook, now) } {
         log_line(hook, &note);
@@ -2302,12 +2455,38 @@ unsafe fn tick(
             to_h: peer.h,
             seen_at: now,
             vel: [0.0; 3],
+            model: 0,
+            refused: 0,
+            pace_p: peer.p,
+            pace_at: peer.seen,
+            pace: 0.0,
+            pace_v: [0.0; 3],
         });
+        // The look the player has: their own model, when their mod says it and this game makes
+        // it; on foot only (a ped is not swapped out of a car it sits in).
+        let wanted = if peer.model != 0 && peer.model != puppet.refused { peer.model } else { models.key() };
+        if puppet.entity.valid() && puppet.model != 0 && puppet.model != wanted && peer.vehicle.is_none() {
+            unsafe { delete(hook, puppet.entity) };
+            puppet.entity = Entity::default();
+            puppet.gun = 0;
+            puppet.retry = now;
+        }
         if !puppet.entity.valid() {
-            if ready && now >= puppet.retry {
+            let own_look = wanted != models.key();
+            let streamed = if own_look {
+                unsafe { neighbourhood.stream.ready(hook, wanted, now) }
+            } else {
+                ready
+            };
+            if own_look && !streamed && now >= puppet.retry + Duration::from_secs(10) {
+                // Ten seconds and the player's model is not in memory: draw the usual one.
+                puppet.refused = wanted;
+            }
+            if streamed && now >= puppet.retry {
                 puppet.retry = now + Duration::from_secs(3);
-                match spawner.ped(hook, models.key(), peer.p, peer.h) {
+                match spawner.ped(hook, wanted, peer.p, peer.h) {
                     Ok(entity) => {
+                        puppet.model = wanted;
                         unsafe {
                             show_ped(hook, entity);
                             give_body(hook, entity);
@@ -2331,7 +2510,9 @@ unsafe fn tick(
                     }
                     Err(why) => {
                         spawn_note(hook, &format!("ped for {}: {why}", peer.name));
-                        if let Some(note) = models.refused(now) {
+                        if own_look {
+                            puppet.refused = wanted;
+                        } else if let Some(note) = models.refused(now) {
                             log_line(hook, &note);
                         }
                     }
@@ -2377,12 +2558,40 @@ unsafe fn tick(
         if cfg.peds_walk {
             // A remote player walks too: tasking the puppet is what gives it a
             // gait instead of a shape sliding across the pavement.
-            let speed = (apart(puppet.p, peer.p) / dt.max(1.0e-3)).clamp(1.0, 14.0);
+            //
+            // LinkoArts: the pace comes from two packets apart, not from one frame. A packet's
+            // step divided by one frame's time read as a run, so a walking player's puppet ran,
+            // jogged and walked by turns. And it is sent a little ahead of the packet, where
+            // the player is going, so it keeps walking between packets.
+            if peer.seen != puppet.pace_at {
+                let gap = peer.seen.saturating_duration_since(puppet.pace_at).as_secs_f32();
+                if gap > 0.02 && gap < 1.0 {
+                    let mut v = [0.0f32; 3];
+                    for i in 0..3 {
+                        v[i] = (peer.p[i] - puppet.pace_p[i]) / gap;
+                        // Eased over two packets: one late packet is not a sprint.
+                        puppet.pace_v[i] = puppet.pace_v[i] * 0.5 + v[i] * 0.5;
+                    }
+                    puppet.pace = (puppet.pace_v[0].powi(2) + puppet.pace_v[1].powi(2)).sqrt().min(14.0);
+                } else {
+                    puppet.pace = 0.0;
+                    puppet.pace_v = [0.0; 3];
+                }
+                puppet.pace_p = peer.p;
+                puppet.pace_at = peer.seen;
+            }
+            let moving = puppet.pace > 0.6;
+            let mut target = peer.p;
+            if moving {
+                target[0] += puppet.pace_v[0] * WALK_LEAD;
+                target[1] += puppet.pace_v[1] * WALK_LEAD;
+            }
+            let speed = puppet.pace.clamp(1.0, 14.0);
             unsafe {
                 walk_to(
                     hook,
                     puppet.entity,
-                    peer.p,
+                    target,
                     peer.h,
                     &mut puppet.walk,
                     speed,

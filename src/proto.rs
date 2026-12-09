@@ -291,6 +291,15 @@ pub struct State {
     /// The gun in this player's hands, when they have one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub g: Option<Gun>,
+    /// LinkoArts: the model this player's ped is (`GET_ENTITY_MODEL`), so the others draw the
+    /// look this player has chosen (Kerosene's model changer, a protagonist swap) instead of
+    /// `ped_model`. Left out when unknown; a mod without it ignores the field.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pm: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 impl State {
@@ -318,6 +327,12 @@ impl State {
 
     /// Attaches the gun this player has in hand; an empty `Gun` is left out of
     /// the packet, since bare hands are the default anyway.
+    /// Attaches the model this player's ped is.
+    pub fn with_model(mut self, model: u64) -> State {
+        self.pm = model;
+        self
+    }
+
     pub fn with_gun(mut self, gun: Gun) -> State {
         if gun.w != 0 {
             self.g = Some(gun);

@@ -150,6 +150,7 @@ fn main() {
             at: Instant::now(),
             vehicle,
             gun: Gun::default(),
+            model: 0,
         }));
         std::thread::sleep(Duration::from_millis(50));
     });

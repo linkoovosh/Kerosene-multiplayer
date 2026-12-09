@@ -17,6 +17,7 @@
 //! shares with the mod, [`entities`] the neighbourhood the host replicates,
 //! and [`model`] the game's model keys.
 
+pub mod addon;
 pub mod config;
 pub mod entities;
 pub mod live;
