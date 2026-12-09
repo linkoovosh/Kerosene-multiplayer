@@ -346,6 +346,9 @@ same licence (CC BY-NC-SA 4.0, non-commercial):
 - **A walking player's puppet walks.** Its pace is measured between two packets instead of one
   frame (a packet's step over one frame read as a run, so the puppet ran and walked by turns), and
   it is sent 0.35 s of its pace ahead of the packet, so it does not stop on each one.
+- **Who is in the lobby, and where they are,** in `Multi/status.ini` for LinkoArts' F10 (its Party list): a
+  `[player]` section each, `state` = `playing` (packets come), `lost` (none for 3 s), `connecting` (in the lobby,
+  still loading) or `left` (in the last minute), and `me` = this player's name.
 - **The status line's key is a setting**, `hud_key` (F8 by default): a LinkoArts build uses F8
   for its car camera, and its launcher sets F3.
 

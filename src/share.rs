@@ -12,6 +12,8 @@ use crate::proto::{Gun, Ride, Shot, World};
 
 /// How long the host's neighbourhood stays usable without a new packet.
 const REMOTES_ALIVE: Duration = Duration::from_secs(2);
+/// How long a player who left is still listed as gone.
+const LEFT_KEPT: Duration = Duration::from_secs(60);
 
 /// How many rounds may wait in either direction.  A burst is a dozen; past
 /// this the oldest is dropped rather than the queue growing without end.
@@ -141,6 +143,8 @@ pub struct Shared {
     local_spawns: Mutex<Option<Vec<Seen>>>,
     /// What each other player's mods made, and when it arrived.
     spawns: Mutex<HashMap<String, (Vec<Seen>, Instant)>>,
+    /// LinkoArts: who left the lobby, and when (for the status file's "left").
+    left: Mutex<Vec<(String, Instant)>>,
 }
 
 /// The public lobby list, and what went wrong fetching it.
@@ -167,6 +171,7 @@ impl Shared {
             remotes: Mutex::new(None),
             local_spawns: Mutex::new(None),
             spawns: Mutex::new(HashMap::new()),
+            left: Mutex::new(Vec::new()),
             peers: Mutex::new(HashMap::new()),
             status: Mutex::new(Status::default()),
             commands: Mutex::new(Vec::new()),
@@ -358,6 +363,32 @@ impl Shared {
         if let Ok(mut spawns) = self.spawns.lock() {
             spawns.clear();
         }
+    }
+
+    /// Every other player whose packets came, by name, with the seconds since the last one
+    /// (none forgotten, unlike [`Shared::peers`]).
+    pub fn peer_ages(&self) -> Vec<(String, f32)> {
+        let now = Instant::now();
+        self.peers
+            .lock()
+            .map(|peers| peers.values().map(|p| (p.name.clone(), now.duration_since(p.seen).as_secs_f32())).collect())
+            .unwrap_or_default()
+    }
+
+    /// A player left the lobby.
+    pub fn note_left(&self, name: &str) {
+        if let Ok(mut left) = self.left.lock() {
+            left.retain(|(n, at)| n != name && at.elapsed() < LEFT_KEPT);
+            left.push((name.to_string(), Instant::now()));
+        }
+    }
+
+    /// Who left in the last minute.
+    pub fn recent_left(&self) -> Vec<String> {
+        self.left
+            .lock()
+            .map(|left| left.iter().filter(|(_, at)| at.elapsed() < LEFT_KEPT).map(|(n, _)| n.clone()).collect())
+            .unwrap_or_default()
     }
 
     /// What this player's own mods made, as the fiber last read it.

@@ -2290,7 +2290,7 @@ unsafe fn boot(module: Module) {
         .name("multi-live".into())
         .spawn(move || loop {
             published.reload();
-            published.publish(&watched.status(), watched.peers().len());
+            published.publish_with(&watched.status(), watched.peers().len(), &watched.peer_ages(), &watched.recent_left());
             std::thread::sleep(Duration::from_millis(1000));
         });
 

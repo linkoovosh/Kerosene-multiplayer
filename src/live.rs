@@ -90,6 +90,13 @@ impl Live {
 
     /// Writes what the mod is doing, for Kerosene's Multiplayer tab.
     pub fn publish(&self, status: &Status, peers: usize) {
+        self.publish_with(status, peers, &[], &[]);
+    }
+
+    /// [`Live::publish`] with each player of the lobby and where they are (LinkoArts: F10's
+    /// party list reads it): `ages` the seconds since each other player's last packet, by name,
+    /// and `left` who left in the last minute.
+    pub fn publish_with(&self, status: &Status, peers: usize, ages: &[(String, f32)], left: &[String]) {
         if self.status.as_os_str().is_empty() {
             return;
         }
@@ -119,8 +126,42 @@ impl Live {
             status.ping_ms,
             one_line(&status.note),
         );
+        let mut text = text;
+        if status.connected {
+            text.push_str(&format!("me={}\n", one_line(&status.name)));
+            for (name, state) in members(&status.name, &status.players, ages, left) {
+                text.push_str(&format!("[player]\nname={}\nstate={state}\n", one_line(&name)));
+            }
+        }
         let _ = std::fs::write(&self.status, text);
     }
+}
+
+/// The lobby's other players and where each is: `playing` (packets come), `lost` (none for
+/// three seconds), `connecting` (in the lobby, no packet yet: still loading), `left`.
+pub fn members(me: &str, players: &[String], ages: &[(String, f32)], left: &[String]) -> Vec<(String, &'static str)> {
+    let mut out: Vec<(String, &'static str)> = Vec::new();
+    for name in players.iter().filter(|n| n.as_str() != me) {
+        let age = ages.iter().filter(|(n, _)| n == name).map(|(_, a)| *a).reduce(f32::min);
+        let state = match age {
+            Some(a) if a < 3.0 => "playing",
+            Some(_) => "lost",
+            None => "connecting",
+        };
+        out.push((name.clone(), state));
+    }
+    // Packets from someone the lobby list does not have yet: in the game all the same.
+    for (name, age) in ages {
+        if name != me && *age < 3.0 && !out.iter().any(|(n, _)| n == name) && !left.contains(name) {
+            out.push((name.clone(), "playing"));
+        }
+    }
+    for name in left {
+        if name != me && !out.iter().any(|(n, _)| n == name) {
+            out.push((name.clone(), "left"));
+        }
+    }
+    out
 }
 
 /// A value that stays on its line: the tab reads this file a line at a time.
@@ -217,5 +258,23 @@ mod tests {
         assert!(text.contains("state=off\n"));
         assert!(text.contains("players=0\n"));
         assert!(text.contains("node=\n"));
+    }
+
+    #[test]
+    fn each_player_of_the_lobby_has_a_state() {
+        let players: Vec<String> = ["Me", "Ann", "Bob", "Cid"].map(String::from).to_vec();
+        let ages = vec![("Ann".to_owned(), 0.4), ("Bob".to_owned(), 7.0), ("Eve".to_owned(), 0.2)];
+        let left = vec!["Dan".to_owned()];
+        let got = members("Me", &players, &ages, &left);
+        assert_eq!(
+            got,
+            [
+                ("Ann".to_owned(), "playing"),
+                ("Bob".to_owned(), "lost"),
+                ("Cid".to_owned(), "connecting"),
+                ("Eve".to_owned(), "playing"),
+                ("Dan".to_owned(), "left"),
+            ]
+        );
     }
 }

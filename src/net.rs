@@ -828,6 +828,7 @@ fn handle(
             (log)(&format!("multi: {name} left"));
             players.retain(|p| p != &name);
             shared.drop_peer(uid);
+            shared.note_left(&name);
             Ok(true)
         }
         "lobby_info" => {
