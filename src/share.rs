@@ -335,6 +335,17 @@ impl Shared {
         Some(list.clone())
     }
 
+    /// The same list with the instant its packet arrived, so a caller can tell
+    /// a new packet from the one it already applied.
+    pub fn remotes_stamped(&self) -> Option<(Vec<Seen>, Instant)> {
+        let slot = self.remotes.lock().ok()?;
+        let (list, at) = slot.as_ref()?;
+        if at.elapsed() > REMOTES_ALIVE {
+            return None;
+        }
+        Some((list.clone(), *at))
+    }
+
     pub fn clear_remotes(&self) {
         if let Ok(mut slot) = self.remotes.lock() {
             *slot = None;
@@ -410,12 +421,14 @@ impl Shared {
     }
 
     /// Every other player's spawns while fresh, by player.
-    pub fn peer_spawns(&self) -> Vec<(String, Vec<Seen>)> {
+    /// Each player's spawns while fresh, with the instant their packet came (the tracker steps
+    /// once per packet, not once per frame).
+    pub fn peer_spawns(&self) -> Vec<(String, Vec<Seen>, Instant)> {
         let Ok(spawns) = self.spawns.lock() else { return Vec::new() };
         spawns
             .iter()
             .filter(|(_, (_, at))| at.elapsed() <= REMOTES_ALIVE)
-            .map(|(uid, (list, _))| (uid.clone(), list.clone()))
+            .map(|(uid, (list, at))| (uid.clone(), list.clone(), *at))
             .collect()
     }
 
