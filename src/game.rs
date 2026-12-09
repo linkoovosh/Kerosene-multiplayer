@@ -1436,6 +1436,8 @@ static MENU: Mutex<Menu> = Mutex::new(Menu::new());
 /// The key held down to show the player list, as a virtual-key code (`0`: no
 /// key).  Set from `players_key` when the mod boots.
 static LIST_KEY: AtomicU32 = AtomicU32::new(0);
+/// The key that hides and shows the status line (`hud_key`, F8 by default).
+static HUD_KEY: AtomicU32 = AtomicU32::new(0x77);
 static LAST_NOTE: Mutex<String> = Mutex::new(String::new());
 static LAST_SPAWN: Mutex<String> = Mutex::new(String::new());
 
@@ -2254,6 +2256,7 @@ unsafe fn boot(module: Module) {
     let cfg = load_config(module);
     HUD.store(cfg.hud, Ordering::Relaxed);
     LIST_KEY.store(crate::config::key_code(&cfg.players_key), Ordering::Relaxed);
+    HUD_KEY.store(crate::config::key_code(&cfg.hud_key), Ordering::Relaxed);
     let _ = CONFIG.set(cfg.clone());
 
     log_line(hook, &format!("Kerosene Multi {} on {}", crate::VERSION, cfg.game_id));
@@ -2318,13 +2321,13 @@ fn list_held() -> bool {
     key != 0 && (unsafe { GetAsyncKeyState(key as i32) } as u16) & 0x8000 != 0
 }
 
-/// F8 shows and hides the status line.
+/// `hud_key` (F8 by default) shows and hides the status line.
 unsafe extern "system" fn on_key(key: u32, _repeats: u16, _scan: u8, _extended: i32, _alt: i32, was_down: i32, up_now: i32) {
     if key < 256 {
         set_down(key, up_now == 0);
     }
-    const VK_F8: u32 = 0x77;
-    if key == VK_F8 && was_down == 0 && up_now != 0 {
+    let hud_key = HUD_KEY.load(Ordering::Relaxed);
+    if hud_key != 0 && key == hud_key && was_down == 0 && up_now != 0 {
         HUD.fetch_xor(true, Ordering::Relaxed);
     }
 }

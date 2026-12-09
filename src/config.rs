@@ -39,6 +39,9 @@ pub struct Config {
     /// The key held down to show the player list (a key name, see
     /// [`key_code`]).  Empty or `none`: no key.
     pub players_key: String,
+    /// LinkoArts: the key that hides and shows the status line (F8 by default). A LinkoArts
+    /// build uses F8 for its car camera, so its launcher sets another one.
+    pub hud_key: String,
     /// Replicate the host's pedestrians and vehicles: the host reads what is
     /// around it and the clients spawn puppets for it.
     pub entities: bool,
@@ -77,6 +80,7 @@ impl Default for Config {
             ped_model: "player_story000_00".into(),
             hud: true,
             players_key: "alt".into(),
+            hud_key: "f8".into(),
             entities: true,
             ent_radius: 80.0,
             ent_hz: 4,
@@ -125,6 +129,9 @@ impl Config {
                 }
                 "ped_model" if !value.is_empty() => cfg.ped_model = value.into(),
                 "hud" => cfg.hud = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no"),
+                "hud_key" => {
+                    cfg.hud_key = value.to_ascii_lowercase()
+                }
                 "players_key" | "list_key" | "scoreboard_key" => {
                     cfg.players_key = value.to_ascii_lowercase()
                 }
@@ -209,6 +216,8 @@ impl Config {
              # ctrl, f1-f12, a letter, a digit, or 0x.. for any other virtual\n\
              # key.  Let go and it goes away.  0: no key.\n\
              players_key={}\n\
+             # The key that hides and shows the status line (f1-f12, a letter, 0x..).\n\
+             hud_key={}\n\
              # Replicate the host's pedestrians and vehicles: the host reads what\n\
              # is around it and the clients spawn puppets for them.  0: only the\n\
              # players and the world state cross over.\n\
@@ -239,6 +248,7 @@ impl Config {
             c.ped_model,
             if c.hud { 1 } else { 0 },
             c.players_key,
+            c.hud_key,
             if c.entities { 1 } else { 0 },
             c.ent_radius,
             c.ent_hz,
@@ -386,6 +396,8 @@ mod tests {
         assert_eq!(key_code(""), 0);
         assert_eq!(Config::default().players_key, "alt");
         assert_eq!(Config::parse("players_key=TAB\n").players_key, "tab");
+        assert_eq!(Config::default().hud_key, "f8");
+        assert_eq!(Config::parse("hud_key=F3\n").hud_key, "f3");
     }
 
     #[test]
