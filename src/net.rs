@@ -27,7 +27,8 @@ const CHANGED: &str = "settings changed";
 /// The role of the player whose lobby it is.
 const HOST: &str = "host";
 
-/// What the Addons page chose, on top of the settings file.
+/// What the player chose (LinkoArts: F10's `command.ini`), on top of the
+/// settings file.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 enum Target {
     /// Whatever `settings.ini` says: a code to join, a room, or create one.
@@ -47,7 +48,6 @@ enum Target {
 /// dials the same lobby again, so what was asked has to outlive the session.
 #[derive(Debug, Default)]
 struct Want {
-    enabled: Option<bool>,
     name: Option<String>,
     target: Option<Target>,
     /// The target is a rejoin after a rename: a lobby that is gone stops it
@@ -58,12 +58,11 @@ struct Want {
 }
 
 impl Want {
-    /// The settings, with what the page changed on top.
+    /// The settings, with what the page changed on top.  LinkoArts: the switch
+    /// is the file's alone (an order to switch writes it there), so LinkoArts
+    /// Launcher turning it off in the file is obeyed after F10 turned it on.
     fn effective(&self, cfg: &Config) -> Config {
         let mut cfg = cfg.clone();
-        if let Some(on) = self.enabled {
-            cfg.enabled = on;
-        }
         if let Some(name) = &self.name {
             cfg.name = name.clone();
         }
@@ -75,7 +74,13 @@ impl Want {
     fn apply(&mut self, command: Command, shared: &Shared, live: &Live, log: &Log) {
         match command {
             Command::Enabled(on) => {
-                self.enabled = Some(on);
+                // LinkoArts: switching off forgets the lobby asked for; on
+                // again, the mod does what `settings.ini` says.
+                if !on {
+                    self.target = None;
+                    self.rejoin = false;
+                    self.idle = false;
+                }
                 let mut cfg = live.config();
                 cfg.enabled = on;
                 live.save(&cfg);
@@ -110,6 +115,10 @@ impl Want {
                 self.target = Some(Target::Create { public });
                 self.rejoin = false;
                 self.idle = false;
+                // LinkoArts: kept in the file, so a restart does the same.
+                remember_lobby(live, |cfg| {
+                    cfg.lobby_public = public;
+                });
                 shared.bump_epoch();
                 (log)(&format!(
                     "multi: creating a {} lobby",
@@ -117,18 +126,25 @@ impl Want {
                 ));
             }
             Command::JoinCode(code) => {
+                remember_lobby(live, |cfg| cfg.lobby_code = code.clone());
                 self.target = Some(Target::JoinCode(code));
                 self.rejoin = false;
                 self.idle = false;
                 shared.bump_epoch();
             }
             Command::JoinRoom { id, node } => {
+                remember_lobby(live, |cfg| {
+                    cfg.lobby_room = id.clone();
+                    cfg.lobby_node = node.clone();
+                });
                 self.target = Some(Target::JoinRoom { id, node });
                 self.rejoin = false;
                 self.idle = false;
                 shared.bump_epoch();
             }
             Command::Leave => {
+                // LinkoArts: the lobby left is not the one a restart goes back to.
+                remember_lobby(live, |_| {});
                 self.target = Some(Target::Idle);
                 self.rejoin = false;
                 self.idle = true;
@@ -139,10 +155,22 @@ impl Want {
     }
 }
 
+/// LinkoArts: writes the lobby the player chose into `settings.ini`, so a
+/// restart goes back to it: every lobby field cleared, then `set`.
+fn remember_lobby(live: &Live, set: impl FnOnce(&mut Config)) {
+    let mut cfg = live.config();
+    cfg.lobby_code.clear();
+    cfg.lobby_room.clear();
+    cfg.lobby_node.clear();
+    cfg.lobby_public = false;
+    set(&mut cfg);
+    live.save(&cfg);
+}
+
 /// Connects, relays, and reconnects, for the life of the process.  The settings
-/// are read again every round, so Kerosene's Multiplayer tab can switch the mod
-/// off (nothing dialled, nothing drawn) or change the lobby under it; the
-/// Addons page queues its wishes in [`Shared`] and they win over the file.
+/// are read again every round, so LinkoArts Launcher (or a hand edit) can switch
+/// the mod off (nothing dialled, nothing drawn) or change the lobby under it;
+/// F10's orders are queued in [`Shared`] and win over the file.
 pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
     let listed = Arc::clone(&shared);
     let listing_live = Arc::clone(&live);
@@ -153,11 +181,18 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
 
     let mut want = Want::default();
     let mut backoff = 2u64;
+    let mut was_on = false;
     loop {
         for command in shared.take_commands() {
             want.apply(command, &shared, &live, &log);
         }
         let cfg = want.effective(&live.config());
+        // LinkoArts: the public list once each time the mod is switched on
+        // (at startup too), so F10 has one before it asks.
+        if cfg.enabled && !was_on && live.has_lobbies_file() {
+            shared.ask_lobbies();
+        }
+        was_on = cfg.enabled;
         if !cfg.enabled || want.idle {
             shared.update(|s| {
                 s.enabled = cfg.enabled;
@@ -171,9 +206,9 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                 s.lobby.clear();
                 s.error.clear();
                 s.note = if cfg.enabled {
-                    "Multi: out of the lobby (Addons > Kerosene Multi)".into()
+                    "Multi: out of the lobby (F10 > Linkomods > Party)".into()
                 } else {
-                    "Multi: off (Addons > Kerosene Multi)".into()
+                    "Multi: off (F10 > Linkomods > Party)".into()
                 };
             });
             shared.clear_peers();
@@ -229,7 +264,17 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
         let wait = Duration::from_secs(backoff) + jitter;
         (log)(&format!("multi: retrying in {} s", wait.as_secs()));
         shared.update(|s| s.connected = false);
-        std::thread::sleep(wait);
+        // LinkoArts: an order from F10 (or a settings change) ends the wait,
+        // rather than sitting up to 30 s behind a failed dial.
+        let (epoch, version) = (shared.epoch(), live.version());
+        let until = Instant::now() + wait;
+        while Instant::now() < until && shared.epoch() == epoch && live.version() == version {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if shared.epoch() != epoch || live.version() != version {
+            backoff = 2;
+            continue;
+        }
         backoff = (backoff * 2).min(30);
     }
 }
@@ -300,8 +345,14 @@ fn session(
     let version = live.version();
     let mut order = pick_all(&nodes, cfg)?;
     // A public lobby lives on the node the list named: try that one first.
-    if let Target::JoinRoom { node, .. } = target {
-        order.sort_by_key(|n| u8::from(n.id != *node));
+    // LinkoArts: one kept in `settings.ini` as well (`lobby_node`).
+    let home = match target {
+        Target::JoinRoom { node, .. } => node.as_str(),
+        Target::Auto if !cfg.lobby_room.is_empty() => cfg.lobby_node.as_str(),
+        _ => "",
+    };
+    if !home.is_empty() {
+        order.sort_by_key(|n| u8::from(n.id != home));
     }
     let creates = matches!(target, Target::Create { .. })
         || (matches!(target, Target::Auto) && cfg.lobby_room.is_empty() && cfg.lobby_code.is_empty());
@@ -683,27 +734,50 @@ fn as_room(lobby: Lobby) -> Room {
     }
 }
 
-/// Keeps the list warm while the page shows it, and only then: MAIN publishes
-/// it with a 30 s ttl, so a fetch every few seconds is enough.
+/// Fetches the list when it is asked for, and only then (LinkoArts: F10's
+/// `refresh`, and once when the mod is switched on): nothing refreshes it
+/// while the player plays.  Asks closer than [`LIST_GAP`] wait for it (MAIN
+/// publishes the list with a 30 s ttl).  Each fetch is written to
+/// `Multi/lobbies.ini`: `loading` when it starts, then `ok` or `error:...`.
 fn listing(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
     loop {
-        if shared.lobbies_asked() {
-            let fresh = shared.rooms().at.is_none_or(|at| at.elapsed() > Duration::from_secs(3));
-            if fresh {
-                let cfg = live.config();
-                let url = lobbies_url(&cfg.nodes_url, &cfg.game_id);
-                match fetch_lobbies(&url) {
-                    Ok(list) => shared.set_rooms(list, String::new()),
-                    Err(why) => {
-                        (log)(&format!("multi: {why}"));
-                        let old = shared.rooms().list;
-                        shared.set_rooms(old, why);
-                    }
-                }
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(at) = shared.rooms().at
+            && at.elapsed() < LIST_GAP
+        {
+            continue; // an ask now stays pending until the gap is over
+        }
+        if !shared.take_lobby_ask() {
+            continue;
+        }
+        live.write_lobbies("loading", &shared.rooms().list);
+        let cfg = live.config();
+        let url = lobbies_url(&cfg.nodes_url, &cfg.game_id);
+        match fetch_lobbies(&url) {
+            Ok(list) => {
+                live.write_lobbies("ok", &list);
+                shared.set_rooms(list, String::new());
+            }
+            Err(why) => {
+                (log)(&format!("multi: {why}"));
+                let old = shared.rooms().list;
+                live.write_lobbies(&format!("error:{}", short_reason(&why)), &old);
+                shared.set_rooms(old, why);
             }
         }
-        std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// The shortest time between two fetches of the public list.
+const LIST_GAP: Duration = Duration::from_secs(3);
+
+/// A reason short enough for one line of F10.
+fn short_reason(why: &str) -> String {
+    let line: String = why.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if line.chars().count() <= 80 {
+        return line;
+    }
+    format!("{}..", line.chars().take(78).collect::<String>())
 }
 
 /// The service no longer has that lobby: a rejoin after a rename stops here
@@ -921,6 +995,31 @@ mod tests {
         // The menu's switch wins over the file it was started with.
         want.apply(Command::Enabled(false), &shared, &live, &log);
         assert!(!want.effective(&live.config()).enabled);
+        // LinkoArts: and off forgets the lobby: on again follows the file.
+        assert_eq!(want.target, None);
+        assert!(!want.idle);
+    }
+
+    #[test]
+    fn a_chosen_lobby_is_kept_in_the_settings() {
+        let (shared, live, log) = want_for(Config { enabled: true, lobby_code: "OLD234".into(), ..Config::default() });
+        let mut want = Want::default();
+        want.apply(Command::Create { public: true }, &shared, &live, &log);
+        let cfg = live.config();
+        assert!(cfg.lobby_public && cfg.lobby_code.is_empty() && cfg.lobby_room.is_empty());
+        want.apply(Command::JoinCode("ABC234".into()), &shared, &live, &log);
+        let cfg = live.config();
+        assert_eq!(cfg.lobby_code, "ABC234");
+        assert!(!cfg.lobby_public);
+        want.apply(Command::JoinRoom { id: "public::x".into(), node: "n1".into() }, &shared, &live, &log);
+        let cfg = live.config();
+        assert_eq!((cfg.lobby_room.as_str(), cfg.lobby_node.as_str(), cfg.lobby_code.as_str()), ("public::x", "n1", ""));
+        want.apply(Command::Leave, &shared, &live, &log);
+        let cfg = live.config();
+        assert!(cfg.lobby_room.is_empty() && cfg.lobby_node.is_empty() && cfg.lobby_code.is_empty());
+        assert!(cfg.enabled);
+        assert_eq!(short_reason("a\nb"), "a b");
+        assert_eq!(short_reason(&"x".repeat(200)).chars().count(), 80);
     }
 
     #[test]

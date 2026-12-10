@@ -1,0 +1,395 @@
+//! LinkoArts: `Multi/command.ini`, how LinkoArts' F10 menu (Linkomods > Party)
+//! drives the mod.  It replaces the author's Kerosene Addons page.
+//!
+//! F10 writes one order at a time:
+//!
+//! ```text
+//! id=1733850000123
+//! command=join_room
+//! room=public::abc
+//! node=rs-eu-fr-one
+//! ```
+//!
+//! The `multi-live` thread reads the file every [`POLL`], acts once per new
+//! `id`, deletes the file, and says what came of it in `Multi/status.ini` as
+//! `command=<id>:ok` or `command=<id>:error:<reason>`.  Every order becomes one
+//! of the [`Command`]s the author's page queued, applied by the net thread,
+//! which also writes the choice back to `settings.ini`.
+
+use std::time::Duration;
+
+use crate::live::Live;
+use crate::share::{Command, Shared};
+
+/// How often the file is looked at.
+pub const POLL: Duration = Duration::from_millis(250);
+
+/// A file older than this is not an order anyone is waiting on (one left
+/// behind while the game was not running): it is dropped, not obeyed.
+const STALE: Duration = Duration::from_secs(30);
+
+/// An empty file younger than this is one F10 is still writing.
+const WRITING: Duration = Duration::from_secs(5);
+
+/// What one order asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Order {
+    Create { public: bool },
+    JoinCode(String),
+    JoinRoom { room: String, node: String },
+    Leave,
+    Refresh,
+    Enabled(bool),
+}
+
+/// One `command.ini`: its id, and the order or why it is not one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub id: String,
+    pub order: Result<Order, String>,
+}
+
+/// Reads the file's text.  `None`: no `id`, so nothing can be answered (junk).
+pub fn parse(text: &str) -> Option<Request> {
+    let mut id = String::new();
+    let mut command = String::new();
+    let mut code = String::new();
+    let mut room = String::new();
+    let mut node = String::new();
+    let mut value = String::new();
+    for line in text.lines() {
+        let line = line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else { continue };
+        // A note after the value (`room=public::abc   ; from lobbies.ini`).
+        let val = match val.find([' ', '\t']).and_then(|at| val[at..].find(';').map(|semi| (at, semi))) {
+            Some((at, semi)) if val[at..at + semi].trim().is_empty() => &val[..at],
+            _ => val,
+        };
+        let val = val.trim().trim_matches('"').trim().to_string();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "id" => id = val,
+            "command" => command = val,
+            "code" => code = val,
+            "room" => room = val,
+            "node" => node = val,
+            "value" => value = val,
+            _ => {}
+        }
+    }
+    if id.is_empty() || id.chars().count() > 64 || id.chars().any(char::is_control) {
+        return None;
+    }
+    let order = match command.to_ascii_lowercase().replace('-', "_").as_str() {
+        "create_private" => Ok(Order::Create { public: false }),
+        "create_public" => Ok(Order::Create { public: true }),
+        "join_code" => {
+            let code: String = code
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_ascii_uppercase();
+            if code.chars().count() == 6 {
+                Ok(Order::JoinCode(code))
+            } else {
+                Err("bad code".to_string())
+            }
+        }
+        "join_room" => {
+            if room.is_empty() || room.chars().any(char::is_whitespace) {
+                Err("no room".to_string())
+            } else {
+                // The full id is `public::<id>`; a bare id is taken as that.
+                let room = if room.contains("::") { room } else { format!("public::{room}") };
+                Ok(Order::JoinRoom { room, node })
+            }
+        }
+        "leave" => Ok(Order::Leave),
+        "refresh" => Ok(Order::Refresh),
+        "enabled" => match value.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Ok(Order::Enabled(true)),
+            "0" | "off" | "false" | "no" => Ok(Order::Enabled(false)),
+            _ => Err("bad value".to_string()),
+        },
+        "" => Err("no command".to_string()),
+        _ => Err("unknown command".to_string()),
+    };
+    Some(Request { id, order })
+}
+
+/// The ids already answered, so a file read twice is obeyed once.
+#[derive(Debug, Default)]
+pub struct Commands {
+    last: Option<String>,
+}
+
+impl Commands {
+    pub fn new() -> Commands {
+        Commands::default()
+    }
+
+    /// The request in `text` when it is a new one: `None` for junk and for the
+    /// id answered last.
+    pub fn take(&mut self, text: &str) -> Option<Request> {
+        let request = parse(text)?;
+        if self.last.as_deref() == Some(request.id.as_str()) {
+            return None;
+        }
+        self.last = Some(request.id.clone());
+        Some(request)
+    }
+
+    /// Looks at `Multi/command.ini` once.  `true` when an order was answered
+    /// (so the status file is worth writing now rather than in a second).
+    /// Blocking file I/O: never called from the game's fiber.
+    pub fn poll(&mut self, live: &Live, shared: &Shared) -> bool {
+        let file = live.command_file();
+        if file.as_os_str().is_empty() {
+            return false;
+        }
+        let Ok(meta) = std::fs::metadata(file) else { return false };
+        let age = meta.modified().ok().and_then(|at| at.elapsed().ok()).unwrap_or_default();
+        if meta.len() == 0 && age < WRITING {
+            return false; // still being written
+        }
+        // Claimed by a rename before it is read: an order F10 writes meanwhile
+        // is a new `command.ini`, left for the next look, never deleted unread.
+        // A writer that still has the file open makes the rename fail: the
+        // next look takes it.
+        let mut taken = file.as_os_str().to_owned();
+        taken.push(".taken");
+        let taken = std::path::PathBuf::from(taken);
+        if std::fs::rename(file, &taken).is_err() {
+            return false;
+        }
+        let text = std::fs::read(&taken).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let _ = std::fs::remove_file(&taken);
+        let Some(request) = self.take(&text) else { return false };
+        let outcome = if age > STALE {
+            Err("stale".to_string())
+        } else {
+            request.order.and_then(|order| obey(order, live, shared))
+        };
+        let line = match outcome {
+            Ok(()) => format!("{}:ok", request.id),
+            Err(why) => format!("{}:error:{why}", request.id),
+        };
+        shared.update(|s| s.command = line);
+        true
+    }
+}
+
+/// Hands one order to the net thread.  `Ok` means it was taken: what came of a
+/// join shows in `state`, `code` and `room` of the status file a moment later.
+pub fn obey(order: Order, live: &Live, shared: &Shared) -> Result<(), String> {
+    // Creating or joining a lobby is what switching on is for: an order to do
+    // either while the mod is off switches it on first.
+    let switch_on = || {
+        if !live.config().enabled {
+            shared.ask(Command::Enabled(true));
+        }
+    };
+    match order {
+        Order::Create { public } => {
+            switch_on();
+            shared.ask(Command::Create { public });
+        }
+        Order::JoinCode(code) => {
+            switch_on();
+            shared.ask(Command::JoinCode(code));
+        }
+        Order::JoinRoom { room, mut node } => {
+            let listed = shared.rooms().list.into_iter().find(|r| r.id == room);
+            if let Some(listed) = listed {
+                if listed.full {
+                    return Err("full".into());
+                }
+                if node.is_empty() {
+                    node = listed.node;
+                }
+            }
+            switch_on();
+            shared.ask(Command::JoinRoom { id: room, node });
+        }
+        Order::Leave => shared.ask(Command::Leave),
+        // Not through the queue: the net thread only reads it between two
+        // sessions, and a refresh is no reason to drop one.
+        Order::Refresh => shared.ask_lobbies(),
+        Order::Enabled(on) => {
+            // Already so: nothing to do, and no session dropped for it.
+            if live.config().enabled != on {
+                shared.ask(Command::Enabled(on));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::share::Room;
+    use std::path::PathBuf;
+
+    fn order(text: &str) -> Result<Order, String> {
+        parse(text).expect("a request").order
+    }
+
+    #[test]
+    fn each_command_is_read() {
+        assert_eq!(order("id=1\ncommand=create_private\n"), Ok(Order::Create { public: false }));
+        assert_eq!(order("id=1\ncommand=create_public\n"), Ok(Order::Create { public: true }));
+        assert_eq!(order("id = 1\ncommand = join_code\ncode = abc-234\n"), Ok(Order::JoinCode("ABC234".into())));
+        assert_eq!(
+            order("id = 1733850000123\ncommand = join_room\nroom = public::abc\nnode = rs-eu-fr-one\n"),
+            Ok(Order::JoinRoom { room: "public::abc".into(), node: "rs-eu-fr-one".into() })
+        );
+        assert_eq!(
+            order("id=1\ncommand=join_room\nroom=abc\n"),
+            Ok(Order::JoinRoom { room: "public::abc".into(), node: String::new() })
+        );
+        assert_eq!(order("id=1\ncommand=leave\n"), Ok(Order::Leave));
+        assert_eq!(order("id=1\ncommand=refresh\n"), Ok(Order::Refresh));
+        assert_eq!(order("id=1\ncommand=enabled\nvalue=1\n"), Ok(Order::Enabled(true)));
+        assert_eq!(order("id=1\ncommand=enabled\nvalue=0\n"), Ok(Order::Enabled(false)));
+        // A note after a value is not part of it.
+        assert_eq!(
+            parse("id=9   ; new each time\ncommand=join_code\t; F10\ncode=ABC234 ;x\n"),
+            Some(Request { id: "9".into(), order: Ok(Order::JoinCode("ABC234".into())) })
+        );
+        // Windows line ends, a BOM, a section, comments and case are all fine.
+        assert_eq!(
+            parse("\u{feff}[command]\r\n# F10\r\nID=7\r\nCommand=\"Create_Public\"\r\n"),
+            Some(Request { id: "7".into(), order: Ok(Order::Create { public: true }) })
+        );
+    }
+
+    #[test]
+    fn a_bad_order_is_answered_with_why() {
+        assert_eq!(order("id=1\ncommand=join_code\ncode=ABC\n"), Err("bad code".into()));
+        assert_eq!(order("id=1\ncommand=join_room\n"), Err("no room".into()));
+        assert_eq!(order("id=1\ncommand=enabled\nvalue=maybe\n"), Err("bad value".into()));
+        assert_eq!(order("id=1\ncommand=fly\n"), Err("unknown command".into()));
+        assert_eq!(order("id=1\n"), Err("no command".into()));
+    }
+
+    #[test]
+    fn junk_is_ignored() {
+        assert_eq!(parse(""), None);
+        assert_eq!(parse("command=leave\n"), None); // no id: nobody to answer
+        assert_eq!(parse("garbage \u{0} \n=\n"), None);
+        assert_eq!(parse(&format!("id={}\ncommand=leave\n", "9".repeat(65))), None);
+        let mut commands = Commands::new();
+        assert_eq!(commands.take("not an ini file at all"), None);
+    }
+
+    #[test]
+    fn a_repeated_id_is_obeyed_once() {
+        let mut commands = Commands::new();
+        let first = commands.take("id=5\ncommand=leave\n").expect("new");
+        assert_eq!(first.order, Ok(Order::Leave));
+        assert_eq!(commands.take("id=5\ncommand=leave\n"), None);
+        assert_eq!(commands.take("id=5\ncommand=create_public\n"), None);
+        assert!(commands.take("id=6\ncommand=leave\n").is_some());
+        // Junk in between does not make the last id new again.
+        assert_eq!(commands.take("junk"), None);
+        assert_eq!(commands.take("id=6\ncommand=leave\n"), None);
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kerosene-multi-control-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn the_file_is_obeyed_answered_and_deleted() {
+        let dir = temp("poll");
+        let live = Live::new(dir.join("settings.ini"), dir.join("status.ini"), Config::default());
+        let shared = Shared::new();
+        let mut commands = Commands::new();
+        let file = dir.join("command.ini");
+
+        assert!(!commands.poll(&live, &shared)); // no file
+        std::fs::write(&file, "id=41\ncommand=create_public\n").unwrap();
+        assert!(commands.poll(&live, &shared));
+        assert!(!file.exists());
+        assert_eq!(shared.status().command, "41:ok");
+        // The mod was off: switched on first, then the lobby.
+        assert_eq!(
+            shared.take_commands(),
+            vec![Command::Enabled(true), Command::Create { public: true }]
+        );
+
+        // The same id again: deleted, not obeyed, the answer unchanged.
+        std::fs::write(&file, "id=41\ncommand=leave\n").unwrap();
+        assert!(!commands.poll(&live, &shared));
+        assert!(!file.exists());
+        assert!(shared.take_commands().is_empty());
+        assert_eq!(shared.status().command, "41:ok");
+
+        std::fs::write(&file, "id=42\ncommand=join_code\ncode=12\n").unwrap();
+        assert!(commands.poll(&live, &shared));
+        assert_eq!(shared.status().command, "42:error:bad code");
+        assert!(shared.take_commands().is_empty());
+
+        // A refresh asks the listing thread, not the session.
+        std::fs::write(&file, "id=43\ncommand=refresh\n").unwrap();
+        assert!(commands.poll(&live, &shared));
+        assert!(shared.take_lobby_ask());
+        assert!(shared.take_commands().is_empty());
+
+        // A listed lobby that is full is refused; a listed one lends its node.
+        shared.set_rooms(
+            vec![
+                Room { id: "public::full".into(), node: "n1".into(), full: true, ..Room::default() },
+                Room { id: "public::open".into(), node: "n2".into(), ..Room::default() },
+            ],
+            String::new(),
+        );
+        std::fs::write(&file, "id=44\ncommand=join_room\nroom=public::full\nnode=n1\n").unwrap();
+        assert!(commands.poll(&live, &shared));
+        assert_eq!(shared.status().command, "44:error:full");
+        std::fs::write(&file, "id=45\ncommand=join_room\nroom=public::open\n").unwrap();
+        assert!(commands.poll(&live, &shared));
+        assert_eq!(shared.status().command, "45:ok");
+        assert_eq!(
+            shared.take_commands().last(),
+            Some(&Command::JoinRoom { id: "public::open".into(), node: "n2".into() })
+        );
+
+        // Junk is deleted and answers nothing.
+        std::fs::write(&file, "hello").unwrap();
+        assert!(!commands.poll(&live, &shared));
+        assert!(!file.exists());
+        assert!(!dir.join("command.ini.taken").exists());
+        assert_eq!(shared.status().command, "45:ok");
+
+        // Left behind while the game was not running: answered, not obeyed.
+        std::fs::write(&file, "id=46\ncommand=leave\n").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(120);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+        assert!(commands.poll(&live, &shared));
+        assert_eq!(shared.status().command, "46:error:stale");
+        assert!(shared.take_commands().is_empty());
+    }
+
+    #[test]
+    fn switching_to_what_it_already_is_drops_nothing() {
+        let live = Live::new(PathBuf::new(), PathBuf::new(), Config { enabled: true, ..Config::default() });
+        let shared = Shared::new();
+        let epoch = shared.epoch();
+        assert_eq!(obey(Order::Enabled(true), &live, &shared), Ok(()));
+        assert!(shared.take_commands().is_empty());
+        assert_eq!(shared.epoch(), epoch);
+        // On already: a join is just the join.
+        assert_eq!(obey(Order::JoinCode("ABC234".into()), &live, &shared), Ok(()));
+        assert_eq!(shared.take_commands(), vec![Command::JoinCode("ABC234".into())]);
+        assert_eq!(obey(Order::Enabled(false), &live, &shared), Ok(()));
+        assert_eq!(shared.take_commands(), vec![Command::Enabled(false)]);
+    }
+}

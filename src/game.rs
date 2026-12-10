@@ -1617,34 +1617,6 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 static LIVE: OnceLock<Arc<Live>> = OnceLock::new();
 static HUD: AtomicBool = AtomicBool::new(true);
 
-/// The shared state, once `boot` has made it: the addon page reads it.
-pub(crate) fn shared() -> Option<&'static Arc<Shared>> {
-    SHARED.get()
-}
-
-/// The settings as the mod has them now; `None` before the file was read.
-pub(crate) fn live_config() -> Option<Config> {
-    LIVE.get()
-        .map(|live| live.config())
-        .or_else(|| CONFIG.get().cloned())
-}
-
-/// Whether the status line is on; the addon page's switch mirrors it.
-pub(crate) fn hud_shown() -> bool {
-    HUD.load(Ordering::Relaxed)
-}
-
-/// LinkoArts: the status line's key as the player reads it (`hud_key`, F8 by
-/// default), for the addon page and the note.
-pub(crate) fn hud_key_label() -> String {
-    let key = live_config().map(|cfg| cfg.hud_key).unwrap_or_else(|| "f8".into());
-    if crate::config::key_code(&key) == 0 {
-        "no key".into()
-    } else {
-        key.to_ascii_uppercase()
-    }
-}
-
 /// The key held down to show the player list, as a virtual-key code (`0`: no
 /// key).  Set from `players_key` when the mod boots.
 static LIST_KEY: AtomicU32 = AtomicU32::new(0);
@@ -2692,9 +2664,11 @@ unsafe fn boot(module: Module) {
         }
     });
 
-    // The settings file is re-read while the game runs (the Addons page and a
-    // hand edit both change it), and what the mod does is written back once a
-    // second for anything outside the game to read.
+    // The settings file is re-read while the game runs (LinkoArts Launcher and
+    // a hand edit both change it), and what the mod does is written back once a
+    // second for anything outside the game to read.  LinkoArts: the same thread
+    // looks for an order from F10 (`Multi/command.ini`) four times a second,
+    // and writes the status at once when it answered one.
     let live = Arc::new(match config_files(module) {
         Some((settings, status)) => Live::new(settings, status, cfg.clone()),
         // No folder to read or write: the settings stay the ones from startup.
@@ -2705,10 +2679,25 @@ unsafe fn boot(module: Module) {
     let watched = Arc::clone(&shared);
     let _ = std::thread::Builder::new()
         .name("multi-live".into())
-        .spawn(move || loop {
-            published.reload();
-            published.publish_with(&watched.status(), watched.peers().len(), &watched.peer_ages(), &watched.recent_left());
-            std::thread::sleep(Duration::from_millis(1000));
+        .spawn(move || {
+            let mut commands = crate::control::Commands::new();
+            let mut next = Instant::now();
+            loop {
+                let answered = commands.poll(&published, &watched);
+                if answered || Instant::now() >= next {
+                    if Instant::now() >= next {
+                        published.reload();
+                        next = Instant::now() + Duration::from_millis(1000);
+                    }
+                    published.publish_with(
+                        &watched.status(),
+                        watched.peers().len(),
+                        &watched.peer_ages(),
+                        &watched.recent_left(),
+                    );
+                }
+                std::thread::sleep(crate::control::POLL);
+            }
         });
 
     let _ = std::thread::Builder::new()
@@ -3357,32 +3346,6 @@ const LIST_LINE: f32 = 0.024;
 const LIST_HEAD: f32 = 0.026;
 const LIST_WIDTH: f32 = 0.52;
 
-/// Names the service accepts: 2 to 20 of `A-Z a-z 0-9 _ . -`.
-pub(crate) fn valid_name(name: &str) -> bool {
-    let len = name.chars().count();
-    (2..=20).contains(&len)
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-}
-
-/// The status line on or off, and remembered in the settings file.
-pub(crate) fn set_ui(shared: &Shared, shown: bool) {
-    HUD.store(shown, Ordering::Relaxed);
-    if let Some(live) = LIVE.get() {
-        let mut cfg = live.config();
-        cfg.hud = shown;
-        live.save(&cfg);
-    }
-    shared.update(|s| {
-        s.note = if shown {
-            "Multi: UI shown".into()
-        } else {
-            format!("Multi: UI hidden ({} shows it)", hud_key_label())
-        }
-    });
-}
-
 /// `text`, cut to what fits on a menu line.
 fn clip(text: &str, chars: usize) -> String {
     if text.chars().count() <= chars {
@@ -3396,7 +3359,7 @@ fn clip(text: &str, chars: usize) -> String {
 /// itself, and its tint.
 fn status_parts(status: &Status, players: usize, max: u32) -> (u32, String, u32) {
     if !status.enabled {
-        return (ink::MUTED, "off    Addons > Kerosene Multi".into(), ink::DIM);
+        return (ink::MUTED, "off    F10 > Linkomods > Party".into(), ink::DIM);
     }
     if !status.connected {
         return if status.error.is_empty() {
@@ -3463,8 +3426,9 @@ unsafe fn text(hook: &Hook, line: &str, x: f32, y: f32, size: f32, rgba: u32, al
 
 // ---- Settings --------------------------------------------------------------
 
-/// `Multi/settings.ini` (edited by Kerosene's tab and by hand) and
-/// `Multi/status.ini` (written here for that tab), beside the `.asi`.
+/// `Multi/settings.ini` (edited by LinkoArts Launcher, F10's orders and by
+/// hand) and `Multi/status.ini` (written here for F10 and the launcher), beside
+/// the `.asi`.  `command.ini` and `lobbies.ini` are in the same folder.
 fn config_files(module: Module) -> Option<(PathBuf, PathBuf)> {
     let folder = module_dir(module)?.join("Multi");
     Some((folder.join("settings.ini"), folder.join("status.ini")))

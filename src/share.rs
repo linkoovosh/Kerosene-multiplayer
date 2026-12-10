@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::entities::Seen;
@@ -55,7 +55,7 @@ pub struct Peer {
 /// What the HUD says, and what `multiprobe` prints.
 #[derive(Debug, Clone, Default)]
 pub struct Status {
-    /// The Multiplayer tab's switch: off means nothing is sent.
+    /// The switch (`enabled` in `settings.ini`): off means nothing is sent.
     pub enabled: bool,
     pub connected: bool,
     pub node: String,
@@ -75,9 +75,12 @@ pub struct Status {
     pub since: Option<Instant>,
     /// Last line worth logging, so the fiber logs a change once.
     pub note: String,
+    /// LinkoArts: what came of the last `Multi/command.ini` (`<id>:ok` or
+    /// `<id>:error:<reason>`); empty until the first one.
+    pub command: String,
 }
 
-/// A public lobby the service lists, as the Addons page shows it.
+/// A public lobby the service lists (LinkoArts: `Multi/lobbies.ini` for F10).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Room {
     pub id: String,
@@ -90,8 +93,34 @@ pub struct Room {
     pub region: String,
 }
 
-/// What the Addons page asks the net thread to do.  The thread owns the
-/// socket; the fiber only ever queues these.
+impl Room {
+    /// The lobby on one line, as the author's list row showed it: its id, how
+    /// full it is, and what it plays (`abc12345   3/8   open   crack`).
+    pub fn label(&self) -> String {
+        let id = self.id.strip_prefix("public::").unwrap_or(&self.id);
+        let id: String = id.chars().take(8).collect();
+        let space = if self.max == 0 {
+            self.players.to_string()
+        } else {
+            format!("{}/{}", self.players, self.max)
+        };
+        let mut label = format!("{id}   {space}   {}", if self.full { "full" } else { "open" });
+        if !self.class.is_empty() {
+            label.push_str("   ");
+            let class: String = if self.class.chars().count() <= 16 {
+                self.class.clone()
+            } else {
+                format!("{}..", self.class.chars().take(14).collect::<String>())
+            };
+            label.push_str(&class);
+        }
+        label
+    }
+}
+
+/// What the player asks the net thread to do (LinkoArts: from F10's
+/// `Multi/command.ini`, see [`crate::control`]).  The thread owns the socket;
+/// everything else only ever queues these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Switch the mod on or off (`enabled` in the file too).
@@ -132,8 +161,9 @@ pub struct Shared {
     epoch: AtomicU64,
     /// The public lobby list the net thread last fetched.
     rooms: Mutex<Rooms>,
-    /// Until when the page wants the list kept fresh.
-    ask: Mutex<Option<Instant>>,
+    /// LinkoArts: the list was asked for and not fetched yet.  One request is
+    /// one fetch: nothing keeps it refreshing while the player plays.
+    ask: AtomicBool,
     /// Rounds this game fired, waiting for the net thread to send them.
     fired: Mutex<Vec<Shot>>,
     /// Rounds the other players fired, waiting for the fiber to fire them here.
@@ -177,7 +207,7 @@ impl Shared {
             commands: Mutex::new(Vec::new()),
             epoch: AtomicU64::new(0),
             rooms: Mutex::new(Rooms::default()),
-            ask: Mutex::new(None),
+            ask: AtomicBool::new(false),
             fired: Mutex::new(Vec::new()),
             shots: Mutex::new(Vec::new()),
         }
@@ -220,15 +250,14 @@ impl Shared {
         self.epoch.load(Ordering::Relaxed)
     }
 
-    /// The list is wanted for the next few seconds: the page is open on it.
+    /// The list is wanted: the listing thread fetches it once.
     pub fn ask_lobbies(&self) {
-        if let Ok(mut until) = self.ask.lock() {
-            *until = Some(Instant::now() + Duration::from_secs(10));
-        }
+        self.ask.store(true, Ordering::Relaxed);
     }
 
-    pub fn lobbies_asked(&self) -> bool {
-        self.ask.lock().ok().and_then(|u| *u).is_some_and(|until| Instant::now() < until)
+    /// Whether the list was asked for since the last call (and clears it).
+    pub fn take_lobby_ask(&self) -> bool {
+        self.ask.swap(false, Ordering::Relaxed)
     }
 
     pub fn set_rooms(&self, list: Vec<Room>, error: String) {
@@ -557,9 +586,12 @@ mod tests {
     #[test]
     fn the_menu_asks_for_the_list_and_gets_it() {
         let s = Shared::new();
-        assert!(!s.lobbies_asked());
+        assert!(!s.take_lobby_ask());
         s.ask_lobbies();
-        assert!(s.lobbies_asked());
+        s.ask_lobbies();
+        // Asked twice before the fetch: one fetch.
+        assert!(s.take_lobby_ask());
+        assert!(!s.take_lobby_ask());
         s.set_rooms(
             vec![Room { id: "public::1".into(), players: 2, ..Room::default() }],
             String::new(),

@@ -1,37 +1,32 @@
-//! Kerosene's Addons page (Kerosene 0.10 and later, addon API 1.1).
+//! Kerosene's addon interface (Kerosene 0.10 and later, addon API 1.1).
 //!
-//! Kerosene draws the pages, keeps their rows and hands the keys to its own
-//! menu: this is the mod's whole menu, with the public lobby list as a page of
-//! its own, and it survives a Kerosene update, unlike the page that used to be
-//! patched into Kerosene's own source (`src/multi.cpp`, gone in 0.10).
+//! LinkoArts: in this version the addon has **no pages and no rows**.  The
+//! author's 1.1.1 put the mod's whole menu under Kerosene's Addons; here the
+//! mod is driven by LinkoArts' own interface instead -- the build's F10 menu
+//! (Linkomods > Party) through `Multi/command.ini` and `Multi/lobbies.ini`
+//! (see [`crate::control`]), and LinkoArts Launcher's Mods page through
+//! `Multi/settings.ini`.  The mod takes no key for a menu; only the status
+//! line's `hud_key` and the player list's `players_key` are its own.
 //!
-//! Nothing here does the work: every row turns into a [`Command`] on
-//! [`crate::share::Shared`], which the network thread applies (and writes back
-//! to `Multi/settings.ini`), or reads the state the fiber already keeps.  The
-//! callbacks run on Kerosene's UI fiber: they answer at once and never wait.
+//! What is left of the addon is the subscription to
+//! `KEROSENE_EVENT_ENTITY_SPAWNED` (addon API 1.1): every ped and vehicle
+//! Kerosene creates for this player is remembered here, and the fiber sends
+//! what is left of them to the other players (`game`'s `Spawns`), so a car or a
+//! crowd spawned from Kerosene's menu is in everybody's world, not only in the
+//! one of the player who made it.  The callbacks run on Kerosene's UI fiber:
+//! they answer at once and never wait.
 //!
 //! Only the layout below is Kerosene's; the header is
 //! `Kerosene/include/kerosene_addon.h` and the field order is that struct's,
 //! so it is spelled out in full (a missing field would shift every call after
-//! it).
-//!
-//! LinkoArts: the addon also subscribes to `KEROSENE_EVENT_ENTITY_SPAWNED`
-//! (addon API 1.1): every ped and vehicle Kerosene creates for this player is
-//! remembered here, and the fiber sends what is left of them to the other
-//! players (`game`'s `Spawns`), so a car or a crowd spawned from Kerosene's menu
-//! is in everybody's world, not only in the one of the player who made it.
+//! it), the menu calls included although nothing here makes a page any more.
 
 #![allow(dead_code)]
 
-use core::ffi::{CStr, c_char, c_void};
-use std::ffi::CString;
+use core::ffi::{c_char, c_void};
 use core::mem::{offset_of, size_of};
-use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
-use std::time::Instant;
-
+use core::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Mutex;
-
-use crate::share::{Command, Room};
 
 /// A page and a row, as Kerosene numbers them.
 type Menu = u32;
@@ -194,27 +189,6 @@ pub(crate) struct ApiV1 {
 const _: [(); 8 * 4 + 36 * 8] = [(); size_of::<ApiV1>()];
 
 static API: AtomicPtr<ApiV1> = AtomicPtr::new(core::ptr::null_mut());
-static ON: AtomicI32 = AtomicI32::new(0);
-static HUD_ROW: AtomicI32 = AtomicI32::new(0);
-/// The values seen last, so a change made elsewhere (a hand-edited
-/// `settings.ini`) moves the rows here too.
-static SEEN_ON: AtomicI32 = AtomicI32::new(-1);
-static SEEN_HUD: AtomicI32 = AtomicI32::new(-1);
-static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-static LAST_TICK: AtomicU64 = AtomicU64::new(0);
-
-/// `KEROSENE_STATE_MENU_OPEN`: Kerosene is drawing its menu.
-const MENU_OPEN: u32 = 1;
-
-/// How many listed lobbies the list page has a row for.
-const LOBBY_ROWS: usize = 10;
-
-/// Those rows, as `kerosene_addon_init` made them; 0 is one that failed.
-static ROWS: Mutex<[u32; LOBBY_ROWS]> = Mutex::new([0; LOBBY_ROWS]);
-
-/// The list the rows show, and the labels they were given, so a tick only
-/// touches a row that changed.
-static LISTED: Mutex<(Vec<Room>, Vec<String>)> = Mutex::new((Vec::new(), Vec::new()));
 
 /// The table once Kerosene has called `kerosene_addon_init`.
 fn api() -> Option<&'static ApiV1> {
@@ -341,166 +315,6 @@ fn subscribe_spawns(api: &ApiV1) {
     }
 }
 
-// ---- The rows --------------------------------------------------------------
-
-/// The switch: on or off, exactly the overlay's first row.
-unsafe extern "C" fn on_toggle(_user: *mut c_void, value: i32) {
-    if let Some(shared) = crate::game::shared() {
-        shared.ask(Command::Enabled(value != 0));
-    }
-}
-
-/// The name the other players see: 2-20 of `A-Z a-z 0-9 _ . -`.
-unsafe extern "C" fn on_name(_user: *mut c_void, value: *const c_char) {
-    let name = unsafe { text_of(value) };
-    if !crate::game::valid_name(&name) {
-        unsafe { notify("Name: 2-20 of A-Z a-z 0-9 _ . -") };
-        return;
-    }
-    if let Some(shared) = crate::game::shared() {
-        shared.ask(Command::Name(name));
-    }
-}
-
-/// A private lobby's 6-character code: joining it, as the overlay's "join with
-/// a code" does.
-unsafe extern "C" fn on_code(_user: *mut c_void, value: *const c_char) {
-    let code: String = unsafe { text_of(value) }
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>()
-        .to_ascii_uppercase();
-    if code.chars().count() != 6 {
-        unsafe { notify("A lobby code is 6 letters or digits") };
-        return;
-    }
-    if let Some(shared) = crate::game::shared() {
-        shared.ask(Command::JoinCode(code));
-    }
-}
-
-unsafe extern "C" fn create_private(_user: *mut c_void) {
-    if let Some(shared) = crate::game::shared() {
-        shared.ask(Command::Create { public: false });
-    }
-}
-
-unsafe extern "C" fn create_public(_user: *mut c_void) {
-    if let Some(shared) = crate::game::shared() {
-        shared.ask(Command::Create { public: true });
-    }
-}
-
-unsafe extern "C" fn leave(_user: *mut c_void) {
-    if let Some(shared) = crate::game::shared() {
-        shared.ask(Command::Leave);
-    }
-}
-
-/// Joins the lobby a list row was labelled with: `user` is its index plus one,
-/// so no row is handed a null pointer.
-unsafe extern "C" fn join_listed(user: *mut c_void) {
-    let index = (user as usize).wrapping_sub(1);
-    let room = LISTED
-        .lock()
-        .ok()
-        .and_then(|listed| listed.0.get(index).cloned());
-    let Some(room) = room else {
-        unsafe { notify("That lobby is gone; refresh the list") };
-        return;
-    };
-    if room.full {
-        unsafe { notify("That lobby is full") };
-        return;
-    }
-    if let Some(shared) = crate::game::shared() {
-        shared.ask(Command::JoinRoom { id: room.id.clone(), node: room.node.clone() });
-    }
-}
-
-/// Asks the nodes for the list again, now.
-unsafe extern "C" fn refresh_list(_user: *mut c_void) {
-    if let Some(shared) = crate::game::shared() {
-        shared.ask_lobbies();
-    }
-}
-
-/// The status line, which the overlay's F8 hides and shows.
-unsafe extern "C" fn on_hud(_user: *mut c_void, value: i32) {
-    if let Some(shared) = crate::game::shared() {
-        crate::game::set_ui(shared, value != 0);
-    }
-}
-
-/// What the mod is doing, on the page's right-hand side.
-unsafe extern "C" fn state_text(_user: *mut c_void, out: *mut c_char, capacity: u32) {
-    let line = state_line();
-    unsafe { put(out, capacity, &line) };
-}
-
-/// Who is in the lobby, next to it.
-unsafe extern "C" fn players_text(_user: *mut c_void, out: *mut c_char, capacity: u32) {
-    let line = players_line();
-    unsafe { put(out, capacity, &line) }
-}
-
-/// What the nodes answered, next to the list page's Refresh row.
-unsafe extern "C" fn list_text(_user: *mut c_void, out: *mut c_char, capacity: u32) {
-    let line = match crate::game::shared() {
-        None => "starting...".to_string(),
-        Some(shared) => {
-            let rooms = shared.rooms();
-            if !rooms.error.is_empty() {
-                clip(&format!("error: {}", rooms.error), 72)
-            } else if rooms.list.is_empty() {
-                "looking for one...".to_string()
-            } else {
-                let open = rooms.list.iter().filter(|room| !room.full).count();
-                format!("{} listed, {} open", rooms.list.len(), open)
-            }
-        }
-    };
-    unsafe { put(out, capacity, &line) }
-}
-
-/// Moves the switch and the status-line row when something else changed them
-/// (`settings.ini` edited by hand), and keeps the public lobby list current.
-unsafe extern "C" fn on_tick(_user: *mut c_void, _dt: f64) {
-    let started = START.get_or_init(Instant::now);
-    let now = started.elapsed().as_millis() as u64;
-    if now.saturating_sub(LAST_TICK.load(Ordering::Relaxed)) < 250 {
-        return;
-    }
-    LAST_TICK.store(now, Ordering::Relaxed);
-    let Some(api) = api() else { return };
-    let context = ctx(api);
-
-    if let Some(cfg) = crate::game::live_config() {
-        set_row(api, context, &SEEN_ON, &ON, if cfg.enabled { 1 } else { 0 });
-    }
-    let hud = if crate::game::hud_shown() { 1 } else { 0 };
-    set_row(api, context, &SEEN_HUD, &HUD_ROW, hud);
-    refresh_rows(api, context);
-}
-
-/// Points a toggle at `value` when it changed since the last look.  Our own
-/// click is applied by the network thread and comes back the same, so it only
-/// ever costs a redundant `item_set_toggle`.
-fn set_row(api: &ApiV1, context: *mut c_void, seen: &AtomicI32, row: &AtomicI32, value: i32) {
-    let last = seen.load(Ordering::Relaxed);
-    if last == value {
-        return;
-    }
-    seen.store(value, Ordering::Relaxed);
-    if last < 0 {
-        return; // the first look: the row was created with it
-    }
-    let item = row.load(Ordering::Relaxed);
-    if item > 0 && api.size as usize >= field_end(offset_of!(ApiV1, item_set_toggle)) {
-        unsafe { (api.item_set_toggle)(context, item as u32, value) };
-    }
-}
-
 /// `size` covers the field at `offset` (one pointer).
 const fn field_end(offset: usize) -> usize {
     offset + size_of::<*const c_void>()
@@ -536,188 +350,9 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
         return UNSUPPORTED_ABI;
     }
     API.store(table as *mut ApiV1, Ordering::SeqCst);
-    let context = ctx(api);
-    // LinkoArts: before the page, so a menu Kerosene could not make does not
-    // also cost the spawns.
+    // LinkoArts: no page, no rows, no tick: the menu is F10's
+    // (`Multi/command.ini`), and Kerosene's Addons list only names the addon.
     subscribe_spawns(api);
-
-    // The page: the same five things the overlay does, in Kerosene's menu.
-    let page = unsafe { (api.menu_create)(context, c"Multiplayer".as_ptr()) };
-    if page == 0 {
-        return 1;
-    }
-    let cfg = crate::game::live_config().unwrap_or_default();
-
-    unsafe { (api.add_header)(context, page, c"Lobby".as_ptr()) };
-    let on = unsafe {
-        (api.add_toggle)(
-            context,
-            page,
-            c"On".as_ptr(),
-            c"Send your position to the lobby and draw the other players.".as_ptr(),
-            if cfg.enabled { 1 } else { 0 },
-            on_toggle,
-            core::ptr::null_mut(),
-        )
-    };
-    ON.store(on as i32, Ordering::Relaxed);
-    SEEN_ON.store(if cfg.enabled { 1 } else { 0 }, Ordering::Relaxed);
-
-    let _ = unsafe {
-        (api.add_text_input)(
-            context,
-            page,
-            c"Name".as_ptr(),
-            c"The name the other players see.".as_ptr(),
-            c"2-20 of A-Z a-z 0-9 _ . -".as_ptr(),
-            cstring(&cfg.name).as_ptr(),
-            on_name,
-            core::ptr::null_mut(),
-        )
-    };
-
-    let _ = unsafe {
-        (api.add_info)(
-            context,
-            page,
-            c"State".as_ptr(),
-            c"What the mod is doing right now.".as_ptr(),
-            state_text,
-            core::ptr::null_mut(),
-        )
-    };
-    let _ = unsafe {
-        (api.add_info)(
-            context,
-            page,
-            c"Players".as_ptr(),
-            c"Who the lobby has, right now.".as_ptr(),
-            players_text,
-            core::ptr::null_mut(),
-        )
-    };
-
-    let _ = unsafe { (api.add_header)(context, page, c"Lobby actions".as_ptr()) };
-    let _ = unsafe {
-        (api.add_action)(
-            context,
-            page,
-            c"Create a private lobby".as_ptr(),
-            c"A 6-character code is made for your friends.".as_ptr(),
-            create_private,
-            core::ptr::null_mut(),
-        )
-    };
-    let _ = unsafe {
-        (api.add_action)(
-            context,
-            page,
-            c"Create a public lobby".as_ptr(),
-            c"Listed for everyone, no code.".as_ptr(),
-            create_public,
-            core::ptr::null_mut(),
-        )
-    };
-    let _ = unsafe {
-        (api.add_text_input)(
-            context,
-            page,
-            c"Join with a code".as_ptr(),
-            c"Enter the code of a private lobby.".as_ptr(),
-            c"6 letters or digits".as_ptr(),
-            c"".as_ptr(),
-            on_code,
-            core::ptr::null_mut(),
-        )
-    };
-    let _ = unsafe {
-        (api.add_action)(
-            context,
-            page,
-            c"Leave".as_ptr(),
-            c"Leave the lobby and stay out until switched on again.".as_ptr(),
-            leave,
-            core::ptr::null_mut(),
-        )
-    };
-
-    // The public list is a page of its own behind a link: the lobby actions
-    // stay one press from the top, and the list can be as long as the nodes
-    // make it without pushing them down.
-    let lobbies = unsafe { (api.menu_create)(context, c"Public lobbies".as_ptr()) };
-    if lobbies != 0 {
-        let _ = unsafe {
-            (api.add_link)(
-                context,
-                page,
-                c"Public lobbies".as_ptr(),
-                c"Join a lobby someone listed.".as_ptr(),
-                lobbies,
-            )
-        };
-        let _ = unsafe {
-            (api.add_action)(
-                context,
-                lobbies,
-                c"Refresh".as_ptr(),
-                c"Ask the nodes for the list again.".as_ptr(),
-                refresh_list,
-                core::ptr::null_mut(),
-            )
-        };
-        let _ = unsafe {
-            (api.add_info)(
-                context,
-                lobbies,
-                c"List".as_ptr(),
-                c"What the nodes answered.".as_ptr(),
-                list_text,
-                core::ptr::null_mut(),
-            )
-        };
-        let mut rows = [0u32; LOBBY_ROWS];
-        for (index, slot) in rows.iter_mut().enumerate() {
-            // `user` is the row's index plus one, so `join_listed` reads it back.
-            *slot = unsafe {
-                (api.add_action)(
-                    context,
-                    lobbies,
-                    c"looking for one...".as_ptr(),
-                    c"Join this public lobby.".as_ptr(),
-                    join_listed,
-                    (index + 1) as *mut c_void,
-                )
-            };
-            if *slot != 0 && api.size as usize >= field_end(offset_of!(ApiV1, item_set_visible)) {
-                let _ = unsafe { (api.item_set_visible)(context, *slot, 0) };
-            }
-        }
-        if let Ok(mut slots) = ROWS.lock() {
-            *slots = rows;
-        }
-    }
-
-    let _ = unsafe { (api.add_header)(context, page, c"Display".as_ptr()) };
-    // LinkoArts: the key is `hud_key`, F8 only by default.
-    let hud_desc = cstring(&format!(
-        "The line at the top of the screen ({}).",
-        crate::game::hud_key_label()
-    ));
-    let hud = unsafe {
-        (api.add_toggle)(
-            context,
-            page,
-            c"Status line".as_ptr(),
-            hud_desc.as_ptr(),
-            i32::from(crate::game::hud_shown()),
-            on_hud,
-            core::ptr::null_mut(),
-        )
-    };
-    HUD_ROW.store(hud as i32, Ordering::Relaxed);
-    SEEN_HUD.store(if crate::game::hud_shown() { 1 } else { 0 }, Ordering::Relaxed);
-
-    let _ = unsafe { (api.register_tick)(context, on_tick, core::ptr::null_mut()) };
     OK
 }
 
@@ -730,172 +365,7 @@ pub extern "C" fn kerosene_addon_shutdown() {
     }
 }
 
-// ---- Wording and small conversions ---------------------------------------
-
-/// What the mod is doing, in one short line.
-fn state_line() -> String {
-    let Some(shared) = crate::game::shared() else {
-        return "starting...".into();
-    };
-    let status = shared.status();
-    if !status.enabled {
-        return "off".into();
-    }
-    if !status.error.is_empty() {
-        return clip(&format!("error: {}", status.error), 72);
-    }
-    if !status.connected {
-        return "connecting...".into();
-    }
-    let place = if !status.code.is_empty() {
-        format!("lobby {}", status.code)
-    } else if !status.room.is_empty() {
-        format!("public lobby {}", status.room)
-    } else {
-        "in a lobby".into()
-    };
-    let role = if status.role == "host" { "host" } else { "client" };
-    format!("{place} as {role} - {} player(s), {} ms", shared.peers().len().max(1), status.ping_ms)
-}
-
-/// Who is in the lobby: the other players, then this one.
-fn players_line() -> String {
-    let Some(shared) = crate::game::shared() else {
-        return "-".into();
-    };
-    let peers = shared.peers();
-    if peers.is_empty() {
-        return "-".into();
-    }
-    let names: Vec<&str> = peers.iter().map(|(_, p)| p.name.as_str()).collect();
-    clip(&names.join(", "), 72)
-}
-
-/// Points the list's rows at what the nodes answered, and asks for the list
-/// while Kerosene's menu is open.
-fn refresh_rows(api: &ApiV1, context: *mut c_void) {
-    let Some(shared) = crate::game::shared() else { return };
-    // The service keeps a list for 30 s; ask while the menu is up, and not
-    // while the player is in the game.
-    if api.size as usize >= field_end(offset_of!(ApiV1, get_state))
-        && unsafe { (api.get_state)(context) } & MENU_OPEN != 0
-    {
-        shared.ask_lobbies();
-    }
-    let shown: Vec<Room> = shared.rooms().list.into_iter().take(LOBBY_ROWS).collect();
-    let labels: Vec<String> = shown.iter().map(room_label).collect();
-    let rows = ROWS.lock().map(|rows| *rows).unwrap_or([0; LOBBY_ROWS]);
-    let Ok(mut listed) = LISTED.lock() else { return };
-    let relabel = listed.1 != labels;
-    for (index, item) in rows.iter().enumerate() {
-        let item = *item;
-        if item == 0 {
-            continue;
-        }
-        if api.size as usize >= field_end(offset_of!(ApiV1, item_set_visible)) {
-            let _ = unsafe { (api.item_set_visible)(context, item, i32::from(index < shown.len())) };
-        }
-        if let Some(room) = shown.get(index) {
-            if api.size as usize >= field_end(offset_of!(ApiV1, item_set_description)) {
-                let _ = unsafe {
-                    (api.item_set_description)(context, item, cstring(&room_desc(room)).as_ptr())
-                };
-            }
-        }
-        if relabel {
-            if let Some(label) = labels.get(index) {
-                let _ = unsafe { (api.item_set_label)(context, item, cstring(label).as_ptr()) };
-            }
-        }
-    }
-    listed.0 = shown;
-    listed.1 = labels;
-}
-
-/// A listed lobby on one row: its id, how full it is, and what it plays.
-fn room_label(room: &Room) -> String {
-    let id = room.id.strip_prefix("public::").unwrap_or(&room.id);
-    let id: String = id.chars().take(8).collect();
-    let space = if room.max == 0 {
-        room.players.to_string()
-    } else {
-        format!("{}/{}", room.players, room.max)
-    };
-    let mut label = format!("{id}   {space}   {}", if room.full { "full" } else { "open" });
-    if !room.class.is_empty() {
-        label.push_str("   ");
-        label.push_str(&clip(&room.class, 16));
-    }
-    label
-}
-
-/// What the row says once it is picked: who is in it, where, and that picking
-/// it leaves whatever lobby the player is in.
-fn room_desc(room: &Room) -> String {
-    let mut parts = vec![if room.max == 0 {
-        format!("{} player(s)", room.players)
-    } else {
-        format!("{}/{} players", room.players, room.max)
-    }];
-    if !room.status.is_empty() {
-        parts.push(clip(&room.status, 24));
-    }
-    if !room.region.is_empty() {
-        parts.push(clip(&room.region, 12));
-    }
-    if !room.node.is_empty() {
-        parts.push(clip(&room.node, 24));
-    }
-    let how = if room.full {
-        "It is full: no room to join."
-    } else {
-        "Join it, leaving whatever lobby you are in."
-    };
-    clip(&format!("{} - {how}", parts.join(" - ")), 160)
-}
-
-fn clip(text: &str, chars: usize) -> String {
-    if text.chars().count() <= chars {
-        return text.to_string();
-    }
-    let head: String = text.chars().take(chars.saturating_sub(2)).collect();
-    format!("{head}..")
-}
-
-/// Writes UTF-8, NUL-terminated, at most `capacity` bytes (Kerosene's limit).
-unsafe fn put(out: *mut c_char, capacity: u32, line: &str) {
-    if out.is_null() || capacity == 0 {
-        return;
-    }
-    let bytes = line.as_bytes();
-    let n = bytes.len().min(capacity as usize - 1);
-    unsafe {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), out as *mut u8, n);
-        *out.add(n) = 0;
-    }
-}
-
-/// A corner message, as the overlay's notes are shown.
-unsafe fn notify(line: &str) {
-    let Some(api) = api() else { return };
-    let line = line.replace('\0', "");
-    if let Ok(text) = CString::new(line) {
-        unsafe { (api.notify)(ctx(api), text.as_ptr()) };
-    }
-}
-
-/// Reads a string Kerosene passes in.
-unsafe fn text_of(value: *const c_char) -> String {
-    if value.is_null() {
-        return String::new();
-    }
-    unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned()
-}
-
-/// A NUL-terminated copy for a call, kept alive for the length of the call.
-fn cstring(value: &str) -> CString {
-    CString::new(value.replace('\0', "")).unwrap_or_default()
-}
+// ---- Small conversions ---------------------------------------------------
 
 /// A fixed-size, NUL-terminated C string, cut to what the field holds.
 const fn fixed<const N: usize>(text: &[u8]) -> [u8; N] {
@@ -952,14 +422,6 @@ mod tests {
         let want = Spawned { entity: [7, 8], model: 0xAB, vehicle: true };
         assert!(spawned().contains(&want));
         keep(|s| *s != want);
-    }
-
-    #[test]
-    fn a_long_text_is_cut_and_terminated() {
-        let mut buffer = [0x7fu8; 8];
-        unsafe { put(buffer.as_mut_ptr() as *mut c_char, 8, "abcdefghij") };
-        assert_eq!(&buffer[..7], b"abcdefg");
-        assert_eq!(buffer[7], 0);
     }
 
     #[test]

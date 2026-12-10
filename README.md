@@ -10,6 +10,79 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### Controlled from LinkoArts' interface, not Kerosene's menu
+
+In this version the mod has **no page in Kerosene's menu** (no Addons > Kerosene Multi, no public
+lobby page) and takes **no key for a menu**. It is driven from:
+
+- **LinkoArts build's F10 → Linkomods → «Пати»** (Party): switch on/off, create a private or public
+  lobby, join by code, pick a public lobby, leave, refresh the list, see who is in the lobby;
+- **LinkoArts Launcher's Mods page**, which edits `Multi/settings.ini` (re-read once a second).
+
+The mod's own keys are only the status line's `hud_key` (F8 by default) and the player list's
+`players_key` (held). It is still a Kerosene addon, but only to receive Kerosene's spawn events (see
+below). The author's sections [Playing](#playing) steps 2–4 and
+[The menu (Addons > Kerosene Multi)](#the-menu-addons--kerosene-multi) describe his version, not this one.
+
+The files, all in `mods\Multi\` beside `Multi.asi` (plain `key=value` text, UTF-8):
+
+**`command.ini`** — one order, written by F10 (write it to a temporary name and rename it, so it is
+never read half-written). The mod looks for it every 250 ms, acts once per new `id`, deletes it, and
+ignores a file without an `id` and an `id` equal to the last one it answered. A file older than 30 s
+(left behind while the game was not running) is answered `stale` and not obeyed.
+
+```ini
+id=1733850000123          ; any text up to 64 characters, new for each order
+command=join_room
+room=public::abc          ; join_room: the full id from lobbies.ini
+node=rs-eu-fr-one         ; join_room: the node from lobbies.ini (may be empty)
+```
+
+| `command` | keys | does |
+|---|---|---|
+| `create_private` | – | leave the lobby, create a private one (a 6-character code) |
+| `create_public` | – | leave the lobby, create a public one (listed, no code) |
+| `join_code` | `code` | join a private lobby by its 6 letters/digits |
+| `join_room` | `room`, `node` | join a listed public lobby |
+| `leave` | – | leave and stay out until another order |
+| `refresh` | – | fetch the public lobby list once (`lobbies.ini`) |
+| `enabled` | `value` = `1`/`0` | switch the mod on or off |
+
+Creating or joining while the mod is off switches it on first. Each order is kept in
+`settings.ini` (`enabled`, `lobby_code`, `lobby_public`, `lobby_room`/`lobby_node`; `leave` clears
+the lobby), so a restart does the same. The outcome goes into **`status.ini`** as
+`command=<id>:ok` (taken; the result of a join shows in `state`, `code`, `room` a moment later) or
+`command=<id>:error:<reason>` (`bad code`, `no room`, `full`, `bad value`, `no command`,
+`unknown command`, `stale`); the line is `command=` until the first order. All other keys of
+`status.ini` are as before.
+
+**`lobbies.ini`** — the public lobby list, written whole (temporary file + rename) each time it is
+fetched: when the mod is switched on (startup included) and after `refresh`, never on its own while
+you play (at most one fetch every 3 s).
+
+```ini
+[list]
+state=ok                  ; loading, ok, or error:<reason>
+updated=1733850000        ; unix seconds this file was written
+count=1
+[lobby]                   ; one per listed lobby
+room=public::abc          ; give it to join_room as is
+node=rs-eu-fr-one
+players=3
+max=8                     ; 0: unknown
+open=1                    ; 0: full
+name=abc   3/8   open   crack
+class=crack
+region=eu-fr
+status=open
+```
+
+(The `;` notes above are explanation only: the real file has none.) While `state=loading` or
+`error:...` the `[lobby]` sections are the last list fetched. In `command.ini` a note after a value
+is allowed when a space or tab comes before the `;`.
+
+### Other changes
+
 - **What a player spawns from Kerosene's menu reaches the lobby.** The author's Kerosene addon
   ([`src/addon.rs`](src/addon.rs), addon API 1.1, Kerosene 0.10.0 and later) also subscribes to
   `KEROSENE_EVENT_ENTITY_SPAWNED`. A client sends the peds and vehicles Kerosene made for it that
@@ -28,9 +101,8 @@ LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 - **A public lobby can be shared through MurCHAT:** with no code, `Multi/status.ini` also has its `room`
   and `node_id`, which LinkoArts Launcher turns into an invite friends can join.
 - **The status line's key is a setting**, `hud_key` (F8 by default; wherever this README says `F8`, it
-  is this key): a LinkoArts build uses F8 for its car camera, and its launcher sets F3. The `Status
-  line` row of the Addons page names the key in use.
-- The addon is listed in Kerosene as "Kerosene Multi (LinkoArts)".
+  is this key): a LinkoArts build uses F8 for its car camera, and its launcher sets F3.
+- The addon is listed in Kerosene as "Kerosene Multi (LinkoArts)", with no page of its own.
 
 LinkoArts' own walking pace for remote players (from two packets apart, aimed ahead) is gone since
 the author's 1.1.1: his interpolated puppets and walk tasks (`gait`) do the same job.

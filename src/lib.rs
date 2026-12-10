@@ -13,11 +13,13 @@
 //!
 //! [`netio`] and [`ws`] are the network plumbing (`native-tls` plus a small
 //! WebSocket client), [`proto`] is the ROCKNITE protocol, [`config`] the
-//! `Multi/settings.ini` file, [`live`] the settings and status files the Addons
-//! page shares with the mod, [`entities`] the neighbourhood the host replicates,
-//! and [`model`] the game's model keys.
+//! `Multi/settings.ini` file, [`live`] the settings, status and lobby-list files
+//! LinkoArts' F10 menu and launcher share with the mod, [`control`] the orders
+//! F10 leaves in `Multi/command.ini`, [`entities`] the neighbourhood the host
+//! replicates, and [`model`] the game's model keys.
 
 pub mod config;
+pub mod control;
 pub mod entities;
 pub mod glide;
 pub mod live;

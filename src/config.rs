@@ -5,7 +5,7 @@
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// Run at all: the switch Kerosene's Addons page turns.  Off until the
+    /// Run at all: the switch F10's Party page and LinkoArts Launcher turn.  Off until the
     /// player turns it on: a mod that dials out on its
     /// own the first time it is installed does not.
     pub enabled: bool,
@@ -17,7 +17,7 @@ pub struct Config {
     /// the code instead.
     pub lobby_code: String,
     /// Create a public lobby (listed for everyone, no code) instead of a
-    /// private one.  The Addons page sets this when it creates one.
+    /// private one.  F10 sets this when it creates one.
     pub lobby_public: bool,
     /// A public lobby to join, by the id the lobby list shows, and the node
     /// that hosts it.  Empty: none.
@@ -186,11 +186,12 @@ impl Config {
     pub fn to_text(&self) -> String {
         let c = self;
         format!(
-            "# Kerosene Multi - settings.  Kerosene's Addons page edits the first\n\
-             # three of them live; the rest are read when the game starts.\n\
+            "# Kerosene Multi - settings.  LinkoArts' F10 menu (Linkomods > Party)\n\
+             # and LinkoArts Launcher edit the switch and the lobby live; the rest\n\
+             # are read when the game starts.\n\
              \n\
-             # Off until you turn it on: open Addons > Kerosene Multi.  0: nothing\n\
-             # is sent and no ped is drawn.\n\
+             # Off until you turn it on: F10 > Linkomods > Party, or the launcher's\n\
+             # Mods page.  0: nothing is sent and no ped is drawn.\n\
              enabled={}\n\
              # Where the node list comes from (no account needed: players without\n\
              # one are placed in the `crack` lobby, which is what this mod uses).\n\
@@ -201,10 +202,10 @@ impl Config {
              # the code is then shown on screen and in ViceHook.log.\n\
              lobby_code={}\n\
              # Create a public lobby (listed for everyone, no code) instead of\n\
-             # a private one.  Set by the Addons page.\n\
+             # a private one.  Set by F10 when it creates one.\n\
              lobby_public={}\n\
              # A public lobby to join, by the id the lobby list shows, and the\n\
-             # node that hosts it.  Empty: none.  Set by the Addons page.\n\
+             # node that hosts it.  Empty: none.  Set by F10 when it joins one.\n\
              lobby_room={}\n\
              lobby_node={}\n\
              # Shown to the other players (2-20 characters, A-Z a-z 0-9 _ . -).\n\
