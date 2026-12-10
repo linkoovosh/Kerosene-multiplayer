@@ -1,15 +1,50 @@
 # Kerosene Multi
 
 > **This is LinkoArts' version** of [Satanas1275's Kerosene Multi](https://github.com/Satanas1275/Kerosene-multiplayer)
-> (branch `linkoarts`; CC BY-NC-SA 4.0, free, non-commercial). What LinkoArts changed is at the end:
-> [LinkoArts' changes](#linkoarts-changes). Everything else is the author's.
+> (branch `linkoarts`; CC BY-NC-SA 4.0, free, non-commercial). The mod is Satanas1275's: everything
+> below [LinkoArts' changes](#linkoarts-changes) is the author's own text, for his 1.1.1.
+
+## LinkoArts' changes
+
+This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by LinkoArts, under the
+same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
+LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
+
+- **What a player spawns from Kerosene's menu reaches the lobby.** The author's Kerosene addon
+  ([`src/addon.rs`](src/addon.rs), addon API 1.1, Kerosene 0.10.0 and later) also subscribes to
+  `KEROSENE_EVENT_ENTITY_SPAWNED`. A client sends the peds and vehicles Kerosene made for it that
+  still exist (16 nearest within 400 m) on a packet of its own, `{"t":"o","o":[...]}`, as often as
+  the street (`ent_hz`); every other player draws them as puppets, one set per player, the way a
+  client draws the host's street, and the host leaves them out of its street. The host's own
+  spawns already go in its street, so it sends none: a lobby with the author's version still sees
+  them as before, and that version ignores the new packet. Without events (a Kerosene before
+  addon API 1.1) spawns stay local, and Kerosene's log says so.
+- **The other players look as they do in their own game.** The state packet carries the model of
+  the player's ped (`"pm"`, hex text like the author's other model keys); the puppet is made of it
+  (on foot) and falls back to `ped_model` when this game will not make it within ten seconds.
+- **Who is in the lobby, and where they are,** in `Multi/status.ini` for LinkoArts' F10 (its Party list): a
+  `[player]` section each, `state` = `playing` (packets come), `lost` (none for 3 s), `connecting` (in the lobby,
+  still loading) or `left` (in the last minute), and `me` = this player's name.
+- **A public lobby can be shared through MurCHAT:** with no code, `Multi/status.ini` also has its `room`
+  and `node_id`, which LinkoArts Launcher turns into an invite friends can join.
+- **The status line's key is a setting**, `hud_key` (F8 by default; wherever this README says `F8`, it
+  is this key): a LinkoArts build uses F8 for its car camera, and its launcher sets F3. The `Status
+  line` row of the Addons page names the key in use.
+- The addon is listed in Kerosene as "Kerosene Multi (LinkoArts)".
+
+LinkoArts' own walking pace for remote players (from two packets apart, aimed ahead) is gone since
+the author's 1.1.1: his interpolated puppets and walk tasks (`gait`) do the same job.
+Releases are built by GitHub Actions from this branch
+([`.github/workflows/release.yml`](.github/workflows/release.yml)), free.
+
+---
 
 Co-op for America on ViceHook: the players of a lobby see each other in free roam.
 Built as `Multi.asi`, installed beside `ViceHook.dll`.
 
-This repository is **the mod only**. Kerosene, the menu that loads ViceHook and
-draws the Multiplayer page, is a separate project: nothing here needs its
-sources, and nothing here is part of the emulator.
+This repository is **the mod only**. [Kerosene](https://kerosene.gg), the menu that loads ViceHook and
+carries the mod's page, is a separate project: nothing here needs its sources,
+and nothing here is part of the emulator.
 
 There is no server of ours. The [ROCKNITE](https://online-services.rocknite-studio.com/nodes.json)
 nodes relay each player's packets to the other members of the lobby, which is
@@ -25,13 +60,14 @@ traffic or the story, which each game simulates from its own save.
 
 1. `./install.sh` builds and installs `Multi.asi` + `Multi/settings.ini` in the
    prefix's mods folder (`%LOCALAPPDATA%\victory\mods`).
-2. In game, press **1**: the mod's own page opens. The mod ships **off**
-   (`enabled=0`), so nothing is dialed out until that switch is on.
+2. In game, open Kerosene's menu, then **Addons > Kerosene Multi >
+   Multiplayer**: that is the mod's page. The mod ships **off** (`enabled=0`),
+   so nothing is dialed out until that switch is on.
 3. Create a **private lobby** from that page: it shows its 6-character code
    (top of the screen, and `ViceHook.log`). Or create a **public** one, which
    has no code and appears in everyone's lobby list.
-4. The others join it from the same page — `join with a code`, or
-   `public lobbies` for the listed ones.
+4. The others join it from the same page — `Join with a code`, or `Public
+   lobbies` for the listed ones.
 
 The player who created the lobby is the **host** and says so on the status line;
 the others are `client`s and copy its world. A lobby made by two players who both
@@ -56,37 +92,34 @@ network namespace with no interface — nothing it loads can dial out — so a m
 that does fails on every address, IPv4 included. Set `VICTORY_NET=1` in the
 emulator's `run.conf` (or run `VICTORY_NET=1 ./run.sh play` once).
 
-`F8` shows and hides the status line (the menu's `UI: shown/hidden` does the
+`F8` shows and hides the status line (the page's `Status line` row does the
 same, and remembers it). It sits at the top centre, in a box of a fixed width,
 and says what matters at a glance: the lobby code, how many players are in it,
 whether you are the host or a client, and the node. **Hold `players_key`** —
 `alt` by default — to list who is there; let go and the list goes away again.
 Any key name works (`tab`, `shift`, `f7`, `p`, `0x12`).
 
-## The menu (key `1`)
+## The menu (Addons > Kerosene Multi)
 
-Key `1` opens the mod's own page, from anywhere in the game. Kerosene's
-Multiplayer tab is still there and still works; this page is the one that does
-the whole job, and both can be open without interfering.
+The mod is an **addon**: Kerosene's own menu carries it, under
+**Addons > Kerosene Multi > Multiplayer**. The public lobby list is one row
+further, on its own page. There is no second menu of the mod's own any more:
+the status line and the player list are all it draws in the game.
 
 | Entry | What it does |
 |---|---|
-| `Multi: on/off` | The switch. Off: nothing is sent, no ped is drawn. It is `enabled=` in the file, so it survives a restart. |
-| `UI: shown/hidden` | Hides the line at the top of the screen (the same as `F8`), and remembers it. The menu itself still opens with `1`. |
-| `name:` | Your name, as the others see it. Changing it disconnects you from the lobby and dials **that same lobby** again under the new name — by its code if it is private, by its id if it is public. If the lobby no longer exists (host gone, last player left, admin deleted it), it does **not** make a new one: you stay offline until you pick a lobby. |
-| `create a private lobby` | A lobby of your own with a 6-character code, shown at the top of the screen. |
-| `create a public lobby` | A lobby of your own, listed for everyone: no code. |
-| `join with a code` | Type a private lobby's 6 characters. |
-| `public lobbies` | The listed lobbies: id, class, state, players, region. `enter` joins the selected one on the node that hosts it. The list refreshes itself while it is open (the service publishes it with a 30 s ttl). |
-| `leave` | Leave the lobby and stay out until you pick another. |
+| `On` | The switch. Off: nothing is sent, no ped is drawn. It is `enabled=` in the file, so it survives a restart. |
+| `Status line` | Hides the line at the top of the screen (the same as `F8`), and remembers it. |
+| `Name` | Your name, as the others see it. Changing it disconnects you from the lobby and dials **that same lobby** again under the new name — by its code if it is private, by its id if it is public. If the lobby no longer exists (host gone, last player left, admin deleted it), it does **not** make a new one: you stay offline until you pick a lobby. |
+| `Create a private lobby` | A lobby of your own with a 6-character code, shown at the top of the screen. |
+| `Create a public lobby` | A lobby of your own, listed for everyone: no code. |
+| `Join with a code` | Type a private lobby's 6 characters. |
+| `Public lobbies` | A page of its own: id, players, full or open, class. `Refresh` asks the nodes again, and the list keeps itself fresh while Kerosene's menu is open (the service publishes it with a 30 s ttl). Picking a row joins it on the node that hosts it. |
+| `Leave` | Leave the lobby and stay out until you pick another. |
+| `State`, `Players` | What the mod is doing, and who is in it, live. |
 
-`up`/`down` move, `enter` acts (on the two switches, `left`/`right` also flip
-them), `esc` leaves a field first and closes the page second. While the page is
-open it keeps the keyboard from the game (ViceHook's `blockGameInput`), so the
-arrows do not walk the character and `enter` does not fire; the keys that close
-it stay its own until they are let go. That is also why the page reads keys from
-ViceHook's keyboard handler: once input is blocked, the system's key state
-answers "nothing" to every plugin, this one included.
+Kerosene keeps the keyboard while its menu is up, so the game does not walk,
+drive or fire behind it; the mod itself never takes the keys any more.
 
 ## Giving it to someone else
 
@@ -107,28 +140,25 @@ What they need besides that:
 
 Nothing to build on their side, and no account.
 
-## The Multiplayer page in Kerosene's menu
+## Addon, not a patch
 
-Kerosene's menu carries a **Multiplayer** page with the same information and
-the two things it always had: a switch that takes the mod off the network (and
-removes the other players' peds) and puts it back, and the lobby code and your
-name. The menu's usual hotkey, then Main Menu → Multiplayer, reach it; no key of
-its own opens it, since key `1` belongs to the mod's page. It
-lives in Kerosene's own sources, not here. The mod's own page on key `1` is the
-full one (see above); Kerosene's is kept as it was.
+The mod used to patch a **Multiplayer** page into Kerosene's own sources
+(`Kerosene/src/multi.cpp`). Kerosene 0.10 dropped that page and grew an addon
+API, so the mod is a plain addon now: nothing of Kerosene is edited, and a
+Kerosene update no longer takes the page away.
 
-The two mods share no memory. The page edits `Multi/settings.ini`, which is
-re-read here once a second (a change drops the session and redials with it),
-and it shows `Multi/status.ini`, which the mod rewrites once a second. Because
-the page is inside `Kerosene.asi`, it needs a Kerosene built from source.
+The two still share no memory. The page writes `Multi/settings.ini`, which is
+re-read here once a second (a change drops the session and redials with it), and
+it reads `Multi/status.ini`, which the mod rewrites once a second. Editing
+either file by hand does the same thing.
 
 ## What it syncs
 
 | | |
 |---|---|
-| Position, heading | 20 times a second (`sync_hz`), eased between packets |
+| Position, heading | 20 times a second (`sync_hz`), walked frame by frame between the last two packets |
 | Health, alive/dead | each packet |
-| Remote player | a ped of `ped_model` (the protagonist by default), invincible, walking where its packets say |
+| Remote player | a ped of `ped_model` (the protagonist by default), invincible, drawn along the segment its two last packets describe instead of jumping at each one |
 | A player in a car | the car crosses over with them: model, position and heading in the packet, rebuilt and driven on the other side |
 | Clock, weather, wanted level | read in the host's game, in every packet, applied by the clients |
 | Host / client | the player who created the lobby owns the world; the status line says which one it is |
@@ -177,6 +207,25 @@ ped that has made no progress for 1.6 s — behind a wall — or a car stuck for
 2.5 s. That placement is also what a lobby with `peds_walk=0` or `drivers=0`
 uses for everything, which is the old, carried behaviour.
 
+**The other players are not carried like that.** A remote player's packet gives
+a segment — where it was and where it is now, `sync_hz` apart — and the puppet
+is placed *inside* that segment on every frame ([`src/glide.rs`](src/glide.rs)):
+a peer walking the street is drawn walking at the game's own frame rate, not
+moved a packet's worth of ground at a time, which is what read as a teleport
+every few seconds. Tasking the ped to walk to the packet itself reads worse: the
+task starts when that position is already stale, and a task that never finishes
+is only corrected by a placement, which is the jump. A packet lost on the way
+does not freeze the puppet either: it is carried a quarter of a segment past the
+newest packet, and waits there for the next one.
+
+The ped has a gait too. This build has **no animation task** (`TASK_PLAY_ANIM`
+is not among GTA VI 1.0.2.1's natives, as Kerosene's `npc.cpp` found), so the
+only walking the engine plays is the one a walk task asks for. The puppet is
+given `TASK_GO_STRAIGHT_TO_COORD` aimed **25 m past** the player, along the way
+they are going, refreshed every 0.7 s: it never arrives, so it never stops
+walking, and the placement above keeps it exactly on the interpolated spot. A
+player who stops has their tasks cleared (`CLEAR_PED_TASKS`) so the ped idles.
+
 There are no ids on the wire and none are needed: an entity reference means
 nothing in another game, and the pool hands a freed slot to whatever is created
 next. So a snapshot entry is matched to the nearest puppet of the same model,
@@ -216,7 +265,10 @@ script cannot carry the story machine from one game to another.
 
 The local ped is read with `PLAYER_PED_ID` / `GET_ENTITY_COORDS` /
 `GET_ENTITY_HEADING` / `GET_ENTITY_HEALTH`; remote ones are moved with
-`SET_ENTITY_COORDS_NO_OFFSET`, and their velocity is zeroed each frame:
+`SET_ENTITY_COORDS_NO_OFFSET` once per frame on the segment, with the velocity
+that segment implies: a task does not move them (`TASK_GO_STRAIGHT_TO_COORD`
+left the double standing while the packets walked away), and there is no
+animation task on this build, so they slide on their idle clip:
 `SET_ENTITY_COORDS` places a ped's *centre*, so the puppets hovered their own
 height above the ground, gravity pulling them down between two packets. Model names become keys with the game's own hash
 (MurmurHash3_x64_128, low 64 bits), checked in [`src/model.rs`](src/model.rs)
@@ -239,7 +291,8 @@ that path is unavailable, so a build where it works needs none of it.
 | [`src/proto.rs`](src/proto.rs) | the envelopes and our packet (`{"t":"s","n":…,"p":[…],"h":…,"hp":…,"a":…,"r":"host","w":{"tm":[21,40],"wt":…,"wl":3}}`) |
 | [`src/entities.rs`](src/entities.rs) | the host's peds and vehicles on the wire, and matching them to the puppets a client draws |
 | [`src/share.rs`](src/share.rs) | what the net thread and the script fiber exchange |
-| [`src/live.rs`](src/live.rs) | the two files Kerosene's Multiplayer page shares with the mod |
+| [`src/addon.rs`](src/addon.rs) | Kerosene's addon page (API 1.1): its rows turn into the same `Command`s |
+| [`src/live.rs`](src/live.rs) | `Multi/settings.ini` and `Multi/status.ini`, re-read and rewritten while the game runs |
 | [`src/game.rs`](src/game.rs) | ViceHook's exports (resolved with `GetProcAddress`), the fiber, the puppets, the HUD |
 | [`src/bin/multiprobe.rs`](src/bin/multiprobe.rs) | the network half without the game |
 
@@ -262,8 +315,8 @@ cargo run --bin synccheck -- --join ABC234
 ```
 
 `test-lobby.sh` is the one-game test without a command to remember: it builds
-`multiprobe` and leaves a lobby up for a day, printing the code to type in
-Kerosene's Multiplayer page.  A `bot` ped then circles your player once you are
+`multiprobe` and leaves a lobby up for a day, printing the code to type in the
+page under Addons > Kerosene Multi.  A `bot` ped then circles your player once you are
 in, and the script prints every packet it receives.
 
 `multiprobe` is the real network code with a fake ped turning in place; it
@@ -324,49 +377,19 @@ target/x86_64-pc-windows-msvc/release/multiprobe.exe --create --seconds 30
 - The menu takes the keyboard while it is open: the game does not walk, drive
   or fire on the keys it reads, and it keeps them until the keys that closed it
   are released. Kerosene's own menu blocks input the same way.
-- The status line and the menu are drawn by ViceHook; while Kerosene's own menu
-  is open both are drawn, which is harmless.
+- The status line and the player list are drawn by ViceHook, over Kerosene's
+  menu when it is open, which is harmless.
 - The default `game_id` is `america`, the product the node list carries for this
   mod. A node that still only knows `gta-vi` will not take it.
 - A play run inside an isolated network namespace cannot reach the nodes; run it
   on the real network.
 
-## LinkoArts' changes
+## Verification note
 
-This branch (`linkoarts`) is Satanas1275's Kerosene Multi with changes by LinkoArts, under the
-same licence (CC BY-NC-SA 4.0, non-commercial):
-
-- **What a player spawns from Kerosene's menu reaches the lobby.** `Multi.asi` is also a Kerosene
-  addon ([`src/addon.rs`](src/addon.rs), addon API 1.1, Kerosene 0.10.0 and later) and hears
-  `KEROSENE_EVENT_ENTITY_SPAWNED`. A client sends the peds and vehicles Kerosene made for it that
-  still exist (16 nearest within 400 m) on a packet of its own, `{"t":"o","o":[...]}`, as often as
-  the street (`ent_hz`); every other player draws them as puppets, one set per player, the way a
-  client draws the host's street, and the host leaves them out of its street. The host's own
-  spawns already go in its street, so it sends none: a lobby with the author's version still sees
-  them as before, and that version ignores the new packet.
-- **The other players look as they do in their own game.** The state packet carries the model of
-  the player's ped (`"pm"`); the puppet is made of it (on foot) and falls back to `ped_model`
-  when this game will not make it within ten seconds.
-- **A walking player's puppet walks.** Its pace is measured between two packets instead of one
-  frame (a packet's step over one frame read as a run, so the puppet ran and walked by turns), and
-  it is sent 0.35 s of its pace ahead of the packet, so it does not stop on each one.
-- **Who is in the lobby, and where they are,** in `Multi/status.ini` for LinkoArts' F10 (its Party list): a
-  `[player]` section each, `state` = `playing` (packets come), `lost` (none for 3 s), `connecting` (in the lobby,
-  still loading) or `left` (in the last minute), and `me` = this player's name.
-- **The author's fixes from his 1.1.0, carried over** (not his menu move into Kerosene): puppets are
-  tasked once per packet, not every frame (the stutter); a player in a car sends the car (a native was
-  given two flags where it takes three); the host's street is read with Kerosene's nearest peds and cars
-  when the game's list cannot be read; the host's tracker steps once per packet (speeds were read as 0);
-  packets go out at 20 Hz. LinkoArts' walking pace from two packets apart is kept, now per packet too.
-- **A public lobby can be shared through MurCHAT:** with no code, `Multi/status.ini` also has its `room`
-  and `node_id`, which LinkoArts Launcher turns into an invite friends can join.
-- **The status line's key is a setting**, `hud_key` (F8 by default): a LinkoArts build uses F8
-  for its car camera, and its launcher sets F3.
-
-Tried by LinkoArts' author with LinkoArts build 0.39 and LinkoArts Launcher 0.6.5 before the first
-release; its tests run on Windows. Releases (`v<author's version>-linkoarts.<n>`) are built by GitHub
-Actions from this branch ([`.github/workflows/release.yml`](.github/workflows/release.yml)), free.
-
+- this mod was made by Satanas1275 (me)
+- my discord is satanas1275
+- my fluxer is Satanas1275#1589
+  
 ## Licence
 
 The mod's own code is under the Creative Commons

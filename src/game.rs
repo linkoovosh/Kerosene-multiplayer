@@ -14,12 +14,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
+use crate::glide::{Glide, shortest_angle};
 use crate::entities;
 use crate::live::Live;
 use crate::model;
 use crate::net;
 use crate::proto::{Gun, Ride, Shot, World};
-use crate::share::{Command, Local, Shared, Status};
+use crate::share::{Local, Shared, Status};
 
 // ---- Win32 -----------------------------------------------------------------
 
@@ -70,7 +71,6 @@ type FnLog = unsafe extern "system" fn(*const u8);
 type FnSpawnPed = unsafe extern "system" fn(u64, Vec3, f32, *mut Entity) -> i32;
 type FnKeyboard = unsafe extern "system" fn(u32, u16, u8, i32, i32, i32, i32);
 type FnKeyboardRegister = unsafe extern "system" fn(FnKeyboard);
-type FnBlockGameInput = unsafe extern "system" fn(u32);
 
 struct Hook {
     script_register: FnScriptRegister,
@@ -85,7 +85,6 @@ struct Hook {
     notify: Option<FnNotify>,
     log: Option<FnLog>,
     keyboard_register: Option<FnKeyboardRegister>,
-    block_game_input: Option<FnBlockGameInput>,
 }
 
 impl Hook {
@@ -119,7 +118,6 @@ impl Hook {
             notify: unsafe { symbol(module, "showNotification") },
             log: unsafe { symbol(module, "logLine") },
             keyboard_register: unsafe { symbol(module, "keyboardHandlerRegister") },
-            block_game_input: unsafe { symbol(module, "blockGameInput") },
         })
     }
 }
@@ -169,6 +167,8 @@ mod id {
     /// lifts a ped by its size, which is what made the puppets hover.
     pub const SET_ENTITY_COORDS_NO_OFFSET: u64 = 0x53E2_5C7A_DC65_CCAE;
     pub const SET_ENTITY_VELOCITY: u64 = 0x9169_2E90_E366_4484;
+    /// How fast the engine itself has the entity moving: the number its gait is
+    /// blended from.
     pub const SET_ENTITY_HEADING: u64 = 0xBA3B_9AE4_30D4_63F9;
     pub const DOES_ENTITY_EXIST: u64 = 0xD1F0_E988_2BD4_2914;
     pub const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
@@ -195,6 +195,30 @@ mod id {
     // Making a puppet *do* something: the engine only animates what it moves
     // itself, so a replicated ped is tasked to walk and a car is driven.
     pub const TASK_GO_STRAIGHT_TO_COORD: u64 = 0xB0E1_9074_2894_A84B;
+    // A double's gait: the walk task again, this time left alive between two
+    // placements, and what the engine says the ped is doing with it.
+    pub const CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED;
+    pub const SET_PED_KEEP_TASK: u64 = 0xF043_FD10_68E2_C789;
+    pub const GET_ENTITY_SPEED: u64 = 0x5ACC_207E_0494_5AEF;
+    pub const IS_PED_WALKING: u64 = 0xD464_F8E5_21B3_E7B4;
+    pub const IS_PED_RUNNING: u64 = 0xE890_D75D_3AD7_9003;
+    pub const IS_PED_SPRINTING: u64 = 0xD3F0_3E97_A81B_A832;
+    pub const GET_PED_DESIRED_MOVE_BLEND_RATIO: u64 = 0x357A_EC12_7AE8_2B59;
+    pub const GET_SCRIPT_TASK_STATUS: u64 = 0x79CD_772A_880E_4147;
+    /// `joaat("SCRIPT_TASK_GO_STRAIGHT_TO_COORD")`: the earlier engines name a
+    /// script task with the `SCRIPT_` prefix when its status is asked for, and
+    /// answer `7` for a name the ped has no task under.  The status asked with
+    /// `joaat("TASK_GO_STRAIGHT_TO_COORD")` was therefore `7` whatever the ped
+    /// was doing.
+    pub const SCRIPT_TASK_WALK_NAME: u64 = 0x7D8F_4411;
+    /// Forces the locomotion clip itself (`gait=2` and `3`), by the names the
+    /// earlier engines use: `joaat("motionstate_walk")` and its siblings.
+    /// Unchecked on this build.
+    pub const FORCE_PED_MOTION_STATE: u64 = 0xB0A8_F235_0D76_9A2F;
+    pub const MOTION_WALK: u64 = 0xD827_C3DB;
+    pub const MOTION_RUN: u64 = 0xFFF7_E7A4;
+    pub const MOTION_SPRINT: u64 = 0xBD88_17DB;
+    pub const MOTION_IDLE: u64 = 0x9072_A713;
     pub const TASK_VEHICLE_DRIVE_TO_COORD: u64 = 0x9A62_8858_1D5D_55D0;
     pub const SET_PED_INTO_VEHICLE: u64 = 0x61E3_F9C2_08A4_F29D;
     pub const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268_240B_6075_56B2;
@@ -320,9 +344,120 @@ unsafe fn place(hook: &Hook, e: Entity, p: [f32; 3]) {
         call(
             hook,
             id::SET_ENTITY_COORDS_NO_OFFSET,
-            &[a, b, xy, zw, 0, 0, 0, (-1.0f32).to_bits() as u64],
+            &[a, b, xy, zw, 0, 0, 0, NO_RADIUS],
         );
-        call(hook, id::SET_ENTITY_VELOCITY, &[a, b, 0, 0]);
+        // `SET_ENTITY_VELOCITY` takes a whole vector: the z cell was missing,
+        // so the engine read whatever the previous native left on the stack
+        // and launched the ped.
+        call(hook, id::SET_ENTITY_VELOCITY, &[a, b, 0, 0, 0]);
+    }
+}
+
+/// Puts a ped on the spot it is drawn at *and* gives it the velocity that spot
+/// implies.  A ped placed with its velocity zeroed is a ped the engine reads as
+/// standing, so it plays its idle clip while it slides along; the walk task is
+/// not enough on its own, because the engine blends the gait from the movement
+/// it sees.  Between two placements the engine then moves the ped by that same
+/// velocity, which is the motion the following placement repeats.
+unsafe fn carry(hook: &Hook, e: Entity, p: [f32; 3], v: [f32; 3]) {
+    let [a, b] = e.cells();
+    let xy = (p[0].to_bits() as u64) | ((p[1].to_bits() as u64) << 32);
+    let zw = p[2].to_bits() as u64;
+    let vxy = (v[0].to_bits() as u64) | ((v[1].to_bits() as u64) << 32);
+    unsafe {
+        call(hook, id::SET_ENTITY_COORDS_NO_OFFSET, &[a, b, xy, zw, 0, 0, 0, NO_RADIUS]);
+        call(hook, id::SET_ENTITY_VELOCITY, &[a, b, vxy, v[2].to_bits() as u64]);
+    }
+}
+
+/// The last cell of `SET_ENTITY_COORDS_NO_OFFSET`: the native takes three flags
+/// *and a float* after the position (`Entity, Vector3, BOOL, BOOL, BOOL,
+/// float` in ViceHook's `natives.h`), and Kerosene passes `-1.0` there in every
+/// call it makes.  With the cell missing the engine read whatever the previous
+/// native had pushed.
+const NO_RADIUS: u64 = (-1.0f32).to_bits() as u64;
+
+/// [`carry`] for a ped that is walking on a task: the same placement, with the
+/// native's first two flags set.  They are the engine's "keep the tasks" and
+/// "keep the IK" (the order the earlier engines have, and the values Kerosene's
+/// own per-frame placement of a running ped uses: `TRUE, TRUE, FALSE, -1.0`).
+/// With them at `0` every placement throws the ped's tasks away, which is why a
+/// double that was given a walk *and* placed once per frame never took a step.
+unsafe fn carry_walking(hook: &Hook, e: Entity, p: [f32; 3], v: [f32; 3]) {
+    let [a, b] = e.cells();
+    let xy = (p[0].to_bits() as u64) | ((p[1].to_bits() as u64) << 32);
+    let zw = p[2].to_bits() as u64;
+    let vxy = (v[0].to_bits() as u64) | ((v[1].to_bits() as u64) << 32);
+    unsafe {
+        call(hook, id::SET_ENTITY_COORDS_NO_OFFSET, &[a, b, xy, zw, 1, 1, 0, NO_RADIUS]);
+        call(hook, id::SET_ENTITY_VELOCITY, &[a, b, vxy, v[2].to_bits() as u64]);
+    }
+}
+
+/// Ends the ped's tasks, so a peer who stopped is left standing.
+unsafe fn clear_tasks(hook: &Hook, ped: Entity) {
+    let [a, b] = ped.cells();
+    unsafe { call(hook, id::CLEAR_PED_TASKS, &[a, b, 0, 0]) };
+}
+
+/// Lets a double keep the task it is given: nothing in the street may replace
+/// it, and the engine does not drop it when the script that gave it moves on.
+unsafe fn keep_task(hook: &Hook, ped: Entity) {
+    let [a, b] = ped.cells();
+    unsafe { call(hook, id::SET_PED_KEEP_TASK, &[a, b, 1]) };
+}
+
+/// The walk a double is given: `TASK_GO_STRAIGHT_TO_COORD` with the very
+/// arguments Kerosene's lab gives an NPC it wants to see run (`lab.cpp`, the
+/// `run` command): the move-blend ratio itself (1 walks, 2 runs, 3 sprints), a
+/// long time limit, and nothing in the cells this build has not named.
+unsafe fn task_stride(hook: &Hook, ped: Entity, to: [f32; 3], blend: f32) {
+    let [a, b] = ped.cells();
+    unsafe {
+        call(
+            hook,
+            id::TASK_GO_STRAIGHT_TO_COORD,
+            &[
+                a,
+                b,
+                u64::from(to[0].to_bits()),
+                u64::from(to[1].to_bits()),
+                u64::from(to[2].to_bits()),
+                u64::from(blend.to_bits()),
+                20_000,
+                0,
+                0,
+                u64::from(0.5f32.to_bits()),
+                u64::from(0.0f32.to_bits()),
+                0,
+            ],
+        );
+    }
+}
+
+/// Forces the ped's locomotion state, for `gait=2` and `3`.
+unsafe fn force_motion(hook: &Hook, ped: Entity, state: u64) {
+    let [a, b] = ped.cells();
+    unsafe { call(hook, id::FORCE_PED_MOTION_STATE, &[a, b, state, 0, 0, 0]) };
+}
+
+/// What the engine says a double is doing, for the log: its own speed, whether
+/// it calls that walking or running, the blend ratio it wants, and the status
+/// of the walk task under the name the engine files it by.
+unsafe fn gait_report(hook: &Hook, ped: Entity) -> String {
+    let [a, b] = ped.cells();
+    unsafe {
+        let speed = f32::from_bits(cell(hook, id::GET_ENTITY_SPEED, &[a, b]) as u32);
+        let walk = cell(hook, id::IS_PED_WALKING, &[a, b]) & 0xFF;
+        let run = cell(hook, id::IS_PED_RUNNING, &[a, b]) & 0xFF;
+        let sprint = cell(hook, id::IS_PED_SPRINTING, &[a, b]) & 0xFF;
+        let want =
+            f32::from_bits(cell(hook, id::GET_PED_DESIRED_MOVE_BLEND_RATIO, &[a, b]) as u32);
+        let task =
+            cell(hook, id::GET_SCRIPT_TASK_STATUS, &[a, b, id::SCRIPT_TASK_WALK_NAME, 0]) as u32;
+        format!(
+            "engine {speed:.2} m/s walk={walk} run={run} sprint={sprint} mbr={want:.2} task={task}"
+        )
     }
 }
 
@@ -719,6 +854,27 @@ mod create {
     const MAX_FRAMES: u32 = 300;
 
     type FnStrong = unsafe extern "system" fn(*mut u64, *mut c_void);
+    type FnGameBase = unsafe extern "system" fn() -> *mut c_void;
+
+    /// The game's image base, through ViceHook's own `getGameBase`: the game is
+    /// not this process's main module, so the module list cannot find it.
+    /// 0 when the export is not there.
+    unsafe fn game_base() -> u64 {
+        let name: Vec<u16> = "ViceHook.dll".encode_utf16().chain(Some(0)).collect();
+        let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+        if module.is_null() {
+            return 0;
+        }
+        let Ok(symbol) = CString::new("getGameBase") else {
+            return 0;
+        };
+        let found = unsafe { GetProcAddress(module, symbol.as_ptr() as *const u8) };
+        if found.is_null() {
+            return 0;
+        }
+        let ask: FnGameBase = unsafe { std::mem::transmute(found) };
+        (unsafe { ask() }) as u64
+    }
 
     /// Where the game image is, which TLS slot its script program lives on and
     /// the create-task token: learned once, then reused for every spawn.
@@ -912,12 +1068,16 @@ mod create {
             token
         }
 
-        /// Where the game image is, read from the main module's PE header.
+        /// Where the game image is, read from its PE header.  The base is
+        /// ViceHook's: this process's main module is the hook host
+        /// (`victory.exe`), whose PE stamp is not the game's, so asking the
+        /// module list what the main module is points at the wrong image and
+        /// every RVA below (and the build gate) would be read there.
         unsafe fn image(&mut self) -> Option<(u64, u64)> {
             if let Some(range) = self.image {
                 return Some(range);
             }
-            let base = unsafe { GetModuleHandleW(std::ptr::null()) } as u64;
+            let base = unsafe { game_base() };
             if base == 0 {
                 return None;
             }
@@ -944,8 +1104,9 @@ mod create {
                 return Err("the game image was not found".into());
             };
             let pe = unsafe { rd32(lo + 0x3C) } as u64;
-            if unsafe { rd32(lo + pe + 8) } != BUILD {
-                return Err("this build has no create table".into());
+            let stamp = unsafe { rd32(lo + pe + 8) };
+            if stamp != BUILD {
+                return Err(format!("this build has no create table ({stamp:08X})"));
             }
             let program = unsafe { self.program() };
             if program == 0 {
@@ -1456,69 +1617,33 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 static LIVE: OnceLock<Arc<Live>> = OnceLock::new();
 static HUD: AtomicBool = AtomicBool::new(true);
 
-// ---- The menu --------------------------------------------------------------
-//
-// Key `1` opens the mod's own page: the switch, the name, creating a private or
-// a public lobby, joining either kind, and hiding the status line.  Kerosene's
-// Multiplayer tab stays what it was; this one just does more, and both can be
-// open at once without interfering (they only share the settings file).
-//
-// While the page is up it keeps the keyboard from the game (ViceHook's
-// blockGameInput), so the arrows do not walk the character and Enter does not
-// fire.  ViceHook hands the keys to plugins before that screen, which is why
-// they are read from its handler and not from GetAsyncKeyState: once input is
-// blocked, the system's key state answers "nothing" to everyone but ViceHook.
-
-/// Which page the menu shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Page {
-    Root,
-    Public,
+/// The shared state, once `boot` has made it: the addon page reads it.
+pub(crate) fn shared() -> Option<&'static Arc<Shared>> {
+    SHARED.get()
 }
 
-/// The line being typed into.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Edit {
-    Name,
-    Code,
+/// The settings as the mod has them now; `None` before the file was read.
+pub(crate) fn live_config() -> Option<Config> {
+    LIVE.get()
+        .map(|live| live.config())
+        .or_else(|| CONFIG.get().cloned())
 }
 
-/// The menu's own state.  It is only ever touched by the script fiber.
-struct Menu {
-    open: bool,
-    page: Page,
-    cursor: usize,
-    editing: Option<Edit>,
-    /// What is being typed, while `editing` is set.
-    text: String,
-    /// The name we play under; empty lets the node pick one.
-    name: String,
-    /// A line the menu says back: a bad code, a lobby that is full.
-    note: String,
-    /// Last key state, so a key counts once per press and not once per frame.
-    keys: [bool; 256],
-    /// Whether the keyboard was kept from the game on the last frame: after the
-    /// page closes, it stays the page's until the keys it used are let go.
-    linger: bool,
+/// Whether the status line is on; the addon page's switch mirrors it.
+pub(crate) fn hud_shown() -> bool {
+    HUD.load(Ordering::Relaxed)
 }
 
-impl Menu {
-    const fn new() -> Menu {
-        Menu {
-            open: false,
-            page: Page::Root,
-            cursor: 0,
-            editing: None,
-            text: String::new(),
-            name: String::new(),
-            note: String::new(),
-            keys: [false; 256],
-            linger: false,
-        }
+/// LinkoArts: the status line's key as the player reads it (`hud_key`, F8 by
+/// default), for the addon page and the note.
+pub(crate) fn hud_key_label() -> String {
+    let key = live_config().map(|cfg| cfg.hud_key).unwrap_or_else(|| "f8".into());
+    if crate::config::key_code(&key) == 0 {
+        "no key".into()
+    } else {
+        key.to_ascii_uppercase()
     }
 }
-
-static MENU: Mutex<Menu> = Mutex::new(Menu::new());
 
 /// The key held down to show the player list, as a virtual-key code (`0`: no
 /// key).  Set from `players_key` when the mod boots.
@@ -1545,6 +1670,67 @@ const WALK_RESYNC: f32 = 8.0;
 const WALK_STEP: f32 = 1.5;
 /// The shortest time between two walk tasks.
 const WALK_COMMAND: Duration = Duration::from_millis(500);
+/// Below this a peer is standing, and its double is left to idle.
+const GAIT_SPEED: f32 = 0.4;
+/// How far past the peer a double's walk is aimed: it must never arrive, or it
+/// stands at the end of a finished task.  Long, too, because a walk of a metre
+/// is one the engine does not start.
+const STRIDE_AHEAD: f32 = 30.0;
+/// The shortest time between two walk tasks: a task given again restarts the
+/// gait, so a double is never re-aimed more often than this.
+const STRIDE_PAUSE: Duration = Duration::from_millis(400);
+/// A peer who has turned this far (radians) is walking somewhere else.
+const STRIDE_TURN: f32 = 0.45;
+/// A walk in a straight line is given again before the far point is reached
+/// and well before the task's own time limit.
+const STRIDE_RENEW: Duration = Duration::from_secs(8);
+
+/// Which of the engine's three gaits a speed is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    Walk,
+    Run,
+    Sprint,
+}
+
+impl Pace {
+    /// A walk is about 1.5 m/s, a run 4 to 5, a sprint 7: the cuts sit between.
+    fn of(speed: f32) -> Pace {
+        if speed < 2.6 {
+            Pace::Walk
+        } else if speed < 5.8 {
+            Pace::Run
+        } else {
+            Pace::Sprint
+        }
+    }
+
+    /// The move-blend ratio the walk task is given.
+    fn blend(self) -> f32 {
+        match self {
+            Pace::Walk => 1.0,
+            Pace::Run => 2.0,
+            Pace::Sprint => 3.0,
+        }
+    }
+
+    fn motion(self) -> u64 {
+        match self {
+            Pace::Walk => id::MOTION_WALK,
+            Pace::Run => id::MOTION_RUN,
+            Pace::Sprint => id::MOTION_SPRINT,
+        }
+    }
+}
+
+/// The walk a double was last given: its gait, the way it goes (the angle of
+/// its velocity on the ground) and when, so it is given again only for cause.
+struct Stride {
+    pace: Pace,
+    way: f32,
+    at: Instant,
+}
+
 /// How long a ped may make no progress before it is put where it should be.
 const WALK_STUCK: Duration = Duration::from_millis(1600);
 /// The same, for a car that is no longer on its way.
@@ -1727,7 +1913,10 @@ unsafe fn ride_along(
     ride: Ride,
     dt: f32,
     now: Instant,
-) {
+) -> bool {
+    // FALSE while the car's model is not in memory: the caller then draws the
+    // player on foot, because a double left frozen beside a car that never
+    // streamed is worse than one walking where the packets put them.
     if puppet.ride_model != 0 && puppet.ride_model != ride.m {
         // Another car: the old one is not this player's any more.
         if let Some(car) = puppet.ride.take() {
@@ -1743,7 +1932,14 @@ unsafe fn ride_along(
     }
     if puppet.ride.is_none() {
         if !unsafe { stream.ready(hook, ride.m, now) } {
-            return;
+            spawn_note(
+                hook,
+                &format!(
+                    "peer's car 0x{:016X} is not streamed: drawing the player on foot",
+                    ride.m
+                ),
+            );
+            return false;
         }
         match spawner.vehicle(hook, ride.m, ride.p, ride.h) {
             Ok(car) => {
@@ -1762,11 +1958,14 @@ unsafe fn ride_along(
                 puppet.vel = [0.0; 3];
                 log_line(hook, &format!("peer's car 0x{:016X}", ride.m));
             }
-            Err(why) => spawn_note(hook, &format!("peer's car 0x{:016X}: {why}", ride.m)),
+            Err(why) => {
+                spawn_note(hook, &format!("peer's car 0x{:016X}: {why}", ride.m));
+                return false;
+            }
         }
-        return;
+        return puppet.ride.is_some();
     }
-    let Some(car) = puppet.ride else { return };
+    let Some(car) = puppet.ride else { return false };
     if ride.p != puppet.to || ride.h != puppet.to_h {
         // A new packet: where it went, over how long, is how fast it goes.
         let took = now.duration_since(puppet.seen_at).as_secs_f32().max(1.0e-3);
@@ -1803,6 +2002,7 @@ unsafe fn ride_along(
             }
         }
     }
+    true
 }
 
 /// A remote player drawn in this world.
@@ -1815,8 +2015,12 @@ struct Puppet {
     /// game would not take it.
     gun: u32,
     gun_at: Instant,
-    /// What the puppet was last told to walk towards.
-    walk: Walk,
+    /// The two packets the puppet is drawn between.
+    glide: Glide,
+    /// The walk this double is on, when `gait` asks for one.
+    stride: Option<Stride>,
+    /// When what the engine says the double is doing is next written down.
+    note_at: Instant,
     /// The car this player is sitting in, when one was made for it.
     ride: Option<Entity>,
     /// The model that car was made of, so a different car replaces it.
@@ -1831,12 +2035,6 @@ struct Puppet {
     /// would not make (drawn with `ped_model` instead).
     model: u64,
     refused: u64,
-    /// The walking pace from two packets apart: where the last one put the player, when it
-    /// came, and the speed (m/s) and the way it says the player is going.
-    pace_p: [f32; 3],
-    pace_at: Instant,
-    pace: f32,
-    pace_v: [f32; 3],
     /// The last packet's position and heading on foot, so a packet that repeats
     /// the previous one costs no native call at all.
     last_p: [f32; 3],
@@ -1846,10 +2044,6 @@ struct Puppet {
     /// When the ped riding in a car is checked to still be in it.
     seat_at: Instant,
 }
-
-/// How far ahead of the last packet a walking player's puppet is sent, in seconds of its pace:
-/// aimed at the packet itself, it reached it, stopped and set off again on the next one.
-const WALK_LEAD: f32 = 0.35;
 
 /// A puppet drawn for one of the host's own peds or vehicles: what it looked
 /// like in the last packet, and where it is drawn.
@@ -2313,16 +2507,30 @@ impl Spawns {
 /// keeps the look it was given, then the game's protagonist (Jason or Lucia)
 /// and an ambient ped, so a name the game never loads still leaves something on
 /// screen.
-fn model_candidates(configured: &str) -> Vec<u64> {
-    let mut keys: Vec<u64> = Vec::new();
-    for name in [configured, "player_story000_00", "a_m_y_skater_01"] {
-        if let Ok(key) = model::key_of(name)
-            && !keys.contains(&key)
-        {
-            keys.push(key);
+/// The models a puppet may be made of, in the order they are tried: the
+/// configured one, then two ambient pedestrians taken from Kerosene's own code
+/// (so the build has them), then the protagonist, so a typo in `settings.ini`
+/// still leaves the other players something to see.
+fn model_names(configured: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in [
+        configured,
+        "player_story000_00",
+        "g_m_m_guardia_00",
+        "a_m_y_beach_01",
+    ] {
+        if model::key_of(name).is_ok() && !names.iter().any(|n: &String| n == name) {
+            names.push(name.to_string());
         }
     }
-    keys
+    names
+}
+
+fn model_candidates(configured: &str) -> Vec<u64> {
+    model_names(configured)
+        .iter()
+        .filter_map(|name| model::key_of(name).ok())
+        .collect()
 }
 
 /// The ped model, asked for once a second until the game reports it streamed
@@ -2334,6 +2542,7 @@ const WAIT_FOR_MODEL: Duration = Duration::from_secs(20);
 
 struct Models {
     keys: Vec<u64>,
+    names: Vec<String>,
     at: usize,
     ready: bool,
     next_request: Instant,
@@ -2341,12 +2550,24 @@ struct Models {
 }
 
 impl Models {
-    fn new(keys: Vec<u64>, now: Instant) -> Models {
-        Models { keys, at: 0, ready: false, next_request: now, next_switch: now + WAIT_FOR_MODEL }
+    fn new(keys: Vec<u64>, names: Vec<String>, now: Instant) -> Models {
+        Models {
+            keys,
+            names,
+            at: 0,
+            ready: false,
+            next_request: now,
+            next_switch: now + WAIT_FOR_MODEL,
+        }
     }
 
     fn key(&self) -> u64 {
         self.keys.get(self.at).copied().unwrap_or(0)
+    }
+
+    /// The name of the candidate at `at`, for the log.
+    fn name(&self) -> &str {
+        self.names.get(self.at).map(String::as_str).unwrap_or("?")
     }
 
     fn ready(&self) -> bool {
@@ -2366,13 +2587,18 @@ impl Models {
         let loaded = unsafe { cell(hook, id::HAS_MODEL_LOADED, &[key]) } & 0xFF != 0;
         if loaded {
             self.ready = true;
-            return Some(format!("ped model 0x{key:016X} ready"));
+            return Some(format!("ped model {} (0x{key:016X}) ready", self.name()));
         }
         if now >= self.next_switch && self.at + 1 < self.keys.len() {
+            let missed = self.name().to_string();
             self.at += 1;
             self.next_switch = now + WAIT_FOR_MODEL;
             self.next_request = now;
-            return Some(format!("model 0x{key:016X} did not load; trying 0x{:016X}", self.key()));
+            return Some(format!(
+                "model {missed} (0x{key:016X}) did not load; trying {} (0x{:016X})",
+                self.name(),
+                self.key()
+            ));
         }
         None
     }
@@ -2384,11 +2610,16 @@ impl Models {
             return None;
         }
         let refused = self.key();
+        let refused_name = self.name().to_string();
         self.at += 1;
         self.ready = false;
         self.next_request = now;
         self.next_switch = now + WAIT_FOR_MODEL;
-        Some(format!("model 0x{refused:016X} was refused; trying 0x{:016X}", self.key()))
+        Some(format!(
+            "model {refused_name} (0x{refused:016X}) was refused; trying {} (0x{:016X})",
+            self.name(),
+            self.key()
+        ))
     }
 }
 
@@ -2461,18 +2692,15 @@ unsafe fn boot(module: Module) {
         }
     });
 
-    // The settings file is re-read while the game runs (Kerosene's Multiplayer
-    // tab edits it), and what the mod does is written back for that tab once a
-    // second -- the two mods share these two files and nothing else.
+    // The settings file is re-read while the game runs (the Addons page and a
+    // hand edit both change it), and what the mod does is written back once a
+    // second for anything outside the game to read.
     let live = Arc::new(match config_files(module) {
         Some((settings, status)) => Live::new(settings, status, cfg.clone()),
         // No folder to read or write: the settings stay the ones from startup.
         None => Live::new(PathBuf::new(), PathBuf::new(), cfg.clone()),
     });
     let _ = LIVE.set(Arc::clone(&live));
-    if let Ok(mut menu) = MENU.lock() {
-        menu.name = cfg.name.clone();
-    }
     let published = Arc::clone(&live);
     let watched = Arc::clone(&shared);
     let _ = std::thread::Builder::new()
@@ -2512,9 +2740,6 @@ fn list_held() -> bool {
 
 /// `hud_key` (F8 by default) shows and hides the status line.
 unsafe extern "system" fn on_key(key: u32, _repeats: u16, _scan: u8, _extended: i32, _alt: i32, was_down: i32, up_now: i32) {
-    if key < 256 {
-        set_down(key, up_now == 0);
-    }
     let hud_key = HUD_KEY.load(Ordering::Relaxed);
     if hud_key != 0 && key == hud_key && was_down == 0 && up_now != 0 {
         HUD.fetch_xor(true, Ordering::Relaxed);
@@ -2526,7 +2751,11 @@ unsafe extern "system" fn script_main() {
     let Some(hook) = HOOK.get() else { return };
     let Some(shared) = SHARED.get() else { return };
     let cfg = CONFIG.get().cloned().unwrap_or_default();
-    let mut models = Models::new(model_candidates(&cfg.ped_model), Instant::now());
+    let mut models = Models::new(
+        model_candidates(&cfg.ped_model),
+        model_names(&cfg.ped_model),
+        Instant::now(),
+    );
     let mut spawner = create::Spawner::new();
     log_line(
         hook,
@@ -2640,7 +2869,9 @@ unsafe fn tick(
             retry: now,
             gun: 0,
             gun_at: now,
-            walk: Walk::new(peer.p, now),
+            glide: Glide::new(peer.p, peer.h, now),
+            stride: None,
+            note_at: now,
             ride: None,
             ride_model: 0,
             to: peer.p,
@@ -2649,10 +2880,6 @@ unsafe fn tick(
             vel: [0.0; 3],
             model: 0,
             refused: 0,
-            pace_p: peer.p,
-            pace_at: peer.seen,
-            pace: 0.0,
-            pace_v: [0.0; 3],
             last_p: peer.p,
             last_h: peer.h,
             checked: now,
@@ -2691,13 +2918,14 @@ unsafe fn tick(
                         puppet.entity = entity;
                         puppet.p = peer.p;
                         puppet.h = peer.h;
-                        puppet.walk = Walk::new(peer.p, now);
+                        puppet.glide = Glide::new(peer.p, peer.h, now);
+                        puppet.stride = None;
                         log_line(
                             hook,
                             &format!(
                                 "remote ped for {} (0x{:016X}) at {:.1},{:.1},{:.1}",
                                 peer.name,
-                                models.key(),
+                                wanted,
                                 peer.p[0],
                                 peer.p[1],
                                 peer.p[2]
@@ -2722,6 +2950,9 @@ unsafe fn tick(
         if fresh {
             puppet.last_p = peer.p;
             puppet.last_h = peer.h;
+            // A new position starts a new segment: the one being walked is over
+            // here, and the frame sits at the head of the next.
+            puppet.glide.packet(peer.p, peer.h, now);
         }
         if fresh || now >= puppet.checked {
             puppet.checked = now + Duration::from_millis(1000);
@@ -2755,79 +2986,111 @@ unsafe fn tick(
                     &format!("{} is in a car 0x{:016X}", peer.name, ride.m),
                 );
             }
-            unsafe {
+            let along = unsafe {
                 ride_along(hook, &mut neighbourhood.stream, spawner, puppet, ride, dt, now)
             };
-            continue;
+            if along {
+                // Seated: whatever walk it was on ended at the door.
+                puppet.stride = None;
+                continue;
+            }
+            // The car's model never streamed (a peer's game may name one this
+            // build does not have): fall through and draw them on foot.
+            if let Some(car) = puppet.ride.take() {
+                unsafe { delete(hook, car) };
+            }
+            puppet.ride_model = 0;
+            puppet.glide = Glide::new(peer.p, peer.h, now);
         }
         if let Some(car) = puppet.ride.take() {
             // Out of the car: it is not ours any more, and the ped is back on
             // its own feet wherever the packet says.
             unsafe { delete(hook, car) };
             puppet.ride_model = 0;
-            puppet.walk = Walk::new(peer.p, now);
+            puppet.glide = Glide::new(peer.p, peer.h, now);
         }
-        if cfg.peds_walk {
-            // A remote player walks too: tasking the puppet is what gives it a
-            // gait instead of a shape sliding across the pavement.
-            //
-            // LinkoArts: the pace comes from two packets apart, not from one frame. A packet's
-            // step divided by one frame's time read as a run, so a walking player's puppet ran,
-            // jogged and walked by turns. And it is sent a little ahead of the packet, where
-            // the player is going, so it keeps walking between packets.
-            if peer.seen != puppet.pace_at {
-                let gap = peer.seen.saturating_duration_since(puppet.pace_at).as_secs_f32();
-                if gap > 0.02 && gap < 1.0 {
-                    let mut v = [0.0f32; 3];
-                    for i in 0..3 {
-                        v[i] = (peer.p[i] - puppet.pace_p[i]) / gap;
-                        // Eased over two packets: one late packet is not a sprint.
-                        puppet.pace_v[i] = puppet.pace_v[i] * 0.5 + v[i] * 0.5;
+        // Between two packets the puppet walks the segment they describe, one
+        // frame at a time: no placement is left to a whole packet's worth of
+        // ground, so a peer who walks is drawn walking instead of jumping five
+        // metres every time a packet lands.  Tasking the ped was tried and is
+        // what read as a teleport: the engine's task starts after the packet's
+        // position is already stale, and a task that never finishes is only
+        // corrected by a placement -- which is a jump.
+        let (goal, goal_h) = puppet.glide.sample(now);
+        // One placement per frame, on the segment the last two packets
+        // describe: that is what reads as a walk instead of a jump, and it
+        // stays.  What it lacked is legs.  The two earlier attempts at a walk
+        // task each failed for a reason of their own, and neither was the
+        // task: the first aimed it 25 m ahead and then placed the ped every
+        // frame with the placement's "keep tasks" flag at 0, which threw the
+        // task away again in the same frame; the second left the ped alone but
+        // aimed the task one metre ahead four times a second, a walk too short
+        // to start, and read its status under a name the engine does not file
+        // it by (see `SCRIPT_TASK_WALK_NAME`), so `7` said nothing.  Here the
+        // task is the long one, given once and re-aimed only when the peer
+        // turns or changes pace, and the placement keeps it (`carry_walking`):
+        // the task plays the gait, the placement keeps the spot.
+        let speed = puppet.glide.speed();
+        let velocity = puppet.glide.velocity();
+        let striding = cfg.gait != 0 && speed > GAIT_SPEED;
+        if striding {
+            let pace = Pace::of(speed);
+            let way = velocity[1].atan2(velocity[0]);
+            let due = match &puppet.stride {
+                None => true,
+                Some(stride) => {
+                    now >= stride.at + STRIDE_PAUSE
+                        && (stride.pace != pace
+                            || shortest_angle(way - stride.way).abs() > STRIDE_TURN
+                            || now >= stride.at + STRIDE_RENEW)
+                }
+            };
+            if due {
+                if let Some(ahead) = puppet.glide.carrot(STRIDE_AHEAD) {
+                    unsafe {
+                        if puppet.stride.is_none() {
+                            keep_task(hook, puppet.entity);
+                        }
+                        if cfg.gait != 3 {
+                            task_stride(hook, puppet.entity, ahead, pace.blend());
+                        }
+                        if cfg.gait >= 2 {
+                            force_motion(hook, puppet.entity, pace.motion());
+                        }
                     }
-                    puppet.pace = (puppet.pace_v[0].powi(2) + puppet.pace_v[1].powi(2)).sqrt().min(14.0);
-                } else {
-                    puppet.pace = 0.0;
-                    puppet.pace_v = [0.0; 3];
+                    puppet.stride = Some(Stride { pace, way, at: now });
                 }
-                puppet.pace_p = peer.p;
-                puppet.pace_at = peer.seen;
             }
-            // One packet is one task (Satanas1275's 1.1.0): between two the engine walks the
-            // ped there by itself; tasking it every frame was the stutter.
-            if fresh {
-                let moving = puppet.pace > 0.6;
-                let mut target = peer.p;
-                if moving {
-                    target[0] += puppet.pace_v[0] * WALK_LEAD;
-                    target[1] += puppet.pace_v[1] * WALK_LEAD;
-                }
-                let speed = puppet.pace.clamp(1.0, 14.0);
-                unsafe {
-                    walk_to(
-                        hook,
-                        puppet.entity,
-                        target,
-                        peer.h,
-                        &mut puppet.walk,
-                        speed,
-                        now,
-                    )
-                };
-                puppet.p = peer.p;
-                puppet.h = peer.h;
-            }
-        } else {
-            // The packets come at `sync_hz`; easing hides the gaps.
-            let k = (dt * 12.0).min(1.0);
-            for i in 0..3 {
-                puppet.p[i] += (peer.p[i] - puppet.p[i]) * k;
-            }
-            let delta = shortest_angle(peer.h - puppet.h);
-            puppet.h = (puppet.h + delta * k).rem_euclid(std::f32::consts::TAU);
+        } else if puppet.stride.take().is_some() {
             unsafe {
-                place(hook, puppet.entity, puppet.p);
+                clear_tasks(hook, puppet.entity);
+                if cfg.gait >= 2 {
+                    force_motion(hook, puppet.entity, id::MOTION_IDLE);
+                }
+            }
+        }
+        if apart(puppet.p, goal) > 0.001 || shortest_angle(goal_h - puppet.h).abs() > 0.001 {
+            puppet.p = goal;
+            puppet.h = goal_h;
+            unsafe {
+                if puppet.stride.is_some() {
+                    carry_walking(hook, puppet.entity, puppet.p, velocity);
+                } else {
+                    carry(hook, puppet.entity, puppet.p, velocity);
+                }
                 set_heading(hook, puppet.entity, puppet.h);
             }
+        }
+        // The measurement, in `ViceHook.log` every two seconds while a peer
+        // moves: `walk=1` (or `run=1`) with a speed that is not `0.00` is a
+        // double on its own legs; `walk=0 run=0` is one that is still carried.
+        if cfg.gait != 0 && speed > GAIT_SPEED && now >= puppet.note_at {
+            puppet.note_at = now + Duration::from_secs(2);
+            let report = unsafe { gait_report(hook, puppet.entity) };
+            log_line(
+                hook,
+                &format!("double {} (gait={}, peer {speed:.2} m/s): {report}", peer.name, cfg.gait),
+            );
         }
     }
 
@@ -2944,29 +3207,13 @@ fn clock_apart(a: [i32; 2], b: [i32; 2]) -> i32 {
 }
 
 /// The shortest way round from one heading to another, in radians.
-fn shortest_angle(delta: f32) -> f32 {
-    let tau = std::f32::consts::TAU;
-    let mut d = delta.rem_euclid(tau);
-    if d > std::f32::consts::PI {
-        d -= tau;
-    }
-    d
-}
-
 /// The overlay's palette.  ViceHook takes colours as `0xRRGGBBAA` -- red in
 /// the top byte, alpha in the bottom -- so every box this mod draws is one of
 /// these, and none of them is written the other way round.
 mod ink {
-    /// Behind the page: the world dims, so the text reads over anything.
-    pub const SCRIM: u32 = 0x04060A9C;
-    /// A page, and the HUD's boxes: near-black, just short of opaque.
-    pub const PANEL: u32 = 0x0B0F17F0;
     pub const GLASS: u32 = 0x080B12CC;
-    /// The field being typed into.
-    pub const FIELD: u32 = 0x000000A8;
     /// Hairlines, and the row under the cursor.
     pub const LINE: u32 = 0xFFFFFF18;
-    pub const SEL: u32 = 0x4C9DFF30;
     /// The house blue, for names, headings and the selected row's bar.
     pub const ACCENT: u32 = 0x4C9DFFFF;
     pub const TEXT: u32 = 0xE9EEF7FF;
@@ -2992,14 +3239,9 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
             }
         }
     }
-    // The menu is the player's own page: it opens even while the status line
-    // is hidden, since that is where the line is turned back on.
-    unsafe { menu(hook, shared) };
-
     if !HUD.load(Ordering::Relaxed) {
         return;
     }
-
     let peers = shared.peers();
     let max = CONFIG.get().map(|c| c.max_players).unwrap_or(0);
     let players = peers.len() + 1;
@@ -3115,274 +3357,8 @@ const LIST_LINE: f32 = 0.024;
 const LIST_HEAD: f32 = 0.026;
 const LIST_WIDTH: f32 = 0.52;
 
-// ---- The menu --------------------------------------------------------------
-
-/// The keys the menu reads, sampled once a frame so a press counts once.
-/// `1` is the page key and also a digit: it is listed once, in the header, so
-/// the same press is not sampled twice (the second sample would clear it).
-const KEYS: [u32; 46] = [
-    0x31, 0x1B, 0x0D, 0x26, 0x28, 0x25, 0x27, 0x08, 0x20, 0xBE, 0xBD, // 1 esc enter arrows back space . -
-    0x30, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, // 0, 2..9
-    0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, // A..M
-    0x4E, 0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, // N..Z
-];
-
-/// The keys that close the page or move in it.  Held down after it closes they
-/// would land in the game -- the Enter that joined, the arrow that moved -- so
-/// the keyboard stays the page's until they are let go.
-const NAV_KEYS: [usize; 7] = [0x1B, 0x0D, 0x26, 0x28, 0x25, 0x27, 0x08];
-
-/// `VH_BLOCK_KEYBOARD`: ViceHook keeps the keyboard from the game for this frame.
-const VH_BLOCK_KEYBOARD: u32 = 1;
-
-/// The root page's entries, in order.
-const ROOT_ITEMS: usize = 8;
-
-/// What ViceHook's keyboard handler last heard, per virtual-key code.  It still
-/// fires while input is blocked, which is the point: once a plugin blocks the
-/// keyboard, `GetAsyncKeyState` answers "nothing pressed" to every caller but
-/// ViceHook itself, this mod included.
-static DOWN: Mutex<[bool; 256]> = Mutex::new([false; 256]);
-
-fn set_down(code: u32, down: bool) {
-    if let Ok(mut table) = DOWN.lock() {
-        table[(code & 0xFF) as usize] = down;
-    }
-}
-
-/// Is `code` held down right now?  What the handler heard, or the system's own
-/// answer where it heard nothing (a ViceHook too old to call it, or a key held
-/// from before this mod loaded).
-fn key_down(code: u32) -> bool {
-    let heard = DOWN.lock().map(|table| table[(code & 0xFF) as usize]).unwrap_or(false);
-    heard || (unsafe { GetAsyncKeyState(code as i32) } as u16) & 0x8000 != 0
-}
-
-/// One press of a key: `true` on the frame it goes down, not while it is held.
-fn pressed(menu: &mut Menu, code: u32, down: bool) -> bool {
-    let slot = (code & 0xFF) as usize;
-    let was = menu.keys[slot];
-    menu.keys[slot] = down;
-    down && !was
-}
-
-/// A key that types a character, in the field that takes it.
-fn typed(code: u32, name: bool) -> Option<char> {
-    match code {
-        0x30..=0x39 | 0x41..=0x5A => char::from_u32(code),
-        0x20 if name => Some(' '),
-        0xBE if name => Some('.'),
-        0xBD if name => Some('-'),
-        _ => None,
-    }
-}
-
-/// The status line and the menu, drawn once a frame from the fiber.
-unsafe fn menu(hook: &Hook, shared: &Shared) {
-    let Ok(mut menu) = MENU.lock() else { return };
-    let status = shared.status();
-
-    // What the keys are doing this frame, before any of it counts as a press.
-    let mut down = [false; 256];
-    for code in KEYS {
-        down[(code & 0xFF) as usize] = key_down(code);
-    }
-
-    // Keep the keyboard from the game while the page is up, and for as long as
-    // the keys that closed it are still held.  `1` counts the frame it opens.
-    let opening = down[0x31] && !menu.keys[0x31];
-    let nav_held = NAV_KEYS.iter().any(|&k| down[k]);
-    let blocking = menu.open || opening || (menu.linger && nav_held);
-    menu.linger = blocking;
-    if blocking {
-        if let Some(block) = hook.block_game_input {
-            unsafe { block(VH_BLOCK_KEYBOARD) }
-        }
-    } else {
-        // Nothing is blocked, so the system's answer is the truth -- and it is
-        // the one that knows about a release while the window was not focused.
-        for code in KEYS {
-            let real = (unsafe { GetAsyncKeyState(code as i32) } as u16) & 0x8000 != 0;
-            set_down(code, real);
-            down[(code & 0xFF) as usize] = real;
-        }
-    }
-
-    let mut hit = [false; 256];
-    for code in KEYS {
-        hit[(code & 0xFF) as usize] = pressed(&mut menu, code, down[(code & 0xFF) as usize]);
-    }
-
-    if !menu.open {
-        // Key `1` is the page, from anywhere in the game.
-        if hit[0x31] {
-            menu.open = true;
-            menu.page = Page::Root;
-            menu.cursor = 0;
-            menu.editing = None;
-            menu.text.clear();
-            menu.note.clear();
-        }
-        return;
-    }
-
-    if hit[0x1B] {
-        // Escape leaves a field first, the list second, the page last.
-        if menu.editing.take().is_some() {
-            menu.text.clear();
-        } else if menu.page == Page::Public {
-            menu.page = Page::Root;
-            menu.cursor = 0;
-        } else {
-            menu.open = false;
-        }
-        return;
-    }
-
-    let rooms = shared.rooms();
-    if menu.page == Page::Public {
-        // The list has a 30 s ttl at the service; ask for it while it is shown.
-        shared.ask_lobbies();
-    }
-
-    if let Some(field) = menu.editing {
-        let mut commit = false;
-        for code in KEYS {
-            if !hit[(code & 0xFF) as usize] {
-                continue;
-            }
-            match code {
-                0x0D => commit = true,
-                0x08 => {
-                    menu.text.pop();
-                }
-                _ => {
-                    if let Some(c) = typed(code, field == Edit::Name) {
-                        let cap = if field == Edit::Name { 20 } else { 6 };
-                        if menu.text.chars().count() < cap {
-                            menu.text.push(c);
-                        }
-                    }
-                }
-            }
-        }
-        if commit {
-            if field == Edit::Name {
-                let name: String = menu.text.trim().to_string();
-                if name.is_empty() {
-                    // An empty name lets the node pick one, which is fine.
-                    menu.name.clear();
-                    shared.ask(Command::Name(String::new()));
-                    menu.editing = None;
-                    menu.open = false;
-                } else if !valid_name(&name) {
-                    global_note(&mut menu, "name: 2-20 of A-Z a-z 0-9 _ . -");
-                } else {
-                    menu.name = name.clone();
-                    shared.ask(Command::Name(name));
-                    menu.editing = None;
-                    menu.open = false;
-                }
-            } else {
-                let code: String = menu
-                    .text
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .map(|c| c.to_ascii_uppercase())
-                    .collect();
-                if code.len() != 6 {
-                    global_note(&mut menu, "a lobby code is 6 letters or digits");
-                } else {
-                    shared.ask(Command::JoinCode(code));
-                    menu.editing = None;
-                    menu.open = false;
-                }
-            }
-        }
-        draw_menu(hook, &menu, &status, &rooms);
-        return;
-    }
-
-    // Navigation.
-    let items = if menu.page == Page::Root { ROOT_ITEMS } else { rooms.list.len().max(1) };
-    if hit[0x26] {
-        menu.cursor = (menu.cursor + items - 1) % items;
-    }
-    if hit[0x28] {
-        menu.cursor = (menu.cursor + 1) % items;
-    }
-    let left_right = i32::from(hit[0x27]) - i32::from(hit[0x25]);
-    // Left, on the list, is the way back to the root page.
-    if menu.page == Page::Public && hit[0x25] {
-        menu.page = Page::Root;
-        menu.cursor = 0;
-        draw_menu(hook, &menu, &status, &rooms);
-        return;
-    }
-
-    // Enter acts; on the two switches left and right do the same thing.
-    let toggling = matches!(menu.cursor, 0 | 1) && left_right != 0;
-    if hit[0x0D] || toggling {
-        if menu.page == Page::Public {
-            if let Some(room) = rooms.list.get(menu.cursor) {
-                if room.full {
-                    global_note(&mut menu, "that lobby is full");
-                } else {
-                    shared.ask(Command::JoinRoom {
-                        id: room.id.clone(),
-                        node: room.node.clone(),
-                    });
-                    menu.open = false;
-                }
-            } else {
-                shared.ask(Command::Refresh);
-            }
-        } else {
-            match menu.cursor {
-                0 => shared.ask(Command::Enabled(!status.enabled)),
-                1 => set_ui(shared, !HUD.load(Ordering::Relaxed)),
-                2 => {
-                    menu.editing = Some(Edit::Name);
-                    // Start from the name we are actually listed under, which
-                    // is the node's if it had to make one up.
-                    menu.text = if menu.name.is_empty() { status.name.clone() } else { menu.name.clone() };
-                }
-                3 => {
-                    shared.ask(Command::Create { public: false });
-                    menu.open = false;
-                }
-                4 => {
-                    shared.ask(Command::Create { public: true });
-                    menu.open = false;
-                }
-                5 => {
-                    menu.editing = Some(Edit::Code);
-                    menu.text.clear();
-                }
-                6 => {
-                    menu.page = Page::Public;
-                    menu.cursor = 0;
-                    shared.ask(Command::Refresh);
-                }
-                7 => {
-                    shared.ask(Command::Leave);
-                    menu.open = false;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    draw_menu(hook, &menu, &status, &rooms);
-}
-
-/// A fresh note replaces the last one; it fades with the next action.
-fn global_note(menu: &mut Menu, note: &str) {
-    menu.note = note.to_string();
-}
-
 /// Names the service accepts: 2 to 20 of `A-Z a-z 0-9 _ . -`.
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     let len = name.chars().count();
     (2..=20).contains(&len)
         && name
@@ -3391,7 +3367,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 /// The status line on or off, and remembered in the settings file.
-fn set_ui(shared: &Shared, shown: bool) {
+pub(crate) fn set_ui(shared: &Shared, shown: bool) {
     HUD.store(shown, Ordering::Relaxed);
     if let Some(live) = LIVE.get() {
         let mut cfg = live.config();
@@ -3399,7 +3375,11 @@ fn set_ui(shared: &Shared, shown: bool) {
         live.save(&cfg);
     }
     shared.update(|s| {
-        s.note = if shown { "Multi: UI shown" } else { "Multi: UI hidden (1 for the menu)" }.into()
+        s.note = if shown {
+            "Multi: UI shown".into()
+        } else {
+            format!("Multi: UI hidden ({} shows it)", hud_key_label())
+        }
     });
 }
 
@@ -3412,310 +3392,11 @@ fn clip(text: &str, chars: usize) -> String {
     format!("{head}..")
 }
 
-/// One line of a page: a section heading, an entry, or a plain line.
-struct Row {
-    label: String,
-    /// What the entry is set to, right-aligned and dimmed.
-    value: String,
-    /// The cursor index of an entry; `None` for headings and plain lines.
-    item: Option<usize>,
-    label_color: u32,
-    value_color: u32,
-    /// A section heading: small, muted, and a little shorter than an entry.
-    heading: bool,
-}
-
-impl Row {
-    fn heading(label: &str) -> Row {
-        Row {
-            label: label.to_string(),
-            value: String::new(),
-            item: None,
-            label_color: ink::MUTED,
-            value_color: ink::MUTED,
-            heading: true,
-        }
-    }
-
-    fn item(at: usize, label: &str, value: String, value_color: u32) -> Row {
-        Row {
-            label: label.to_string(),
-            value,
-            item: Some(at),
-            label_color: ink::DIM,
-            value_color,
-            heading: false,
-        }
-    }
-
-    fn plain(label: String, color: u32) -> Row {
-        Row {
-            label,
-            value: String::new(),
-            item: None,
-            label_color: color,
-            value_color: color,
-            heading: false,
-        }
-    }
-
-    /// How much of a page one line takes.
-    const fn height(&self) -> f32 {
-        if self.heading {
-            ROW * 0.85
-        } else {
-            ROW
-        }
-    }
-}
-
-/// The height of one entry, of the header band and of the footer.
-const ROW: f32 = 0.029;
-const HEAD: f32 = 0.050;
-const FOOT: f32 = 0.030;
-
-/// The page itself: a scrim over the world, a header with the mod's name and
-/// the page it is on, one line per entry with its value on the right, and a
-/// footer saying what the keys do here.
-fn draw_menu(hook: &Hook, menu: &Menu, status: &Status, rooms: &crate::share::Rooms) {
-    const WIDTH: f32 = 0.50;
-    const PAD: f32 = 0.018;
-    const SIZE: f32 = 0.017;
-    const TITLE: f32 = 0.020;
-    /// How many lobbies the list shows at once; the rest scroll.
-    const PAGE: usize = 8;
-
-    let public = menu.page == Page::Public;
-    let mut rows: Vec<Row> = Vec::new();
-    if public {
-        let first = menu.cursor.saturating_add(1).saturating_sub(PAGE);
-        let end = (first + PAGE).min(rooms.list.len());
-        let title = if rooms.list.len() > PAGE {
-            format!("public lobbies   {}-{} of {}", first + 1, end, rooms.list.len())
-        } else {
-            "public lobbies".to_string()
-        };
-        rows.push(Row::heading(&title));
-        if rooms.list.is_empty() {
-            let why = if rooms.error.is_empty() {
-                "looking for one..."
-            } else {
-                &rooms.error
-            };
-            rows.push(Row::plain(format!("  {}", clip(why, 46)), ink::DIM));
-        }
-        for (i, room) in rooms.list.iter().enumerate().skip(first).take(PAGE) {
-            let id = room.id.strip_prefix("public::").unwrap_or(&room.id);
-            let id: String = id.chars().take(8).collect();
-            let space = if room.max == 0 {
-                room.players.to_string()
-            } else {
-                format!("{}/{}", room.players, room.max)
-            };
-            let mut value: Vec<String> = Vec::new();
-            value.push(if room.class.is_empty() { "-".to_string() } else { clip(&room.class, 12) });
-            if room.full {
-                value.push("full".to_string());
-            } else if !room.status.is_empty() {
-                value.push(clip(&room.status, 8));
-            }
-            value.push(space);
-            if !room.region.is_empty() {
-                value.push(clip(&room.region, 6));
-            }
-            let tint = if room.full {
-                ink::BAD
-            } else if room.status.is_empty() {
-                ink::OK
-            } else {
-                ink::WARN
-            };
-            rows.push(Row::item(i, &id, value.join("   "), tint));
-        }
-    } else {
-        let name = if !status.name.is_empty() {
-            status.name.clone()
-        } else if menu.name.is_empty() {
-            "node picks one".to_string()
-        } else {
-            menu.name.clone()
-        };
-        let shown = HUD.load(Ordering::Relaxed);
-        rows.push(Row::heading("session"));
-        rows.push(Row::item(
-            0,
-            "multiplayer",
-            (if status.enabled { "on" } else { "off" }).to_string(),
-            if status.enabled { ink::OK } else { ink::MUTED },
-        ));
-        rows.push(Row::item(
-            1,
-            "status line",
-            (if shown { "shown" } else { "hidden" }).to_string(),
-            if shown { ink::TEXT } else { ink::MUTED },
-        ));
-        rows.push(Row::heading("player"));
-        rows.push(Row::item(2, "your name", name, ink::TEXT));
-        rows.push(Row::heading("lobby"));
-        rows.push(Row::item(3, "create a private lobby", "code".into(), ink::DIM));
-        rows.push(Row::item(4, "create a public lobby", "listed".into(), ink::DIM));
-        rows.push(Row::item(5, "join with a code", "6 chars".into(), ink::DIM));
-        let open = rooms.list.iter().filter(|room| !room.full).count();
-        let browse = if rooms.list.is_empty() {
-            "list".to_string()
-        } else {
-            format!("{open} open")
-        };
-        rows.push(Row::item(6, "browse public lobbies", browse, ink::DIM));
-        rows.push(Row::item(
-            7,
-            if status.connected { "leave the lobby" } else { "stay out" },
-            String::new(),
-            ink::DIM,
-        ));
-        // The state is the one line of the page that is not an entry: under a
-        // rule, dimmed, and red when the last attempt failed.
-        let (state, color) = if status.connected {
-            let where_ = match (&status.role, !status.code.is_empty()) {
-                (role, true) => format!("in {} as {role}", status.code),
-                (role, false) if !status.room.is_empty() => format!("in a public lobby as {role}"),
-                _ => "connected".to_string(),
-            };
-            (where_, ink::MUTED)
-        } else if !status.error.is_empty() {
-            (clip(&status.error, 46), ink::BAD)
-        } else {
-            ("not in a lobby".to_string(), ink::MUTED)
-        };
-        rows.push(Row::plain(format!("  {}", clip(&state, 50)), color));
-    }
-
-    let body: f32 = rows.iter().map(Row::height).sum();
-    let extra = if menu.editing.is_some() {
-        ROW + 0.026
-    } else if menu.note.is_empty() {
-        0.0
-    } else {
-        ROW
-    };
-    let height = HEAD + body + extra + FOOT;
-    let left = (1.0 - WIDTH) * 0.5;
-    let top = ((1.0 - height) * 0.5).max(0.04);
-    unsafe {
-        // The world dims behind the page, so the text reads over anything.
-        rect(hook, 0.0, 0.0, 1.0, 1.0, ink::SCRIM);
-        rect(hook, left, top, WIDTH, height, ink::PANEL);
-        rect(hook, left, top, WIDTH, 0.0022, ink::ACCENT);
-        rect(hook, left, top + HEAD, WIDTH, 0.0012, ink::LINE);
-        rect(hook, left, top + height - FOOT, WIDTH, 0.0012, ink::LINE);
-
-        let title_y = top + (HEAD - TITLE) * 0.5;
-        text(hook, "KEROSENE", left + PAD, title_y, TITLE, ink::TEXT, 0);
-        text(hook, "MULTI", left + PAD + 0.106, title_y, TITLE, ink::ACCENT, 0);
-        text(
-            hook,
-            if public { "PUBLIC LOBBIES" } else { "LOBBY" },
-            left + WIDTH - PAD,
-            title_y + 0.002,
-            TITLE - 0.004,
-            ink::MUTED,
-            2,
-        );
-
-        let mut y = top + HEAD + 0.004;
-        for row in &rows {
-            if row.heading {
-                text(
-                    hook,
-                    &row.label.to_uppercase(),
-                    left + PAD,
-                    y + 0.005,
-                    SIZE - 0.003,
-                    row.label_color,
-                    0,
-                );
-                y += row.height();
-                continue;
-            }
-            if let Some(item) = row.item {
-                let selected = item == menu.cursor && menu.editing.is_none();
-                if selected {
-                    rect(hook, left + 0.006, y - 0.004, WIDTH - 0.012, ROW - 0.004, ink::SEL);
-                    rect(hook, left + 0.006, y - 0.004, 0.0026, ROW - 0.004, ink::ACCENT);
-                }
-                text(
-                    hook,
-                    &row.label,
-                    left + PAD,
-                    y,
-                    SIZE,
-                    if selected { ink::TEXT } else { row.label_color },
-                    0,
-                );
-                if !row.value.is_empty() {
-                    text(
-                        hook,
-                        &row.value,
-                        left + WIDTH - PAD,
-                        y,
-                        SIZE - 0.001,
-                        if selected { ink::TEXT } else { row.value_color },
-                        2,
-                    );
-                }
-            } else {
-                text(hook, &row.label, left + PAD, y, SIZE - 0.001, row.label_color, 0);
-            }
-            y += row.height();
-        }
-
-        if let Some(field) = menu.editing {
-            let label = if field == Edit::Name { "new name" } else { "lobby code" };
-            let cap = if field == Edit::Name { 20 } else { 6 };
-            let count = format!("{}/{cap}", menu.text.chars().count());
-            text(hook, label, left + PAD, y + 0.002, SIZE - 0.004, ink::MUTED, 0);
-            text(hook, &count, left + WIDTH - PAD, y + 0.002, SIZE - 0.004, ink::MUTED, 2);
-            let box_y = y + 0.020;
-            rect(hook, left + PAD, box_y, WIDTH - 2.0 * PAD, ROW - 0.006, ink::FIELD);
-            rect(hook, left + PAD, box_y + ROW - 0.008, WIDTH - 2.0 * PAD, 0.0018, ink::ACCENT);
-            text(
-                hook,
-                &format!("{}_", menu.text),
-                left + PAD + 0.008,
-                box_y + 0.003,
-                SIZE,
-                ink::TEXT,
-                0,
-            );
-        } else if !menu.note.is_empty() {
-            text(hook, &menu.note, left + PAD, y + 0.004, SIZE - 0.001, ink::WARN, 0);
-        }
-
-        // The footer says what the keys do here.
-        let hint = if menu.editing.is_some() {
-            "ENTER  ok     ESC  cancel"
-        } else if public {
-            "UP/DOWN  move     ENTER  join     ESC  back"
-        } else {
-            "UP/DOWN  move     ENTER  select     ESC  close"
-        };
-        text(
-            hook,
-            hint,
-            left + PAD,
-            top + height - FOOT + 0.008,
-            SIZE - 0.003,
-            ink::MUTED,
-            0,
-        );
-    }
-}
-
 /// What the status pill says, and in which colour: the bar's colour, the line
 /// itself, and its tint.
 fn status_parts(status: &Status, players: usize, max: u32) -> (u32, String, u32) {
     if !status.enabled {
-        return (ink::MUTED, "off    press 1 for the menu".into(), ink::DIM);
+        return (ink::MUTED, "off    Addons > Kerosene Multi".into(), ink::DIM);
     }
     if !status.connected {
         return if status.error.is_empty() {
@@ -3867,18 +3548,26 @@ mod tests {
     fn the_configured_model_is_tried_first() {
         let rising = model_candidates("player_story000_00");
         assert_eq!(rising.first().copied(), Some(model::key("player_story000_00")));
-        assert_eq!(rising.len(), 2); // the protagonist, then an ambient ped
-        let ambient = model_candidates("a_m_y_skater_01");
+        assert!(rising.len() > 2); // the protagonist first, then ambient peds
+        let ambient = model_candidates("a_m_y_beach_01");
+        assert_eq!(ambient.first().copied(), Some(model::key("a_m_y_beach_01")));
+        assert!(ambient.contains(&model::key("player_story000_00")));
+        assert!(!model_candidates("").is_empty());
+        // The log names the model it is on, so a test in game can tell which
+        // one the game actually streamed.
         assert_eq!(
-            ambient,
-            vec![model::key("a_m_y_skater_01"), model::key("player_story000_00")]
+            model_names("a_m_y_beach_01").first().map(String::as_str),
+            Some("a_m_y_beach_01")
         );
-        assert_eq!(model_candidates("").len(), 2); // an empty name still shows someone
     }
 
     #[test]
     fn a_late_model_is_not_reported_ready() {
-        let models = Models::new(model_candidates("player_story000_00"), Instant::now());
+        let models = Models::new(
+            model_candidates("player_story000_00"),
+            model_names("player_story000_00"),
+            Instant::now(),
+        );
         assert!(!models.ready());
         assert_eq!(models.key(), model::key("player_story000_00"));
     }

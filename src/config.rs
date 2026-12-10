@@ -5,9 +5,9 @@
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// Run at all: the switch Kerosene's Multiplayer page turns (key `1`,
-    /// then Multiplayer).  Off until the player turns it on: a mod that
-    /// dials out on its own the first time it is installed does not.
+    /// Run at all: the switch Kerosene's Addons page turns.  Off until the
+    /// player turns it on: a mod that dials out on its
+    /// own the first time it is installed does not.
     pub enabled: bool,
     /// Where the node list comes from.
     pub nodes_url: String,
@@ -17,7 +17,7 @@ pub struct Config {
     /// the code instead.
     pub lobby_code: String,
     /// Create a public lobby (listed for everyone, no code) instead of a
-    /// private one.  The menu (key `1`) sets this when it creates one.
+    /// private one.  The Addons page sets this when it creates one.
     pub lobby_public: bool,
     /// A public lobby to join, by the id the lobby list shows, and the node
     /// that hosts it.  Empty: none.
@@ -60,6 +60,11 @@ pub struct Config {
     /// Seat a driver in every replicated car and let it drive the packet's
     /// route, so the wheels and the engine are the game's.
     pub drivers: bool,
+    /// How a remote player's double is given legs while its peer moves.
+    /// `0`: carried on the segment, no task (it slides).  `1`: a long walk
+    /// task, kept alive by a placement that keeps tasks.  `2`: that, and the
+    /// locomotion state forced as well.  `3`: the forced state alone.
+    pub gait: u8,
 }
 
 impl Default for Config {
@@ -87,6 +92,7 @@ impl Default for Config {
             local_population: false,
             peds_walk: true,
             drivers: true,
+            gait: 1,
         }
     }
 }
@@ -158,6 +164,11 @@ impl Config {
                 "drivers" | "driver" => {
                     cfg.drivers = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
                 }
+                "gait" | "puppet_gait" => {
+                    if let Ok(n) = value.parse::<u8>() {
+                        cfg.gait = n.min(3);
+                    }
+                }
                 _ => {}
             }
         }
@@ -175,11 +186,11 @@ impl Config {
     pub fn to_text(&self) -> String {
         let c = self;
         format!(
-            "# Kerosene Multi - settings.  Kerosene's Multiplayer tab edits the first\n\
+            "# Kerosene Multi - settings.  Kerosene's Addons page edits the first\n\
              # three of them live; the rest are read when the game starts.\n\
              \n\
-             # Off until you turn it on: press 1 in game, then Multiplayer.  0:\n\
-             # nothing is sent and no ped is drawn.\n\
+             # Off until you turn it on: open Addons > Kerosene Multi.  0: nothing\n\
+             # is sent and no ped is drawn.\n\
              enabled={}\n\
              # Where the node list comes from (no account needed: players without\n\
              # one are placed in the `crack` lobby, which is what this mod uses).\n\
@@ -190,10 +201,10 @@ impl Config {
              # the code is then shown on screen and in ViceHook.log.\n\
              lobby_code={}\n\
              # Create a public lobby (listed for everyone, no code) instead of\n\
-             # a private one.  Set by the menu (key 1).\n\
+             # a private one.  Set by the Addons page.\n\
              lobby_public={}\n\
              # A public lobby to join, by the id the lobby list shows, and the\n\
-             # node that hosts it.  Empty: none.  Set by the menu.\n\
+             # node that hosts it.  Empty: none.  Set by the Addons page.\n\
              lobby_room={}\n\
              lobby_node={}\n\
              # Shown to the other players (2-20 characters, A-Z a-z 0-9 _ . -).\n\
@@ -234,7 +245,13 @@ impl Config {
              # replicated car gets a driver who drives it, instead of both being\n\
              # carried from packet to packet.  0: carried, no tasks.\n\
              peds_walk={}\n\
-             drivers={}\n",
+             drivers={}\n\
+             # A remote player's legs.  0: the double is carried and slides.\n\
+             # 1: it is given a long walk task and placed without losing it.\n\
+             # 2: the same, with the locomotion state forced too.  3: the\n\
+             # forced state alone.  ViceHook.log says what the engine makes of it.\n\
+             gait={}\n\
+",
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
             c.game_id,
@@ -255,6 +272,7 @@ impl Config {
             if c.local_population { 1 } else { 0 },
             if c.peds_walk { 1 } else { 0 },
             if c.drivers { 1 } else { 0 },
+            c.gait,
         )
     }
 }
@@ -379,6 +397,12 @@ mod tests {
         assert!(!c.peds_walk);
         assert!(!c.drivers);
         assert!(Config::parse("walk=1\ndriver=1\n").peds_walk);
+        // A double walks on a task unless the file says otherwise.
+        assert_eq!(Config::default().gait, 1);
+        assert_eq!(Config::parse("gait=0\n").gait, 0);
+        assert_eq!(Config::parse("gait=2\n").gait, 2);
+        assert_eq!(Config::parse("puppet_gait=9\n").gait, 3);
+        assert_eq!(Config::parse("gait=walk\n").gait, 1);
     }
 
     #[test]

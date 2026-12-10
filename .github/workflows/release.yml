@@ -50,7 +50,7 @@ jobs:
           [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)
           $short = $env:GITHUB_SHA.Substring(0, 9)
           $body = "**Kerosene Multi by [Satanas1275](https://github.com/Satanas1275/Kerosene-multiplayer)**, LinkoArts' version $version, built by GitHub Actions from [$short](https://github.com/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA). CC BY-NC-SA 4.0: free, non-commercial.`n`n" +
-                  "LinkoArts' changes (see README, ""LinkoArts' changes""): Kerosene spawns reach the lobby, other players look as in their own game, walking puppets walk, who is in the lobby and their state for LinkoArts' F10 Party list, the status line's key is a setting.`n`n" +
+                  "LinkoArts' changes (see README, ""LinkoArts' changes""): Kerosene spawns reach the lobby, other players look as in their own game, who is in the lobby and their state for LinkoArts' F10 Party list, the status line's key is a setting.`n`n" +
                   "For LinkoArts Launcher's Mods tab, which installs it with Kerosene (it needs Kerosene's ViceHook.dll). Off until it is switched on; while on it talks to the ROCKNITE relay nodes.`n`n" +
                   "``mods\Multi.asi`` SHA-256 ``$hash``"
           [IO.File]::WriteAllText((Join-Path $PWD 'out\release-body.md'), $body, (New-Object Text.UTF8Encoding($false)))
