@@ -353,6 +353,11 @@ same licence (CC BY-NC-SA 4.0, non-commercial):
 - **Who is in the lobby, and where they are,** in `Multi/status.ini` for LinkoArts' F10 (its Party list): a
   `[player]` section each, `state` = `playing` (packets come), `lost` (none for 3 s), `connecting` (in the lobby,
   still loading) or `left` (in the last minute), and `me` = this player's name.
+- **The author's fixes from his 1.1.0, carried over** (not his menu move into Kerosene): puppets are
+  tasked once per packet, not every frame (the stutter); a player in a car sends the car (a native was
+  given two flags where it takes three); the host's street is read with Kerosene's nearest peds and cars
+  when the game's list cannot be read; the host's tracker steps once per packet (speeds were read as 0);
+  packets go out at 20 Hz. LinkoArts' walking pace from two packets apart is kept, now per packet too.
 - **A public lobby can be shared through MurCHAT:** with no code, `Multi/status.ini` also has its `room`
   and `node_id`, which LinkoArts Launcher turns into an invite friends can join.
 - **The status line's key is a setting**, `hud_key` (F8 by default): a LinkoArts build uses F8
