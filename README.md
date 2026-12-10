@@ -19,6 +19,10 @@ lobby page) and takes **no key for a menu**. It is driven from:
   lobby, join by code, pick a public lobby, leave, refresh the list, see who is in the lobby;
 - **LinkoArts Launcher's Mods page**, which edits `Multi/settings.ini` (re-read once a second).
 
+**Players' names above their heads:** each lobby player's name is drawn over their double, smaller
+and fainter farther away, none past 150 m (`names=1` in `settings.ini`; F10 → Linkomods → Kerosene
+Multi → «Ники над игроками» turns it off).
+
 The mod's own keys are only the status line's `hud_key` (F8 by default) and the player list's
 `players_key` (held). It is still a Kerosene addon, but only to receive Kerosene's spawn events (see
 below). The author's sections [Playing](#playing) steps 2–4 and
