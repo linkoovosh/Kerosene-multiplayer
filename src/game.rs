@@ -2682,11 +2682,20 @@ unsafe fn boot(module: Module) {
         .spawn(move || {
             let mut commands = crate::control::Commands::new();
             let mut next = Instant::now();
+            // LinkoArts: `hud` as the file last said it. A change of it (F10's "Status line")
+            // shows or hides the status line at once; the hud key still flips it in between.
+            let mut hud_setting = published.config().hud;
             loop {
                 let answered = commands.poll(&published, &watched);
                 if answered || Instant::now() >= next {
                     if Instant::now() >= next {
-                        published.reload();
+                        if published.reload() {
+                            let hud = published.config().hud;
+                            if hud != hud_setting {
+                                hud_setting = hud;
+                                HUD.store(hud, Ordering::Relaxed);
+                            }
+                        }
                         next = Instant::now() + Duration::from_millis(1000);
                     }
                     published.publish_with(
