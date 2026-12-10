@@ -42,6 +42,8 @@ pub struct Config {
     /// LinkoArts: the key that hides and shows the status line (F8 by default). A LinkoArts
     /// build uses F8 for its car camera, so its launcher sets another one.
     pub hud_key: String,
+    /// LinkoArts: each player's name above their head.
+    pub names: bool,
     /// Replicate the host's pedestrians and vehicles: the host reads what is
     /// around it and the clients spawn puppets for it.
     pub entities: bool,
@@ -86,6 +88,7 @@ impl Default for Config {
             hud: true,
             players_key: "alt".into(),
             hud_key: "f8".into(),
+            names: true,
             entities: true,
             ent_radius: 80.0,
             ent_hz: 6,
@@ -135,6 +138,7 @@ impl Config {
                 }
                 "ped_model" if !value.is_empty() => cfg.ped_model = value.into(),
                 "hud" => cfg.hud = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no"),
+                "names" => cfg.names = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no"),
                 "hud_key" => {
                     cfg.hud_key = value.to_ascii_lowercase()
                 }
@@ -230,6 +234,8 @@ impl Config {
              players_key={}\n\
              # The key that hides and shows the status line (f1-f12, a letter, 0x..).\n\
              hud_key={}\n\
+             # Each player's name above their head (1) or none (0).\n\
+             names={}\n\
              # Replicate the host's pedestrians and vehicles: the host reads what\n\
              # is around it and the clients spawn puppets for them.  0: only the\n\
              # players and the world state cross over.\n\
@@ -267,6 +273,7 @@ impl Config {
             if c.hud { 1 } else { 0 },
             c.players_key,
             c.hud_key,
+            if c.names { 1 } else { 0 },
             if c.entities { 1 } else { 0 },
             c.ent_radius,
             c.ent_hz,
@@ -423,6 +430,9 @@ mod tests {
         assert_eq!(Config::parse("players_key=TAB\n").players_key, "tab");
         assert_eq!(Config::default().hud_key, "f8");
         assert_eq!(Config::parse("hud_key=F3\n").hud_key, "f3");
+        assert!(Config::default().names);
+        assert!(!Config::parse("names=0\n").names);
+        assert!(Config::parse(&Config::default().to_text()).names);
     }
 
     #[test]

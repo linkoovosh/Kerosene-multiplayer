@@ -264,6 +264,9 @@ mod id {
     pub const CLEAR_PLAYER_WANTED_LEVEL: u64 = 0x6D73_8559_B1B4_6693;
     /// Raises only: the wanted level is cleared before it is set again.
     pub const VI_RAISE_PLAYER_WANTED_LEVEL: u64 = 0x88C9_7E5E_37D8_2C5F;
+    /// LinkoArts: a point of the world on the screen (0..1 each way), as Kerosene's marker
+    /// draws it.
+    pub const GET_SCREEN_COORD_FROM_WORLD_COORD: u64 = 0x3374_F139_34AF_2850;
 }
 
 unsafe fn call(hook: &Hook, native: u64, cells: &[u64]) -> *mut u64 {
@@ -1616,6 +1619,9 @@ static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static LIVE: OnceLock<Arc<Live>> = OnceLock::new();
 static HUD: AtomicBool = AtomicBool::new(true);
+/// LinkoArts: draw each player's name above their head (`names` in settings.ini, read again
+/// whenever the file changes).
+static NAMES: AtomicBool = AtomicBool::new(true);
 
 /// The key held down to show the player list, as a virtual-key code (`0`: no
 /// key).  Set from `players_key` when the mod boots.
@@ -2647,6 +2653,7 @@ unsafe fn boot(module: Module) {
     let hook = HOOK.get().expect("set above");
     let cfg = load_config(module);
     HUD.store(cfg.hud, Ordering::Relaxed);
+    NAMES.store(cfg.names, Ordering::Relaxed);
     LIST_KEY.store(crate::config::key_code(&cfg.players_key), Ordering::Relaxed);
     HUD_KEY.store(crate::config::key_code(&cfg.hud_key), Ordering::Relaxed);
     let _ = CONFIG.set(cfg.clone());
@@ -2690,6 +2697,7 @@ unsafe fn boot(module: Module) {
                 if answered || Instant::now() >= next {
                     if Instant::now() >= next {
                         if published.reload() {
+                            NAMES.store(published.config().names, Ordering::Relaxed);
                             let hud = published.config().hud;
                             if hud != hud_setting {
                                 hud_setting = hud;
@@ -3106,7 +3114,84 @@ unsafe fn tick(
     });
 
     unsafe { replay_shots(hook, shared, puppets) };
+    unsafe { name_tags(hook, &peers, puppets) };
     unsafe { hud(hook, shared) };
+}
+
+/// How far away a player's name is still drawn, in metres.
+const NAME_RANGE: f32 = 150.0;
+
+/// LinkoArts: each player's name over the head of their double, smaller the farther away it
+/// is, and none for a double behind the camera, off the screen or out of range.
+unsafe fn name_tags(hook: &Hook, peers: &[(String, crate::share::Peer)], puppets: &HashMap<String, Puppet>) {
+    if !NAMES.load(Ordering::Relaxed) || peers.is_empty() {
+        return;
+    }
+    let me = unsafe { entity_of(hook, id::PLAYER_PED_ID, &[]) };
+    if !me.valid() {
+        return;
+    }
+    let at = unsafe { coords(hook, me) };
+    for (uid, peer) in peers {
+        let Some(puppet) = puppets.get(uid) else { continue };
+        if !puppet.entity.valid() {
+            continue;
+        }
+        let label = tag_label(&peer.name);
+        if label.is_empty() {
+            continue;
+        }
+        let p = unsafe { coords(hook, puppet.entity) };
+        if p == [0.0; 3] {
+            continue;
+        }
+        let d = distance(at, p);
+        if d > NAME_RANGE {
+            continue;
+        }
+        let head = [p[0], p[1], p[2] + 1.10 + d * 0.006];
+        let Some((x, y)) = (unsafe { screen_of(hook, head) }) else { continue };
+        let (size, alpha) = tag_look(d, peer.alive);
+        unsafe {
+            text(hook, &label, x + 0.0012, y + 0.0016, size, alpha.min(0xB0), 1); // black, a shadow
+            text(hook, &label, x, y, size, (ink::TEXT & 0xFFFF_FF00) | alpha, 1);
+        }
+    }
+}
+
+/// The text size and opacity of a name `d` metres away: full up close, fading out towards
+/// [`NAME_RANGE`]; a dead player's name is dimmed.
+fn tag_look(d: f32, alive: bool) -> (f32, u32) {
+    let size = (0.0175 - d * 0.00004).clamp(0.0120, 0.0175);
+    let fade = if d <= NAME_RANGE * 0.6 { 1.0 } else { ((NAME_RANGE - d) / (NAME_RANGE * 0.4)).clamp(0.0, 1.0) };
+    let alpha = (fade * if alive { 255.0 } else { 140.0 }) as u32;
+    (size, alpha.max(1))
+}
+
+/// A player's name as the overlay can draw it: printable ASCII only, at most 20 characters.
+fn tag_label(name: &str) -> String {
+    name.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(20).collect::<String>().trim().to_string()
+}
+
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+/// Where a point of the world is on the screen, `0..1` across and down; `None` when it is
+/// off the screen or behind the camera.
+unsafe fn screen_of(hook: &Hook, w: [f32; 3]) -> Option<(f32, f32)> {
+    #[repr(C, align(16))]
+    struct Lane([f32; 4]);
+    let mut x = Lane([-1.0; 4]);
+    let mut y = Lane([-1.0; 4]);
+    let xy = (w[0].to_bits() as u64) | ((w[1].to_bits() as u64) << 32);
+    let z = w[2].to_bits() as u64;
+    let on = unsafe {
+        cell(hook, id::GET_SCREEN_COORD_FROM_WORLD_COORD, &[xy, z, &mut x as *mut Lane as u64, &mut y as *mut Lane as u64])
+    } & 0xFF
+        != 0;
+    let (sx, sy) = (x.0[0], y.0[0]);
+    (on && (0.0..=1.0).contains(&sx) && (0.0..=1.0).contains(&sy)).then_some((sx, sy))
 }
 
 // ---- The world one player owns ---------------------------------------------
@@ -3543,5 +3628,22 @@ mod tests {
         );
         assert!(!models.ready());
         assert_eq!(models.key(), model::key("player_story000_00"));
+    }
+
+    #[test]
+    fn a_name_tag_keeps_printable_ascii_and_twenty_characters() {
+        assert_eq!(tag_label("  Linko_Arts-1  "), "Linko_Arts-1");
+        assert_eq!(tag_label("Иван\u{0}Pro"), "Pro");
+        assert_eq!(tag_label(&"x".repeat(40)).len(), 20);
+        assert_eq!(tag_label(""), "");
+    }
+
+    #[test]
+    fn a_name_tag_shrinks_and_fades_with_distance_and_dims_for_the_dead() {
+        let (near, a) = tag_look(2.0, true);
+        let (far, b) = tag_look(NAME_RANGE - 1.0, true);
+        assert!(near > far && a == 255 && b < 40);
+        assert!(tag_look(2.0, false).1 < a);
+        assert!(tag_look(NAME_RANGE, true).1 >= 1);
     }
 }
