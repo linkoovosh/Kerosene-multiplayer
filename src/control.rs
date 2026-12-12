@@ -37,6 +37,9 @@ pub enum Order {
     Create { public: bool },
     JoinCode(String),
     JoinRoom { room: String, node: String },
+    /// LinkoArts: a lobby on a LinkoArts server (`host:port`), by its code: the mod is pointed at
+    /// the server and joins.
+    JoinServer { server: String, code: String },
     Leave,
     Refresh,
     Enabled(bool),
@@ -56,6 +59,7 @@ pub fn parse(text: &str) -> Option<Request> {
     let mut code = String::new();
     let mut room = String::new();
     let mut node = String::new();
+    let mut server = String::new();
     let mut value = String::new();
     for line in text.lines() {
         let line = line.trim().trim_start_matches('\u{feff}');
@@ -75,6 +79,7 @@ pub fn parse(text: &str) -> Option<Request> {
             "code" => code = val,
             "room" => room = val,
             "node" => node = val,
+            "server" => server = val,
             "value" => value = val,
             _ => {}
         }
@@ -104,6 +109,19 @@ pub fn parse(text: &str) -> Option<Request> {
                 // The full id is `public::<id>`; a bare id is taken as that.
                 let room = if room.contains("::") { room } else { format!("public::{room}") };
                 Ok(Order::JoinRoom { room, node })
+            }
+        }
+        "join_server" => {
+            let code: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_uppercase();
+            let ok_server = !server.is_empty()
+                && server.len() <= 100
+                && server.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b));
+            if !ok_server {
+                Err("bad server".to_string())
+            } else if code.chars().count() != 6 {
+                Err("bad code".to_string())
+            } else {
+                Ok(Order::JoinServer { server, code })
             }
         }
         "leave" => Ok(Order::Leave),
@@ -213,6 +231,15 @@ pub fn obey(order: Order, live: &Live, shared: &Shared) -> Result<(), String> {
             switch_on();
             shared.ask(Command::JoinRoom { id: room, node });
         }
+        Order::JoinServer { server, code } => {
+            let mut cfg = live.config();
+            cfg.nodes_url = format!("http://{server}/nodes.json");
+            cfg.max_players = 30;
+            cfg.outfit_sync = true;
+            live.save(&cfg);
+            switch_on();
+            shared.ask(Command::JoinCode(code));
+        }
         Order::Leave => shared.ask(Command::Leave),
         // Not through the queue: the net thread only reads it between two
         // sessions, and a refresh is no reason to drop one.
@@ -252,6 +279,11 @@ mod tests {
             Ok(Order::JoinRoom { room: "public::abc".into(), node: String::new() })
         );
         assert_eq!(order("id=1\ncommand=leave\n"), Ok(Order::Leave));
+        assert_eq!(
+            order("id=1\ncommand=join_server\nserver=95.12.34.56:7790\ncode=linko1\n"),
+            Ok(Order::JoinServer { server: "95.12.34.56:7790".into(), code: "LINKO1".into() })
+        );
+        assert!(order("id=1\ncommand=join_server\nserver=a b\ncode=LINKO1\n").is_err());
         assert_eq!(order("id=1\ncommand=refresh\n"), Ok(Order::Refresh));
         assert_eq!(order("id=1\ncommand=enabled\nvalue=1\n"), Ok(Order::Enabled(true)));
         assert_eq!(order("id=1\ncommand=enabled\nvalue=0\n"), Ok(Order::Enabled(false)));
