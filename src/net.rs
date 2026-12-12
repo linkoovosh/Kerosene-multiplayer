@@ -443,6 +443,7 @@ fn attach(
         return Err(CHANGED.into());
     }
     let entered = enter_lobby(&mut ws, cfg, target)?;
+    shared.set_self_uid(&entered.uid);
     let role = if entered.created { "host" } else { "client" };
     if !entered.code.is_empty() {
         (log)(&format!(
@@ -565,6 +566,19 @@ fn relay(
                 json!({ "lobby_id": lobby_id, "data": shot.value() }),
             ))?;
         }
+        // LinkoArts: what this game's shots took off other players, and who killed us (`crate::fight`).
+        for (to, dm, w) in shared.take_hits() {
+            ws.send_text(&proto::envelope(
+                "relay",
+                json!({ "lobby_id": lobby_id, "data": { "t": "d", "to": to, "dm": dm, "w": w } }),
+            ))?;
+        }
+        for by in shared.take_killed_by() {
+            ws.send_text(&proto::envelope(
+                "relay",
+                json!({ "lobby_id": lobby_id, "data": { "t": "k", "by": by } }),
+            ))?;
+        }
         // The host's neighbourhood: the peds and the vehicles around it, on
         // their own packet, so a client can rebuild what it would not see.
         if cfg.entities && now >= next_entities {
@@ -677,6 +691,8 @@ struct Entered {
     created: bool,
     /// The name the lobby lists us under (the node may have made one up).
     name: String,
+    /// Our id in the lobby (`player_uid`).
+    uid: String,
 }
 
 /// Joins the lobby the target names, or creates one, and says what the node
@@ -755,7 +771,8 @@ fn answered(payload: &Value, lobby: String, code: String, created: bool) -> Ente
     } else {
         String::new()
     };
-    Entered { lobby, code, room, players, me: me.clone(), created, name: me }
+    let uid = payload.get("player_uid").and_then(Value::as_str).unwrap_or_default().to_string();
+    Entered { lobby, code, room, players, me: me.clone(), created, name: me, uid }
 }
 
 // ---- The public lobby list ------------------------------------------------
@@ -893,6 +910,24 @@ fn handle(
             if data.get("t").and_then(Value::as_str) == Some("f") {
                 if let Ok(shot) = serde_json::from_value::<Shot>(data) {
                     shared.push_shot(&from, shot);
+                }
+                return Ok(false);
+            }
+            // LinkoArts: another player's game hit us (`t` = "d"), or a player was killed (`t` = "k").
+            if data.get("t").and_then(Value::as_str) == Some("d") {
+                let me = shared.self_uid();
+                if !me.is_empty() && data.get("to").and_then(Value::as_str) == Some(me.as_str()) {
+                    let dm = data.get("dm").and_then(Value::as_i64).unwrap_or(0).clamp(0, crate::fight::MAX_HIT as i64) as i32;
+                    let w = data.get("w").and_then(Value::as_u64).unwrap_or(0) as u32;
+                    if dm > 0 {
+                        shared.hurt(&from, dm, w);
+                    }
+                }
+                return Ok(false);
+            }
+            if data.get("t").and_then(Value::as_str) == Some("k") {
+                if let Some(by) = data.get("by").and_then(Value::as_str) {
+                    shared.kill_seen(by, &from);
                 }
                 return Ok(false);
             }
@@ -1274,6 +1309,25 @@ mod tests {
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].1.name, "bob");
         assert_eq!(peers[0].1.p, [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn a_hit_on_us_is_taken_and_one_on_someone_else_is_not() {
+        let shared = Shared::new();
+        shared.set_self_uid("anon_2");
+        let mut players = Vec::new();
+        let mut ping = 0;
+        let log: Log = Arc::new(|_| {});
+        let on_us = relay_of("anon_1", r#"{"t":"d","to":"anon_2","dm":35,"w":7}"#);
+        let on_them = relay_of("anon_1", r#"{"t":"d","to":"anon_3","dm":35,"w":7}"#);
+        let huge = relay_of("anon_1", r#"{"t":"d","to":"anon_2","dm":99999,"w":7}"#);
+        for text in [&on_us, &on_them, &huge] {
+            handle(&shared, text, &mut players, &mut ping, &log).unwrap();
+        }
+        assert_eq!(shared.take_hurts(), vec![("anon_1".to_string(), 35, 7), ("anon_1".to_string(), crate::fight::MAX_HIT, 7)]);
+        handle(&shared, &relay_of("anon_3", r#"{"t":"k","by":"anon_1"}"#), &mut players, &mut ping, &log).unwrap();
+        assert_eq!(shared.take_kill_feed(), vec![("anon_1".to_string(), "anon_3".to_string())]);
+        assert!(shared.peers().is_empty(), "a hit is not a player's state");
     }
 
     fn relay_of(from: &str, data: &str) -> String {

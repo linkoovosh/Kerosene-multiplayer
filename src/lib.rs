@@ -30,6 +30,7 @@ pub mod netio;
 pub mod outfit;
 pub mod shape;
 pub mod face;
+pub mod fight;
 pub mod proto;
 pub mod share;
 pub mod ws;

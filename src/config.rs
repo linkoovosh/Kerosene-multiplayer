@@ -87,6 +87,8 @@ pub struct Config {
     /// LinkoArts: each player's look is sent and the others' copies given theirs: clothes
     /// (`crate::outfit`), body (`crate::shape`), face (`crate::face`).
     pub outfit_sync: bool,
+    /// LinkoArts: players hurt each other (`crate::fight`). On unless `pvp=0`.
+    pub pvp: bool,
     /// The legs test: a double of the mod's own walks, runs and sprints in
     /// front of the player, with no lobby, while the ways of giving it legs
     /// are tried in turn, after a probe of which movement orders the game
@@ -124,6 +126,7 @@ impl Default for Config {
             drivers: true,
             in_air: true,
             outfit_sync: false,
+            pvp: true,
             gait: 1,
             legs_test: 0,
         }
@@ -205,6 +208,9 @@ impl Config {
                 }
                 "in_air" | "aloft" => {
                     cfg.in_air = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
+                }
+                "pvp" | "damage" => {
+                    cfg.pvp = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no" | "false")
                 }
                 "outfit_sync" | "outfits" => {
                     cfg.outfit_sync = matches!(value.to_ascii_lowercase().as_str(), "1" | "on" | "yes" | "true")
@@ -321,6 +327,10 @@ impl Config {
              # size, the face's bones) and gives the other players' doubles\n\
              # theirs.  0: everyone is drawn as the game makes them.\n\
              outfit_sync={}\n\
+             # LinkoArts: 1 lets players hurt each other: what your gun, fists or\n\
+             # car take off another player's double is taken off that player.\n\
+             # 0: nobody is hurt by another player.\n\
+             pvp={}\n\
              # The legs test, for one player and no lobby: 1 first tries a few\n\
              # movement orders on two doubles of the mod's own (and one on a\n\
              # pedestrian), then makes them walk, run and sprint in front of\n\
@@ -354,6 +364,7 @@ impl Config {
             c.gait,
             if c.in_air { 1 } else { 0 },
             if c.outfit_sync { 1 } else { 0 },
+            if c.pvp { 1 } else { 0 },
             c.legs_test,
         )
     }
@@ -488,6 +499,11 @@ mod tests {
         assert!(!Config::default().outfit_sync);
         assert!(Config::parse("outfit_sync=1\n").outfit_sync);
         assert!(Config::parse(&Config::parse("outfit_sync=1\n").to_text()).outfit_sync);
+        // Players hurt each other unless the file says not.
+        assert!(Config::default().pvp);
+        assert!(!Config::parse("pvp=0\n").pvp);
+        assert!(!Config::parse(&Config::parse("damage=off\n").to_text()).pvp);
+        assert!(Config::parse(&Config::default().to_text()).pvp);
         assert!(Config::parse("in_air=1\n").in_air);
         assert!(!Config::parse(&Config::parse("in_air=0\n").to_text()).in_air);
         assert!(Config::parse(&Config::default().to_text()).in_air);

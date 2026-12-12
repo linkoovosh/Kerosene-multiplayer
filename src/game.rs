@@ -313,6 +313,11 @@ mod id {
     /// entities the round must not count as a hit.
     pub const SHOOT_BULLET: u64 = 0xF485_D074_1C58_8BD1;
     pub const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
+    // LinkoArts: players hurting each other (`crate::fight`).
+    pub const HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY: u64 = 0xEEBC_5379_8491_8413;
+    pub const CLEAR_ENTITY_LAST_DAMAGE_ENTITY: u64 = 0xB231_02F0_44E6_5382;
+    pub const SET_PED_MAX_HEALTH: u64 = 0xB0CB_E62C_0A09_C873;
+    pub const SET_PED_CAN_RAGDOLL: u64 = 0xA95A_B1D5_4ED7_C88F;
     /// Puts a weapon the ped has just been given into its hands.
     pub const SET_CURRENT_PED_WEAPON: u64 = 0xAB68_83F3_5209_6D4D;
     /// The ammo a weapon of this kind feeds on, and filling it.
@@ -2541,16 +2546,154 @@ unsafe fn shoot_bullet(hook: &Hook, shot: Shot, ignore: Entity) {
 /// Fires the rounds the other players fired, here.  A round whose weapon this
 /// game does not know, or that takes nothing off, is dropped: a bullet is the
 /// game's, and a hash it cannot fire is not one.
-unsafe fn replay_shots(hook: &Hook, shared: &Shared, puppets: &HashMap<String, Puppet>) {
-    for (from, shot) in shared.take_shots().into_iter().take(MAX_REPLAY) {
+unsafe fn replay_shots(hook: &Hook, shared: &Shared, puppets: &HashMap<String, Puppet>, me: Entity) {
+    let feet = if me.valid() { Some(unsafe { coords(hook, me) }) } else { None };
+    for (from, mut shot) in shared.take_shots().into_iter().take(MAX_REPLAY) {
         if shot.w == 0 || shot.dm <= 0 {
             continue;
+        }
+        // LinkoArts: a round passing by us takes nothing off here: the shooter's game says what
+        // it took (`crate::fight`), so nobody is hurt twice.
+        if feet.is_some_and(|f| crate::fight::passes_by(f, shot.o, shot.p)) {
+            shot.dm = 0;
         }
         let ignore = puppets
             .get(&from)
             .map(|puppet| puppet.entity)
             .unwrap_or_default();
         unsafe { shoot_bullet(hook, shot, ignore) };
+    }
+}
+
+// ---- LinkoArts: players hurting each other (`crate::fight`) ---------------------------------
+
+static FIGHT: Mutex<Option<Fight>> = Mutex::new(None);
+
+/// The copies made hurtable, the last hit on us (who, when), whether we were dead.
+#[derive(Default)]
+struct Fight {
+    armed: HashMap<String, Entity>,
+    last_hit: Option<(String, Instant)>,
+    dead: bool,
+    told: u32,
+}
+
+/// Shows a line in the game's corner.
+unsafe fn tell(hook: &Hook, line: &str) {
+    if let Some(notify) = hook.notify
+        && let Ok(text) = CString::new(line.replace('\0', ""))
+    {
+        unsafe { notify(text.as_ptr() as *const u8) };
+    }
+}
+
+impl Fight {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn tick(
+        &mut self,
+        hook: &Hook,
+        shared: &Shared,
+        cfg: &Config,
+        me: Entity,
+        puppets: &mut HashMap<String, Puppet>,
+        peers: &[(String, crate::share::Peer)],
+        now: Instant,
+    ) {
+        use crate::fight::{COPY_HEALTH, KILL_WINDOW_SECS, hit_size, kill_line};
+        self.armed.retain(|uid, _| puppets.contains_key(uid));
+        let my_car = if me.valid() { unsafe { vehicle_in(hook, me) } } else { None };
+        let weapon = if me.valid() { unsafe { weapon_of(hook, me) } } else { 0 };
+        for (uid, peer) in peers {
+            let Some(puppet) = puppets.get_mut(uid) else { continue };
+            let e = puppet.entity;
+            if !e.valid() || puppet.ride.is_some() {
+                continue;
+            }
+            let [a, b] = e.cells();
+            // A copy just made: hurtable, with health to spare, not thrown about by hits.
+            if self.armed.get(uid) != Some(&e) {
+                self.armed.insert(uid.clone(), e);
+                unsafe {
+                    call(hook, id::SET_ENTITY_INVINCIBLE, &[a, b, 0]);
+                    call(hook, id::SET_PED_MAX_HEALTH, &[a, b, COPY_HEALTH as u64]);
+                    call(hook, id::SET_ENTITY_HEALTH, &[a, b, COPY_HEALTH as u64, 0, 0, 0, 0]);
+                    call(hook, id::SET_PED_CAN_RAGDOLL, &[a, b, 0]);
+                    call(hook, id::CLEAR_ENTITY_LAST_DAMAGE_ENTITY, &[a, b]);
+                }
+                continue;
+            }
+            let down = unsafe { dead_or_dying(hook, e) };
+            // The player died in their game: their copy falls here; back on their feet, a new copy.
+            if !peer.alive {
+                if !down {
+                    unsafe { call(hook, id::SET_ENTITY_HEALTH, &[a, b, 0, 0, 0, 0, 0]) };
+                }
+                continue;
+            }
+            if down {
+                unsafe { delete(hook, e) };
+                puppet.entity = Entity::default();
+                puppet.retry = now;
+                self.armed.remove(uid);
+                continue;
+            }
+            let hp = unsafe { health(hook, e) };
+            if hp >= COPY_HEALTH {
+                continue;
+            }
+            // What this copy lost, and whether this player did it (a gun, fists, a car).
+            let [ma, mb] = me.cells();
+            let damaged_by = |by: [u64; 2]| unsafe { cell(hook, id::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY, &[a, b, by[0], by[1], 1, 1]) } & 0xFF != 0;
+            let by_me = me.valid() && damaged_by([ma, mb]) || my_car.is_some_and(|car| damaged_by(car.cells()));
+            unsafe {
+                call(hook, id::SET_ENTITY_HEALTH, &[a, b, COPY_HEALTH as u64, 0, 0, 0, 0]);
+                call(hook, id::CLEAR_ENTITY_LAST_DAMAGE_ENTITY, &[a, b]);
+            }
+            let lost = COPY_HEALTH - hp.max(0);
+            if self.told < 20 {
+                self.told += 1;
+                log_line(hook, &format!("fight: {}'s copy lost {lost}, by us: {by_me}", peer.name));
+            }
+            if cfg.pvp
+                && by_me
+                && let Some(dm) = hit_size(lost)
+            {
+                shared.hit(uid, dm, weapon);
+            }
+        }
+        // Hits on us from the other players' games.
+        let alive_now = me.valid() && !unsafe { dead_or_dying(hook, me) };
+        for (from, dm, _weapon) in shared.take_hurts() {
+            if !cfg.pvp || !alive_now {
+                continue;
+            }
+            let hp = unsafe { health(hook, me) };
+            let by = puppets.get(&from).map(|p| p.entity).unwrap_or_default();
+            let [ma, mb] = me.cells();
+            let [ba, bb] = by.cells();
+            unsafe { call(hook, id::SET_ENTITY_HEALTH, &[ma, mb, (hp - dm).max(0) as u64, ba, bb, 0, 0]) };
+            self.last_hit = Some((from, now));
+        }
+        // Our death: put down to whoever hit us last, and told to everyone.
+        let dead = me.valid() && !alive_now;
+        if dead && !self.dead
+            && let Some((by, at)) = self.last_hit.take()
+            && now.duration_since(at) <= Duration::from_secs(KILL_WINDOW_SECS)
+        {
+            shared.killed_by(&by);
+            let name = peers.iter().find(|(u, _)| *u == by).map(|(_, p)| p.name.clone()).unwrap_or(by);
+            unsafe { tell(hook, &kill_line(&name, "", false, true)) };
+        }
+        self.dead = dead;
+        // Kills elsewhere in the lobby.
+        let mine = shared.self_uid();
+        for (by, victim) in shared.take_kill_feed() {
+            if victim == mine {
+                continue; // already told
+            }
+            let name_of = |uid: &str| peers.iter().find(|(u, _)| u == uid).map(|(_, p)| p.name.clone()).unwrap_or_else(|| "?".into());
+            unsafe { tell(hook, &kill_line(&name_of(&by), &name_of(&victim), by == mine, false)) };
+        }
     }
 }
 
@@ -5297,7 +5440,10 @@ unsafe fn tick(
         false
     });
 
-    unsafe { replay_shots(hook, shared, puppets) };
+    unsafe { replay_shots(hook, shared, puppets, ped) };
+    if let Ok(mut fight) = FIGHT.lock() {
+        unsafe { fight.get_or_insert_with(Fight::default).tick(hook, shared, cfg, ped, puppets, &peers, now) };
+    }
     unsafe { name_tags(hook, &peers, puppets) };
     unsafe { hud(hook, shared) };
     if cfg.outfit_sync {

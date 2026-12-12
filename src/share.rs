@@ -184,6 +184,13 @@ pub struct Shared {
     shapes: Mutex<HashMap<String, crate::shape::Shape>>,
     /// LinkoArts: this player's face shape (`crate::face`), and each other player's.
     local_face: Mutex<Option<crate::face::Face>>,
+    /// LinkoArts: who we are in the lobby, and the hits and kills going out and coming in
+    /// (`crate::fight`): (player, damage, weapon), killers' ids, (killer, victim) ids.
+    self_uid: Mutex<String>,
+    hits_out: Mutex<Vec<(String, i32, u32)>>,
+    hurts: Mutex<Vec<(String, i32, u32)>>,
+    killed_by: Mutex<Vec<String>>,
+    kill_feed: Mutex<Vec<(String, String)>>,
     faces: Mutex<HashMap<String, crate::face::Face>>,
     /// LinkoArts: the lobby's server made this player the world's owner after the one before
     /// left (LinkoArts' own server, `promote`); cleared with each new session.
@@ -220,6 +227,11 @@ impl Shared {
             local_shape: Mutex::new(None),
             shapes: Mutex::new(HashMap::new()),
             local_face: Mutex::new(None),
+            self_uid: Mutex::new(String::new()),
+            hits_out: Mutex::new(Vec::new()),
+            hurts: Mutex::new(Vec::new()),
+            killed_by: Mutex::new(Vec::new()),
+            kill_feed: Mutex::new(Vec::new()),
             faces: Mutex::new(HashMap::new()),
             promoted: AtomicBool::new(false),
             peers: Mutex::new(HashMap::new()),
@@ -518,6 +530,69 @@ impl Shared {
 
     pub fn peer_shape(&self, uid: &str) -> Option<crate::shape::Shape> {
         self.shapes.lock().ok().and_then(|s| s.get(uid).cloned())
+    }
+
+    /// LinkoArts: our own id in the lobby (`player_uid`), set on joining.
+    pub fn set_self_uid(&self, uid: &str) {
+        if let Ok(mut me) = self.self_uid.lock() {
+            *me = uid.to_string();
+        }
+    }
+
+    pub fn self_uid(&self) -> String {
+        self.self_uid.lock().map(|u| u.clone()).unwrap_or_default()
+    }
+
+    /// A hit this game made on another player's copy, for the net thread.
+    pub fn hit(&self, to: &str, damage: i32, weapon: u32) {
+        if let Ok(mut q) = self.hits_out.lock()
+            && q.len() < 64
+        {
+            q.push((to.to_string(), damage, weapon));
+        }
+    }
+
+    pub fn take_hits(&self) -> Vec<(String, i32, u32)> {
+        self.hits_out.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+    }
+
+    /// A hit another player's game made on us, for the fiber.
+    pub fn hurt(&self, from: &str, damage: i32, weapon: u32) {
+        if let Ok(mut q) = self.hurts.lock()
+            && q.len() < 64
+        {
+            q.push((from.to_string(), damage, weapon));
+        }
+    }
+
+    pub fn take_hurts(&self) -> Vec<(String, i32, u32)> {
+        self.hurts.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+    }
+
+    /// We died, and `by` did it: for the net thread to tell everyone.
+    pub fn killed_by(&self, by: &str) {
+        if let Ok(mut q) = self.killed_by.lock()
+            && q.len() < 8
+        {
+            q.push(by.to_string());
+        }
+    }
+
+    pub fn take_killed_by(&self) -> Vec<String> {
+        self.killed_by.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+    }
+
+    /// A kill in the lobby (killer, victim), for the fiber to show.
+    pub fn kill_seen(&self, by: &str, victim: &str) {
+        if let Ok(mut q) = self.kill_feed.lock()
+            && q.len() < 16
+        {
+            q.push((by.to_string(), victim.to_string()));
+        }
+    }
+
+    pub fn take_kill_feed(&self) -> Vec<(String, String)> {
+        self.kill_feed.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
     }
 
     /// LinkoArts: this player's face shape now (the fiber reads it about once a second).
