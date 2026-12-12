@@ -464,6 +464,16 @@ unsafe fn carry_walking(hook: &Hook, e: Entity, p: [f32; 3], v: [f32; 3]) {
     }
 }
 
+/// LinkoArts: a velocity alone, no placement: the engine moves the entity by it, so a car's
+/// wheels turn and its springs work, as they do not for a car placed each frame.
+unsafe fn push(hook: &Hook, e: Entity, v: [f32; 3]) {
+    let [a, b] = e.cells();
+    let vxy = (v[0].to_bits() as u64) | ((v[1].to_bits() as u64) << 32);
+    unsafe {
+        call(hook, id::SET_ENTITY_VELOCITY, &[a, b, vxy, v[2].to_bits() as u64]);
+    }
+}
+
 /// [`carry_walking`] without the velocity: the placement alone (`gait=5`), for
 /// a ped whose own task is what moves it between two frames.
 unsafe fn place_walking(hook: &Hook, e: Entity, p: [f32; 3]) {
@@ -3599,6 +3609,25 @@ unsafe fn drive_to(hook: &Hook, remote: &mut Remote, dt: f32, now: Instant, fres
 /// two of them, instead of four times a second.
 const RIDE_EASE: f32 = 16.0;
 const RIDE_LOOK: f32 = 0.25;
+/// LinkoArts: a peer's car is driven by its velocity toward where its packets say it is going
+/// (the wheels turn, the springs work), and placed only when it is this far off (a crash, a
+/// teleport, a packet after a long gap).
+const RIDE_SNAP: f32 = 8.0;
+/// How hard the velocity pulls the car back onto its track, per second of error.
+const RIDE_PULL: f32 = 3.0;
+/// The fastest a correction makes it go, m/s, on top of the packets' own speed.
+const RIDE_PULL_MAX: f32 = 12.0;
+
+/// The velocity that drives a car from `at` along `vel` toward `goal`: the packets' speed plus a
+/// pull onto the track that grows with the error and is capped ([`RIDE_PULL`], [`RIDE_PULL_MAX`]).
+fn ride_velocity(at: [f32; 3], goal: [f32; 3], vel: [f32; 3]) -> [f32; 3] {
+    let mut v = [0.0; 3];
+    for i in 0..3 {
+        let pull = ((goal[i] - at[i]) * RIDE_PULL).clamp(-RIDE_PULL_MAX, RIDE_PULL_MAX);
+        v[i] = vel[i] + pull;
+    }
+    v
+}
 
 /// A peer in a car: makes the car once, sits the puppet in it, and drives the
 /// car to where the packets say -- aimed at where it is going, not where it
@@ -3685,10 +3714,17 @@ unsafe fn ride_along(
     puppet.h = (puppet.h + shortest_angle(puppet.to_h - puppet.h) * k)
         .rem_euclid(std::f32::consts::TAU);
     unsafe {
-        // A car standing still is left alone: the packets say it has not moved,
-        // so there is nothing to place.
-        if apart(before, puppet.p) > 0.001 || shortest_angle(puppet.h - before_h).abs() > 0.001 {
+        // LinkoArts: the car is driven, not placed: its velocity takes it toward where the
+        // packets say it is going, so the engine turns its wheels; it is placed only when it is
+        // far off. A car standing still is left alone.
+        let moving = apart(before, puppet.p) > 0.001 || shortest_angle(puppet.h - before_h).abs() > 0.001;
+        let at = coords(hook, car);
+        if apart(at, puppet.p) > RIDE_SNAP {
             place(hook, car, puppet.p);
+            set_heading(hook, car, puppet.h);
+            push(hook, car, puppet.vel);
+        } else if moving {
+            push(hook, car, ride_velocity(at, puppet.p, puppet.vel));
             set_heading(hook, car, puppet.h);
         }
         // A crash can throw the driver out; put it back now and then, or the car
@@ -5681,6 +5717,25 @@ fn module_dir(module: Module) -> Option<PathBuf> {
     }
     let path = String::from_utf16_lossy(&buf[..len as usize]);
     PathBuf::from(path).parent().map(|p| p.to_path_buf())
+}
+
+#[cfg(test)]
+mod ride_tests {
+    use super::*;
+
+    #[test]
+    fn a_car_on_its_track_keeps_the_packets_speed() {
+        let v = ride_velocity([10.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 0.0, 0.0]);
+        assert_eq!(v, [20.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_car_behind_its_track_is_pulled_on_and_the_pull_is_capped() {
+        let v = ride_velocity([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [20.0, 0.0, 0.0]);
+        assert_eq!(v[0], 23.0);
+        let v = ride_velocity([0.0, 0.0, 0.0], [7.0, -7.0, 0.0], [0.0, 0.0, 0.0]);
+        assert_eq!(v, [RIDE_PULL_MAX, -RIDE_PULL_MAX, 0.0]);
+    }
 }
 
 #[cfg(test)]
