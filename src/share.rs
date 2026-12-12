@@ -175,6 +175,10 @@ pub struct Shared {
     spawns: Mutex<HashMap<String, (Vec<Seen>, Instant)>>,
     /// LinkoArts: who left the lobby, and when (for the status file's "left").
     left: Mutex<Vec<(String, Instant)>>,
+    /// LinkoArts: what this player wears (`crate::outfit`), for the net thread to send.
+    local_outfit: Mutex<Option<Vec<u64>>>,
+    /// What each other player wears, as their last packet said.
+    outfits: Mutex<HashMap<String, Vec<u64>>>,
 }
 
 /// The public lobby list, and what went wrong fetching it.
@@ -202,6 +206,8 @@ impl Shared {
             local_spawns: Mutex::new(None),
             spawns: Mutex::new(HashMap::new()),
             left: Mutex::new(Vec::new()),
+            local_outfit: Mutex::new(None),
+            outfits: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             status: Mutex::new(Status::default()),
             commands: Mutex::new(Vec::new()),
@@ -391,6 +397,9 @@ impl Shared {
         if let Ok(mut peers) = self.peers.lock() {
             peers.remove(uid);
         }
+        if let Ok(mut outfits) = self.outfits.lock() {
+            outfits.remove(uid);
+        }
         if let Ok(mut spawns) = self.spawns.lock() {
             spawns.remove(uid);
         }
@@ -436,6 +445,28 @@ impl Shared {
         if let Ok(mut slot) = self.local_spawns.lock() {
             *slot = list;
         }
+    }
+
+    /// LinkoArts: what this player wears now (the fiber reads it about once a second).
+    pub fn set_local_outfit(&self, keys: Vec<u64>) {
+        if let Ok(mut mine) = self.local_outfit.lock() {
+            *mine = Some(keys);
+        }
+    }
+
+    pub fn local_outfit(&self) -> Option<Vec<u64>> {
+        self.local_outfit.lock().ok().and_then(|l| l.clone())
+    }
+
+    /// What another player wears, as their last packet said.
+    pub fn set_peer_outfit(&self, uid: &str, keys: Vec<u64>) {
+        if let Ok(mut outfits) = self.outfits.lock() {
+            outfits.insert(uid.to_string(), keys);
+        }
+    }
+
+    pub fn peer_outfit(&self, uid: &str) -> Option<Vec<u64>> {
+        self.outfits.lock().ok().and_then(|o| o.get(uid).cloned())
     }
 
     pub fn local_spawns(&self) -> Option<Vec<Seen>> {

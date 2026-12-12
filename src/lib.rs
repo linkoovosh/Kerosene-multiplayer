@@ -27,6 +27,7 @@ pub mod live;
 pub mod model;
 pub mod net;
 pub mod netio;
+pub mod outfit;
 pub mod proto;
 pub mod share;
 pub mod ws;

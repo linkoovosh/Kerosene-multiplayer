@@ -84,6 +84,9 @@ pub struct Config {
     /// ladder, swimming) has its double placed where it is, frame by frame,
     /// instead of walked after it.
     pub in_air: bool,
+    /// LinkoArts: each player's clothes are sent and the others' copies dressed in them
+    /// (`crate::outfit`). Off until it has been played with by two.
+    pub outfit_sync: bool,
     /// The legs test: a double of the mod's own walks, runs and sprints in
     /// front of the player, with no lobby, while the ways of giving it legs
     /// are tried in turn, after a probe of which movement orders the game
@@ -120,6 +123,7 @@ impl Default for Config {
             peds_walk: true,
             drivers: true,
             in_air: true,
+            outfit_sync: false,
             gait: 1,
             legs_test: 0,
         }
@@ -201,6 +205,9 @@ impl Config {
                 }
                 "in_air" | "aloft" => {
                     cfg.in_air = !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no")
+                }
+                "outfit_sync" | "outfits" => {
+                    cfg.outfit_sync = matches!(value.to_ascii_lowercase().as_str(), "1" | "on" | "yes" | "true")
                 }
                 "legs_test" => {
                     if let Ok(n) = value.parse::<u8>() {
@@ -310,6 +317,10 @@ impl Config {
              # frame, and back on its legs when it lands.  0: it is walked\n\
              # after in the air too, as before.\n\
              in_air={}\n\
+             # LinkoArts: 1 sends your clothes to the lobby and dresses the other\n\
+             # players' doubles in theirs (one at a time, with the game's own\n\
+             # outfit commands).  0: everyone is drawn in the default clothes.\n\
+             outfit_sync={}\n\
              # The legs test, for one player and no lobby: 1 first tries a few\n\
              # movement orders on two doubles of the mod's own (and one on a\n\
              # pedestrian), then makes them walk, run and sprint in front of\n\
@@ -342,6 +353,7 @@ impl Config {
             if c.drivers { 1 } else { 0 },
             c.gait,
             if c.in_air { 1 } else { 0 },
+            if c.outfit_sync { 1 } else { 0 },
             c.legs_test,
         )
     }
@@ -472,6 +484,10 @@ mod tests {
         assert!(Config::default().in_air);
         assert!(!Config::parse("in_air=0\n").in_air);
         assert!(!Config::parse("aloft=off\n").in_air);
+        // LinkoArts: clothes go out only when asked for, and the setting survives a write.
+        assert!(!Config::default().outfit_sync);
+        assert!(Config::parse("outfit_sync=1\n").outfit_sync);
+        assert!(Config::parse(&Config::parse("outfit_sync=1\n").to_text()).outfit_sync);
         assert!(Config::parse("in_air=1\n").in_air);
         assert!(!Config::parse(&Config::parse("in_air=0\n").to_text()).in_air);
         assert!(Config::parse(&Config::default().to_text()).in_air);

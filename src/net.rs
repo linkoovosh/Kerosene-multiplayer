@@ -509,6 +509,10 @@ fn relay(
     let mut next_entities = Instant::now();
     let mut next_ping = Instant::now();
     let mut ping_ms = 0u32;
+    // LinkoArts: what this player wears goes out when it changes, and every few seconds for
+    // whoever joined since (`crate::outfit`).
+    let mut outfit_sent = 0u64;
+    let mut next_outfit = Instant::now();
     loop {
         if live.version() != version || shared.epoch() != epoch {
             return Err(CHANGED.to_string());
@@ -576,6 +580,22 @@ fn relay(
                     json!({
                         "lobby_id": lobby_id,
                         "data": { "t": "o", "o": list },
+                    }),
+                ))?;
+            }
+        }
+        if cfg.outfit_sync
+            && let Some(keys) = shared.local_outfit()
+        {
+            let fold = crate::outfit::fold(&keys);
+            if fold != outfit_sent || now >= next_outfit {
+                outfit_sent = fold;
+                next_outfit = now + Duration::from_secs(6);
+                ws.send_text(&proto::envelope(
+                    "relay",
+                    json!({
+                        "lobby_id": lobby_id,
+                        "data": { "t": "w", "w": crate::outfit::to_wire(&keys) },
                     }),
                 ))?;
             }
@@ -830,6 +850,15 @@ fn handle(
             if data.get("t").and_then(Value::as_str) == Some("f") {
                 if let Ok(shot) = serde_json::from_value::<Shot>(data) {
                     shared.push_shot(&from, shot);
+                }
+                return Ok(false);
+            }
+            // LinkoArts: what another player wears (`t` = "w", `crate::outfit`).
+            if data.get("t").and_then(Value::as_str) == Some("w") {
+                if let Some(list) = data.get("w")
+                    && let Ok(words) = serde_json::from_value::<Vec<String>>(list.clone())
+                {
+                    shared.set_peer_outfit(&from, crate::outfit::from_wire(&words));
                 }
                 return Ok(false);
             }

@@ -333,6 +333,18 @@ mod id {
     /// LinkoArts: a point of the world on the screen (0..1 each way), as Kerosene's marker
     /// draws it.
     pub const GET_SCREEN_COORD_FROM_WORLD_COORD: u64 = 0x3374_F139_34AF_2850;
+    /// LinkoArts: the outfit commands (`crate::outfit`): what a ped wears as a script array;
+    /// an outfit made, released, given a ped's own body, an item added, an item's slot; the
+    /// request's id, whether it is in, and the outfit put on a ped. Found by vimp and VI:MP.
+    pub const OUTFIT_WORN: u64 = 0x2165_7BA9_5369_3A3B;
+    pub const OUTFIT_CREATE: u64 = 0xF3C8_7E2F_9F2F_F6B1;
+    pub const OUTFIT_RELEASE: u64 = 0x8D7F_C247_5110_7432;
+    pub const OUTFIT_BODY: u64 = 0xC4A6_6B60_B1AB_2291;
+    pub const OUTFIT_ADD: u64 = 0x7022_29C7_0178_11F7;
+    pub const OUTFIT_SLOT: u64 = 0xDD88_0D8F_2B94_52E2;
+    pub const OUTFIT_REQUEST_ID: u64 = 0xAFA0_9F8B_EEEE_7FB7;
+    pub const OUTFIT_LOADED: u64 = 0xFCB8_DFE9_6657_55DB;
+    pub const OUTFIT_APPLY: u64 = 0x33E8_0177_B03D_A5B6;
 }
 
 unsafe fn call(hook: &Hook, native: u64, cells: &[u64]) -> *mut u64 {
@@ -4695,6 +4707,7 @@ unsafe extern "system" fn script_main() {
     let mut spawns = Spawns::new();
     let mut combat = Gunplay::new();
     let mut legs_test = LegsTest::new(Instant::now());
+    let mut dresser = Dresser::default();
     let mut load = Load::new(Instant::now());
     let mut last = Instant::now();
     loop {
@@ -4714,6 +4727,7 @@ unsafe extern "system" fn script_main() {
                 &mut spawns,
                 &mut combat,
                 &mut legs_test,
+                &mut dresser,
                 dt,
                 now,
             )
@@ -4741,6 +4755,7 @@ unsafe fn tick(
     spawns: &mut Spawns,
     combat: &mut Gunplay,
     legs_test: &mut LegsTest,
+    dresser: &mut Dresser,
     dt: f32,
     now: Instant,
 ) {
@@ -5285,6 +5300,280 @@ unsafe fn tick(
     unsafe { replay_shots(hook, shared, puppets) };
     unsafe { name_tags(hook, &peers, puppets) };
     unsafe { hud(hook, shared) };
+    if cfg.outfit_sync {
+        unsafe { dresser.tick(hook, shared, ped, puppets, &peers, now) };
+    }
+}
+
+// ---- LinkoArts: clothes (`crate::outfit`) ------------------------------------------------
+
+/// What `ped` wears, read from the game's own list of it; `None` when it cannot be read.
+unsafe fn worn(hook: &Hook, ped: Entity) -> Option<Vec<crate::outfit::Worn>> {
+    use crate::outfit::{ARRAY_HEADER, ELEMENT};
+    let arr = unsafe { cell(hook, id::OUTFIT_WORN, &ped.cells()) };
+    if !unsafe { readable(arr, ARRAY_HEADER) } {
+        return None;
+    }
+    let mut header = [0u8; ARRAY_HEADER];
+    unsafe { std::ptr::copy_nonoverlapping(arr as *const u8, header.as_mut_ptr(), ARRAY_HEADER) };
+    let len = crate::outfit::count(&header) * ELEMENT;
+    let mut data = vec![0u8; len];
+    if len > 0 {
+        let at = arr + ARRAY_HEADER as u64;
+        if !unsafe { readable(at, len) } {
+            return None;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(at as *const u8, data.as_mut_ptr(), len) };
+    }
+    crate::outfit::parse(&header, &data).ok()
+}
+
+/// The game's own outfit request (`Outfit_Request(outfit, owner, done, failed)`): the outfit
+/// command wraps it in a script task this mod has not got, so the function is called itself,
+/// as VI:MP does. Found once in the title's image, and only when its first bytes are the ones
+/// of the build it was read from.
+type FnOutfitRequest = unsafe extern "C" fn(u32, i32, *const u64, *const u64) -> bool;
+const TITLE_IMAGE: &str = "larp-image-b99f876b74d4a77f.dll";
+const OUTFIT_REQUEST_RVA: u64 = 0x27_993D0;
+const OUTFIT_REQUEST_HEAD: [u8; 16] =
+    [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00, 0x89, 0xCE, 0x48, 0x8D];
+/// The owner the request is made for: a script's.
+const OUTFIT_OWNER_SCRIPT: i32 = 6;
+
+unsafe fn outfit_request_fn() -> Option<FnOutfitRequest> {
+    let name: Vec<u16> = TITLE_IMAGE.encode_utf16().chain(Some(0)).collect();
+    let base = unsafe { GetModuleHandleW(name.as_ptr()) } as u64;
+    if base == 0 {
+        return None;
+    }
+    let at = base + OUTFIT_REQUEST_RVA;
+    if !unsafe { readable(at, OUTFIT_REQUEST_HEAD.len()) } {
+        return None;
+    }
+    let head = unsafe { std::slice::from_raw_parts(at as *const u8, OUTFIT_REQUEST_HEAD.len()) };
+    if head != OUTFIT_REQUEST_HEAD {
+        return None;
+    }
+    Some(unsafe { std::mem::transmute::<u64, FnOutfitRequest>(at) })
+}
+
+/// A new outfit, its handle; `None` when the game has none free.
+unsafe fn outfit_create(hook: &Hook) -> Option<u32> {
+    let h = unsafe { cell(hook, id::OUTFIT_CREATE, &[]) } as u32;
+    (h & 0xFFFF != 0xFFFF).then_some(h)
+}
+
+unsafe fn outfit_release(hook: &Hook, h: u32) {
+    unsafe { call(hook, id::OUTFIT_RELEASE, &[u64::from(h)]) };
+}
+
+/// The outfit's request id, two cells (the second's low half only).
+unsafe fn outfit_request_id(hook: &Hook, h: u32) -> [u64; 2] {
+    let ret = unsafe { call(hook, id::OUTFIT_REQUEST_ID, &[u64::from(h)]) };
+    if ret.is_null() {
+        return [0; 2];
+    }
+    unsafe { [*ret, *ret.add(1) & 0xFFFF_FFFF] }
+}
+
+/// A copy of another player being dressed in that player's clothes, and how its last dressing went.
+#[derive(Default)]
+struct Dressed {
+    ped: Entity,
+    /// Since when this copy's ped exists (a body made a moment before takes no clothes).
+    since: Option<Instant>,
+    /// The list it was last dressed in (0: none).
+    fold: u64,
+    /// Failed tries for the list it is being dressed in, and when to try again.
+    tries: u8,
+    tries_fold: u64,
+    next: Option<Instant>,
+    /// When its worn list is read back, the keys it should have, and the passes so far.
+    check_at: Option<Instant>,
+    wanted: Vec<u64>,
+    passes: u8,
+}
+
+/// A dressing under way: the outfit made for it, waiting for its items to be in.
+struct DressJob {
+    uid: String,
+    ped: Entity,
+    handle: u32,
+    fold: u64,
+    wanted: Vec<u64>,
+    since: Instant,
+}
+
+/// LinkoArts: reads this player's clothes once a second, and dresses the other players' copies
+/// in theirs, one at a time (`outfit_sync=1`).
+#[derive(Default)]
+struct Dresser {
+    read_at: Option<Instant>,
+    read_fails: u32,
+    mine: u64,
+    /// The request function: looked for once; `Some(None)` when this build has not got it.
+    request: Option<Option<FnOutfitRequest>>,
+    copies: HashMap<String, Dressed>,
+    job: Option<DressJob>,
+}
+
+/// A body made this long ago takes clothes; a dressing gives up after this long; a copy is read
+/// back this long after it was dressed, and dressed again while items are missing, this many times.
+const DRESS_SETTLE: Duration = Duration::from_millis(800);
+const DRESS_TIMEOUT: Duration = Duration::from_secs(8);
+const DRESS_CHECK: Duration = Duration::from_millis(1500);
+const DRESS_PASSES: u8 = 3;
+const DRESS_TRIES: u8 = 3;
+
+impl Dresser {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn tick(
+        &mut self,
+        hook: &Hook,
+        shared: &Shared,
+        me: Entity,
+        puppets: &HashMap<String, Puppet>,
+        peers: &[(String, crate::share::Peer)],
+        now: Instant,
+    ) {
+        // Ours, about once a second.
+        if me.valid() && self.read_at.is_none_or(|at| now >= at) {
+            self.read_at = Some(now + Duration::from_secs(1));
+            match unsafe { worn(hook, me) } {
+                Some(list) => {
+                    let keys: Vec<u64> = list.iter().map(|w| w.key).collect();
+                    let fold = crate::outfit::fold(&keys);
+                    if fold != self.mine {
+                        self.mine = fold;
+                        log_line(hook, &format!("outfit: we wear {} items", keys.len()));
+                    }
+                    shared.set_local_outfit(keys);
+                }
+                None => {
+                    self.read_fails += 1;
+                    if self.read_fails == 1 || self.read_fails % 120 == 0 {
+                        log_line(hook, &format!("outfit: our clothes could not be read ({} times)", self.read_fails));
+                    }
+                }
+            }
+        }
+        self.copies.retain(|uid, _| peers.iter().any(|(u, _)| u == uid));
+        // The dressing under way.
+        if let Some(job) = self.job.take() {
+            let entry = self.copies.entry(job.uid.clone()).or_default();
+            if !unsafe { exists(hook, job.ped) } || entry.ped != job.ped {
+                unsafe { outfit_release(hook, job.handle) };
+                return;
+            }
+            let rid = unsafe { outfit_request_id(hook, job.handle) };
+            let loaded = unsafe { cell(hook, id::OUTFIT_LOADED, &rid) } & 0xFF != 0;
+            if loaded {
+                let [a, b] = job.ped.cells();
+                let put = unsafe { cell(hook, id::OUTFIT_APPLY, &[a, b, rid[0], rid[1], 0]) } & 0xFF != 0;
+                unsafe { outfit_release(hook, job.handle) };
+                entry.fold = job.fold;
+                entry.wanted = job.wanted;
+                entry.check_at = Some(now + DRESS_CHECK);
+                if !put {
+                    log_line(hook, "outfit: the game would not put a player's clothes on");
+                }
+            } else if now.duration_since(job.since) > DRESS_TIMEOUT {
+                unsafe { outfit_release(hook, job.handle) };
+                entry.tries = entry.tries.saturating_add(1);
+                entry.tries_fold = job.fold;
+                entry.next = Some(now + Duration::from_secs(3));
+                log_line(hook, &format!("outfit: a player's {} items did not load in time", job.wanted.len()));
+            } else {
+                self.job = Some(job);
+            }
+            return;
+        }
+        // A dressed copy read back: items missing are put on again, a few times.
+        for (uid, entry) in self.copies.iter_mut() {
+            let Some(at) = entry.check_at else { continue };
+            if now < at {
+                continue;
+            }
+            entry.check_at = None;
+            let Some(have) = (unsafe { worn(hook, entry.ped) }) else { continue };
+            let have: Vec<u64> = have.iter().map(|w| w.key).collect();
+            let miss = crate::outfit::missing(&entry.wanted, &have);
+            if miss > 0 && entry.passes + 1 < DRESS_PASSES {
+                entry.passes += 1;
+                entry.fold = 0;
+                log_line(hook, &format!("outfit: {miss} of {} items missing on {uid}'s copy: dressing it again", entry.wanted.len()));
+            } else {
+                log_line(hook, &format!("outfit: {uid}'s copy dressed ({} of {} items)", entry.wanted.len() - miss, entry.wanted.len()));
+            }
+            return;
+        }
+        // The next copy to dress.
+        if matches!(self.request, Some(None)) {
+            return;
+        }
+        for (uid, peer) in peers {
+            let Some(puppet) = puppets.get(uid) else { continue };
+            if !puppet.entity.valid() || puppet.ride.is_some() {
+                continue;
+            }
+            // A copy drawn in another body (the player's model would not load) is left as it is.
+            if peer.model != 0 && puppet.model != peer.model {
+                continue;
+            }
+            let Some(keys) = shared.peer_outfit(uid) else { continue };
+            if keys.is_empty() {
+                continue;
+            }
+            let fold = crate::outfit::fold(&keys);
+            let entry = self.copies.entry(uid.clone()).or_default();
+            if entry.ped != puppet.entity {
+                *entry = Dressed { ped: puppet.entity, since: Some(now), ..Dressed::default() };
+            }
+            if entry.fold == fold
+                || entry.check_at.is_some()
+                || entry.since.is_some_and(|at| now < at + DRESS_SETTLE)
+                || entry.next.is_some_and(|at| now < at)
+                || (entry.tries_fold == fold && entry.tries >= DRESS_TRIES)
+            {
+                continue;
+            }
+            if entry.tries_fold != fold {
+                entry.tries = 0;
+                entry.passes = 0;
+            }
+            let request = *self.request.get_or_insert_with(|| {
+                let found = unsafe { outfit_request_fn() };
+                if found.is_none() {
+                    log_line(hook, "outfit: this build's outfit request was not found: other players are drawn in default clothes");
+                }
+                found
+            });
+            let Some(request) = request else { return };
+            let Some(h) = (unsafe { outfit_create(hook) }) else { return };
+            let [a, b] = puppet.entity.cells();
+            unsafe { call(hook, id::OUTFIT_BODY, &[a, b, u64::from(h)]) };
+            let mut wanted = Vec::new();
+            for key in &keys {
+                let slot = unsafe { cell(hook, id::OUTFIT_SLOT, &[*key & 0xFFFF_FFFF]) } as u32;
+                if slot != 0 {
+                    unsafe { call(hook, id::OUTFIT_ADD, &[u64::from(h), *key]) };
+                    wanted.push(*key);
+                }
+            }
+            let done = [0u64; 4];
+            let failed = [0u64; 4];
+            let asked = unsafe { request(h, OUTFIT_OWNER_SCRIPT, done.as_ptr(), failed.as_ptr()) };
+            if !asked {
+                unsafe { outfit_release(hook, h) };
+                entry.tries = entry.tries.saturating_add(1);
+                entry.tries_fold = fold;
+                entry.next = Some(now + Duration::from_secs(3));
+                return;
+            }
+            self.job = Some(DressJob { uid: uid.clone(), ped: puppet.entity, handle: h, fold, wanted, since: now });
+            return;
+        }
+    }
 }
 
 /// How far away a player's name is still drawn, in metres.
