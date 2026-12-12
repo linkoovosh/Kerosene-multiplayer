@@ -514,6 +514,9 @@ fn relay(
     // whoever joined since (`crate::outfit`).
     let mut outfit_sent = 0u64;
     let mut next_outfit = Instant::now();
+    // The same for the body's shape (`crate::shape`).
+    let mut shape_sent = 0u64;
+    let mut next_shape = Instant::now();
     loop {
         if live.version() != version || shared.epoch() != epoch {
             return Err(CHANGED.to_string());
@@ -599,6 +602,22 @@ fn relay(
                     json!({
                         "lobby_id": lobby_id,
                         "data": { "t": "w", "w": crate::outfit::to_wire(&keys) },
+                    }),
+                ))?;
+            }
+        }
+        if cfg.outfit_sync
+            && let Some(shape) = shared.local_shape()
+        {
+            let fold = shape.fold();
+            if fold != shape_sent || now >= next_shape {
+                shape_sent = fold;
+                next_shape = now + Duration::from_secs(8);
+                ws.send_text(&proto::envelope(
+                    "relay",
+                    json!({
+                        "lobby_id": lobby_id,
+                        "data": { "t": "b", "b": crate::shape::to_wire(&shape) },
                     }),
                 ))?;
             }
@@ -864,6 +883,13 @@ fn handle(
                     && let Ok(words) = serde_json::from_value::<Vec<String>>(list.clone())
                 {
                     shared.set_peer_outfit(&from, crate::outfit::from_wire(&words));
+                }
+                return Ok(false);
+            }
+            // LinkoArts: another player's body shape (`t` = "b", `crate::shape`).
+            if data.get("t").and_then(Value::as_str) == Some("b") {
+                if let Some(shape) = data.get("b").and_then(Value::as_str).and_then(crate::shape::from_wire) {
+                    shared.set_peer_shape(&from, shape);
                 }
                 return Ok(false);
             }

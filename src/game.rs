@@ -5302,6 +5302,344 @@ unsafe fn tick(
     unsafe { hud(hook, shared) };
     if cfg.outfit_sync {
         unsafe { dresser.tick(hook, shared, ped, puppets, &peers, now) };
+        unsafe { dresser.shaper.tick(hook, shared, puppets, &peers, now) };
+    }
+}
+
+// ---- LinkoArts: body shape (`crate::shape`) ----------------------------------------------
+//
+// A body's controls live in a store the ped owns, found from the ped through the entity it
+// stands for and three of its component slots; a control is set with the title's own writer,
+// which is what an editor does (the store's layout and its writer were found by KLVS and Z-ROX,
+// `bodyshape.rs`, the size slots and the ped pool by Modmee, `plugin.cpp`). Every title function
+// is checked by its first bytes before it is used; a build where one differs keeps shapes off.
+
+type FnEntityFromId = unsafe extern "C" fn(u32) -> u64;
+type FnSetParam = unsafe extern "C" fn(u64, u32, f32);
+type FnEntityToRef = unsafe extern "C" fn(u64, *mut EntityRef, i32);
+
+/// An entity reference as the title writes one: the two cells of `Entity`, 16-aligned.
+#[repr(C, align(16))]
+#[derive(Default)]
+struct EntityRef {
+    a: u64,
+    b: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ShapeFns {
+    base: u64,
+    entity_from_id: FnEntityFromId,
+    set_param: FnSetParam,
+    entity_to_ref: FnEntityToRef,
+}
+
+const ENTITY_FROM_ID_RVA: u64 = 0x4D9_FA40;
+const ENTITY_FROM_ID_HEAD: [u8; 16] = [0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x09, 0x48, 0x8B];
+const SET_PARAM_RVA: u64 = 0x4F9_5310;
+const SET_PARAM_HEAD: [u8; 16] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58];
+const ENTITY_TO_REF_RVA: u64 = 0x2A_6520;
+const ENTITY_TO_REF_HEAD: [u8; 16] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x57, 0xC0, 0x48, 0x89, 0xD6];
+/// The ped pool, the played character's ped, and the three component type bytes.
+const PED_POOL_RVA: u64 = 0xABB_6918;
+const PLAYER_PED_RVA: u64 = 0xAB5_6E38;
+const COMPONENT_TYPES_RVA: [u64; 3] = [0xABC_3B18, 0x99A_9FE8, 0xA95_DF30];
+/// A store entry of this type is a body control.
+const BODY_CONTROL: u32 = 0x2DEE_FADD;
+/// The two slots of a ped's matrices that hold "size - 1".
+const SIZE_SLOTS: [u64; 2] = [0x1C, 0x2C];
+
+unsafe fn shape_fns() -> Option<ShapeFns> {
+    let base = unsafe { title_base() }?;
+    let all = unsafe {
+        head_is(base, ENTITY_FROM_ID_RVA, &ENTITY_FROM_ID_HEAD)
+            && head_is(base, SET_PARAM_RVA, &SET_PARAM_HEAD)
+            && head_is(base, ENTITY_TO_REF_RVA, &ENTITY_TO_REF_HEAD)
+    };
+    if !all {
+        return None;
+    }
+    unsafe {
+        Some(ShapeFns {
+            base,
+            entity_from_id: std::mem::transmute::<u64, FnEntityFromId>(base + ENTITY_FROM_ID_RVA),
+            set_param: std::mem::transmute::<u64, FnSetParam>(base + SET_PARAM_RVA),
+            entity_to_ref: std::mem::transmute::<u64, FnEntityToRef>(base + ENTITY_TO_REF_RVA),
+        })
+    }
+}
+
+unsafe fn rd8(p: u64) -> Option<u8> {
+    unsafe { readable(p, 1).then(|| (p as *const u8).read()) }
+}
+
+unsafe fn rd_f32s<const N: usize>(p: u64) -> Option<[f32; N]> {
+    unsafe { readable(p, N * 4).then(|| (p as *const [f32; N]).read_unaligned()) }
+}
+
+/// A component of `obj` by its type byte: the first of six slot bytes that is not empty.
+unsafe fn component(obj: u64, kind: u8) -> u64 {
+    for k in 0..6u64 {
+        let Some(slot) = (unsafe { rd8(obj + 0x18 + kind as u64 * 6 + k) }) else { return 0 };
+        if slot != 0x1E {
+            return unsafe { rd64(obj + 0xA0 + slot as u64 * 8) };
+        }
+    }
+    0
+}
+
+/// The store of `ped`'s body controls, 0 when it has none (yet).
+unsafe fn control_store(fns: &ShapeFns, ped: u64) -> u64 {
+    let id = unsafe { rd32(ped + 0x9C) };
+    if id == 0 {
+        return 0;
+    }
+    let entity = unsafe { (fns.entity_from_id)(id) };
+    let kinds: Option<Vec<u8>> = COMPONENT_TYPES_RVA.iter().map(|r| unsafe { rd8(fns.base + r) }).collect();
+    let Some([t3, t1, t2]) = kinds.and_then(|k| <[u8; 3]>::try_from(k).ok()) else { return 0 };
+    if entity < 0x1_0000 {
+        return 0;
+    }
+    let x = unsafe { component(entity, t3) };
+    let obj = if x != 0 { unsafe { rd64(x + 8) } } else { 0 };
+    let a = if obj != 0 { unsafe { component(obj, t1) } } else { 0 };
+    let c = if a != 0 { unsafe { rd64(a + 0x18) } } else { 0 };
+    if c == 0 {
+        return 0;
+    }
+    match unsafe { rd8(c + 0xC0 + t2 as u64) } {
+        Some(i) if i != 0xFF => unsafe { rd64(c + 0x10 + i as u64 * 8) },
+        _ => 0,
+    }
+}
+
+/// The body controls in a store, (id, value).
+unsafe fn body_controls(store: u64) -> Vec<(u32, f32)> {
+    let (list, n, values) = unsafe { (rd64(store + 0x20), rd32(store + 0x50) as u64, rd64(store + 0x68)) };
+    if list == 0 || values == 0 || n == 0 || n > 50_000 || !unsafe { readable(list, n as usize * 12) } {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for k in 0..n {
+        let e = list + k * 12;
+        let (id, kind) = unsafe { ((e as *const u32).read_unaligned(), ((e + 4) as *const u32).read_unaligned()) };
+        if kind != BODY_CONTROL {
+            continue;
+        }
+        let slot = unsafe { ((e + 0xA) as *const u16).read_unaligned() } as u64;
+        if let Some([v]) = unsafe { rd_f32s::<1>(values + slot * 4) }
+            && v.is_finite()
+        {
+            out.push((id, v));
+        }
+    }
+    out
+}
+
+/// The matrices of `ped` that carry its size: its own, and the copies the game moves it by,
+/// each only when it holds a size pair and stands where the ped does.
+unsafe fn size_matrices(ped: u64) -> Vec<u64> {
+    let Some(own) = (unsafe { rd_f32s::<16>(ped + 0x40) }) else { return Vec::new() };
+    let (oa, ob) = unsafe { (rd64(ped + 0x28), rd64(ped + 0x38)) };
+    let mut out = Vec::new();
+    for m in [ped + 0x40, oa + 0x160, oa + 0x1E0, ob + 0x50] {
+        if m < 0x1_0000 + 0x1E0 {
+            continue;
+        }
+        let Some(f) = (unsafe { rd_f32s::<16>(m) }) else { continue };
+        let pair = f[7].is_finite() && f[11].is_finite() && f[7].abs() <= 0.3 && (f[7] - f[11]).abs() <= 1e-5;
+        let here = (0..3).all(|i| (f[12 + i] - own[12 + i]).abs() <= 1.0);
+        if pair && here {
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// `ped`'s "size - 1", when its own matrix carries one.
+unsafe fn size_of(ped: u64) -> Option<f32> {
+    let f = unsafe { rd_f32s::<16>(ped + 0x40) }?;
+    (f[7].is_finite() && f[7].abs() <= 0.3 && (f[7] - f[11]).abs() <= 1e-5).then_some(f[7])
+}
+
+unsafe fn size_set(ped: u64, want: f32) {
+    for m in unsafe { size_matrices(ped) } {
+        for slot in SIZE_SLOTS {
+            let at = (m + slot) as *mut f32;
+            if unsafe { at.read_unaligned() } != want {
+                unsafe { at.write_unaligned(want) };
+            }
+        }
+    }
+}
+
+/// Whether `ped` (a pointer) is the entity `e` stands for.
+unsafe fn ped_is(fns: &ShapeFns, ped: u64, e: Entity) -> bool {
+    if ped < 0x1_0000 || !unsafe { readable(ped, 0xA0) } || unsafe { rd64(ped + 0x20) } < 0x1_0000 {
+        return false;
+    }
+    let mut r = EntityRef::default();
+    unsafe { (fns.entity_to_ref)(ped, &mut r, 2) };
+    r.a == e.a && r.b == e.b
+}
+
+/// The ped `e` stands for, found by walking the ped pool (not for every tick).
+unsafe fn ped_of(fns: &ShapeFns, e: Entity) -> u64 {
+    let pool = unsafe { rd64(fns.base + PED_POOL_RVA) };
+    if pool == 0 || !unsafe { readable(pool, 0x38) } {
+        return 0;
+    }
+    let (storage, stride, capacity) = unsafe { (rd64(pool), rd32(pool + 8) as u64, rd32(pool + 0xC) as u64) };
+    let (slots, mask) = unsafe { (rd64(pool + 0x28), rd32(pool + 0x30)) };
+    if storage < 0x1_0000 || !(0x40..=0x4000).contains(&stride) || capacity == 0 || capacity > 16_384 || mask == 0 {
+        return 0;
+    }
+    if !unsafe { readable(slots, capacity as usize * 4) } {
+        return 0;
+    }
+    for i in 0..capacity {
+        let state = unsafe { ((slots + i * 4) as *const u32).read_unaligned() };
+        if state & mask != mask {
+            continue;
+        }
+        let ped = storage + i * stride;
+        if unsafe { ped_is(fns, ped, e) } {
+            return ped;
+        }
+    }
+    0
+}
+
+/// A copy's body as last seen.
+#[derive(Default)]
+struct Shaped {
+    entity: Entity,
+    ped: u64,
+    since: Option<Instant>,
+    look_at: Option<Instant>,
+    fold: u64,
+    /// Writes per control since `fights_since`: a control the game keeps taking back is let go.
+    fights: HashMap<u32, u16>,
+    fights_since: Option<Instant>,
+    told: bool,
+}
+
+/// LinkoArts: reads this player's body shape once a second, and keeps each other player's copy
+/// in theirs (`outfit_sync=1`).
+#[derive(Default)]
+struct Shaper {
+    fns: Option<Option<ShapeFns>>,
+    read_at: Option<Instant>,
+    mine: u64,
+    copies: HashMap<String, Shaped>,
+}
+
+/// A copy's controls are looked at this often; a control written this many times within
+/// `SHAPE_FIGHT_SPAN` is left to the game.
+const SHAPE_EVERY: Duration = Duration::from_millis(250);
+const SHAPE_FIGHTS: u16 = 40;
+const SHAPE_FIGHT_SPAN: Duration = Duration::from_secs(30);
+
+impl Shaper {
+    unsafe fn tick(
+        &mut self,
+        hook: &Hook,
+        shared: &Shared,
+        puppets: &HashMap<String, Puppet>,
+        peers: &[(String, crate::share::Peer)],
+        now: Instant,
+    ) {
+        let fns = *self.fns.get_or_insert_with(|| {
+            let found = unsafe { shape_fns() };
+            if found.is_none() {
+                log_line(hook, "shape: bodies stay as the game makes them (this build's body controls were not found)");
+            }
+            found
+        });
+        let Some(fns) = fns else { return };
+        // Ours, about once a second.
+        if self.read_at.is_none_or(|at| now >= at) {
+            self.read_at = Some(now + Duration::from_secs(1));
+            let me = unsafe { rd64(fns.base + PLAYER_PED_RVA) };
+            if me >= 0x1_0000 {
+                let store = unsafe { control_store(&fns, me) };
+                let controls = if store != 0 { unsafe { body_controls(store) } } else { Vec::new() };
+                let shape = crate::shape::Shape { size: unsafe { size_of(me) }, controls }.tidy();
+                let fold = shape.fold();
+                if fold != self.mine {
+                    self.mine = fold;
+                    log_line(hook, &format!("shape: our body has {} controls, size {:?}", shape.controls.len(), shape.size.map(|s| 1.0 + s)));
+                }
+                shared.set_local_shape(shape);
+            }
+        }
+        self.copies.retain(|uid, _| peers.iter().any(|(u, _)| u == uid));
+        let mut walked = false;
+        for (uid, peer) in peers {
+            let Some(puppet) = puppets.get(uid) else { continue };
+            if !puppet.entity.valid() || puppet.ride.is_some() || (peer.model != 0 && puppet.model != peer.model) {
+                continue;
+            }
+            let Some(shape) = shared.peer_shape(uid) else { continue };
+            let entry = self.copies.entry(uid.clone()).or_default();
+            if entry.entity != puppet.entity {
+                *entry = Shaped { entity: puppet.entity, since: Some(now), ..Shaped::default() };
+            }
+            if entry.since.is_some_and(|at| now < at + DRESS_SETTLE) {
+                continue;
+            }
+            // Its ped: checked every tick (a ped gone frees its memory), looked for at most one a tick.
+            if entry.ped != 0 && !unsafe { ped_is(&fns, entry.ped, entry.entity) } {
+                entry.ped = 0;
+            }
+            if entry.ped == 0 {
+                if walked || entry.look_at.is_some_and(|at| now < at) {
+                    continue;
+                }
+                walked = true;
+                entry.ped = unsafe { ped_of(&fns, entry.entity) };
+                if entry.ped == 0 {
+                    entry.look_at = Some(now + Duration::from_secs(2));
+                    continue;
+                }
+            }
+            // The size, every tick: the game copies its own back when it moves the body.
+            if let Some(size) = shape.size {
+                unsafe { size_set(entry.ped, size) };
+            }
+            if entry.look_at.is_some_and(|at| now < at) {
+                continue;
+            }
+            entry.look_at = Some(now + SHAPE_EVERY);
+            if entry.fold != shape.fold() || entry.fights_since.is_none_or(|at| now > at + SHAPE_FIGHT_SPAN) {
+                entry.fights.clear();
+                entry.fights_since = Some(now);
+            }
+            entry.fold = shape.fold();
+            let store = unsafe { control_store(&fns, entry.ped) };
+            if store == 0 {
+                continue;
+            }
+            let have: HashMap<u32, f32> = unsafe { body_controls(store) }.into_iter().collect();
+            let mut wrote = 0;
+            for (id, want) in &shape.controls {
+                let Some(now_value) = have.get(id) else { continue };
+                if crate::shape::close(*now_value, *want) {
+                    continue;
+                }
+                let fights = entry.fights.entry(*id).or_default();
+                if *fights >= SHAPE_FIGHTS {
+                    continue;
+                }
+                *fights += 1;
+                unsafe { (fns.set_param)(store, *id, *want) };
+                wrote += 1;
+            }
+            if wrote > 0 && !entry.told {
+                entry.told = true;
+                log_line(hook, &format!("shape: {uid}'s copy given their body ({wrote} of {} controls)", shape.controls.len()));
+            }
+        }
     }
 }
 
@@ -5510,6 +5848,8 @@ struct Dresser {
     bodies_seen: std::collections::HashSet<u64>,
     copies: HashMap<String, Dressed>,
     job: Option<DressJob>,
+    /// The bodies' shapes, alongside the clothes.
+    shaper: Shaper,
 }
 
 /// A body made this long ago takes clothes; a dressing gives up after this long; a copy is read

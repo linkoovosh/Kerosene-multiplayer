@@ -179,6 +179,9 @@ pub struct Shared {
     local_outfit: Mutex<Option<Vec<u64>>>,
     /// What each other player wears, as their last packet said.
     outfits: Mutex<HashMap<String, Vec<u64>>>,
+    /// LinkoArts: this player's body shape (`crate::shape`), and each other player's.
+    local_shape: Mutex<Option<crate::shape::Shape>>,
+    shapes: Mutex<HashMap<String, crate::shape::Shape>>,
     /// LinkoArts: the lobby's server made this player the world's owner after the one before
     /// left (LinkoArts' own server, `promote`); cleared with each new session.
     promoted: AtomicBool,
@@ -211,6 +214,8 @@ impl Shared {
             left: Mutex::new(Vec::new()),
             local_outfit: Mutex::new(None),
             outfits: Mutex::new(HashMap::new()),
+            local_shape: Mutex::new(None),
+            shapes: Mutex::new(HashMap::new()),
             promoted: AtomicBool::new(false),
             peers: Mutex::new(HashMap::new()),
             status: Mutex::new(Status::default()),
@@ -404,6 +409,9 @@ impl Shared {
         if let Ok(mut outfits) = self.outfits.lock() {
             outfits.remove(uid);
         }
+        if let Ok(mut shapes) = self.shapes.lock() {
+            shapes.remove(uid);
+        }
         if let Ok(mut spawns) = self.spawns.lock() {
             spawns.remove(uid);
         }
@@ -480,6 +488,28 @@ impl Shared {
 
     pub fn peer_outfit(&self, uid: &str) -> Option<Vec<u64>> {
         self.outfits.lock().ok().and_then(|o| o.get(uid).cloned())
+    }
+
+    /// LinkoArts: this player's body shape now (the fiber reads it about once a second).
+    pub fn set_local_shape(&self, shape: crate::shape::Shape) {
+        if let Ok(mut mine) = self.local_shape.lock() {
+            *mine = Some(shape);
+        }
+    }
+
+    pub fn local_shape(&self) -> Option<crate::shape::Shape> {
+        self.local_shape.lock().ok().and_then(|l| l.clone())
+    }
+
+    /// Another player's body shape, as their last packet said.
+    pub fn set_peer_shape(&self, uid: &str, shape: crate::shape::Shape) {
+        if let Ok(mut shapes) = self.shapes.lock() {
+            shapes.insert(uid.to_string(), shape);
+        }
+    }
+
+    pub fn peer_shape(&self, uid: &str) -> Option<crate::shape::Shape> {
+        self.shapes.lock().ok().and_then(|s| s.get(uid).cloned())
     }
 
     pub fn local_spawns(&self) -> Option<Vec<Seen>> {
