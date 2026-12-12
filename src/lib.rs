@@ -22,6 +22,7 @@ pub mod config;
 pub mod control;
 pub mod entities;
 pub mod glide;
+pub mod legs;
 pub mod live;
 pub mod model;
 pub mod net;
