@@ -5357,6 +5357,98 @@ unsafe fn outfit_request_fn() -> Option<FnOutfitRequest> {
     Some(unsafe { std::mem::transmute::<u64, FnOutfitRequest>(at) })
 }
 
+/// The game's list of bodies an item that belongs to one may be put on, which the title fills
+/// for its two lead characters only: an item of Jason's or Lucia's own on another player's copy
+/// is dropped unless its body is added (ReVIved-MP's finding, as VI:MP does it). Four functions
+/// of the title: the outfit pool's lock and unlock, an item's body lookup, the list's add; each
+/// found only when its first bytes are the ones of the build they were read from.
+type FnLock = unsafe extern "C" fn(u64);
+type FnItemBody = unsafe extern "C" fn(u32, u32, u32) -> u64;
+type FnBodiesAdd = unsafe extern "C" fn(u64);
+
+#[derive(Clone, Copy)]
+struct BodyFns {
+    lock: FnLock,
+    unlock: FnLock,
+    lock_object: u64,
+    item_body: FnItemBody,
+    add: FnBodiesAdd,
+}
+
+const LOCK_ENTER_RVA: u64 = 0x4B40;
+const LOCK_ENTER_HEAD: [u8; 16] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69, 0x1C, 0x48];
+const LOCK_LEAVE_RVA: u64 = 0x4D9_DAB0;
+const LOCK_LEAVE_HEAD: [u8; 16] = [0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A, 0x49, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF];
+const OUTFIT_LOCK_RVA: u64 = 0x789_5AB8;
+const ITEM_BODY_RVA: u64 = 0x3E4_9960;
+const ITEM_BODY_HEAD: [u8; 17] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xD6, 0x89, 0xCA, 0x44, 0x89, 0xC3, 0x44, 0x89, 0xC1];
+const BODIES_ADD_RVA: u64 = 0x277_6A40;
+const BODIES_ADD_HEAD: [u8; 24] = [
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x05, 0x8E, 0x2A, 0x13, 0x05, 0x8B, 0x15, 0x84,
+    0x2A, 0x13, 0x05,
+];
+
+/// The title image's base in this process.
+unsafe fn title_base() -> Option<u64> {
+    let name: Vec<u16> = TITLE_IMAGE.encode_utf16().chain(Some(0)).collect();
+    let base = unsafe { GetModuleHandleW(name.as_ptr()) } as u64;
+    (base != 0).then_some(base)
+}
+
+/// Whether the code at `base + rva` starts with `head`.
+unsafe fn head_is(base: u64, rva: u64, head: &[u8]) -> bool {
+    let at = base + rva;
+    unsafe { readable(at, head.len()) && std::slice::from_raw_parts(at as *const u8, head.len()) == head }
+}
+
+unsafe fn body_fns() -> Option<BodyFns> {
+    let base = unsafe { title_base() }?;
+    let all = unsafe {
+        head_is(base, LOCK_ENTER_RVA, &LOCK_ENTER_HEAD)
+            && head_is(base, LOCK_LEAVE_RVA, &LOCK_LEAVE_HEAD)
+            && head_is(base, ITEM_BODY_RVA, &ITEM_BODY_HEAD)
+            && head_is(base, BODIES_ADD_RVA, &BODIES_ADD_HEAD)
+    };
+    if !all {
+        return None;
+    }
+    unsafe {
+        Some(BodyFns {
+            lock: std::mem::transmute::<u64, FnLock>(base + LOCK_ENTER_RVA),
+            unlock: std::mem::transmute::<u64, FnLock>(base + LOCK_LEAVE_RVA),
+            lock_object: base + OUTFIT_LOCK_RVA,
+            item_body: std::mem::transmute::<u64, FnItemBody>(base + ITEM_BODY_RVA),
+            add: std::mem::transmute::<u64, FnBodiesAdd>(base + BODIES_ADD_RVA),
+        })
+    }
+}
+
+/// The bodies of `keys` (item | variant << 32) not looked up before go on the game's list,
+/// under the outfit pool's lock. How many were added.
+unsafe fn allow_bodies(fns: BodyFns, keys: &[u64], seen: &mut std::collections::HashSet<u64>) -> usize {
+    let fresh: Vec<u64> = keys.iter().copied().filter(|k| seen.insert(*k)).collect();
+    if fresh.is_empty() {
+        return 0;
+    }
+    let mut added = 0;
+    unsafe {
+        (fns.lock)(fns.lock_object);
+        for key in fresh {
+            let entry = (fns.item_body)(key as u32, (key >> 32) as u32, 0);
+            if !(0x1_0000..=0x7FFF_FFFF_FFFF).contains(&entry) {
+                continue;
+            }
+            let body = rd64(entry + 8);
+            if body != 0 {
+                (fns.add)(body);
+                added += 1;
+            }
+        }
+        (fns.unlock)(fns.lock_object);
+    }
+    added
+}
+
 /// A new outfit, its handle; `None` when the game has none free.
 unsafe fn outfit_create(hook: &Hook) -> Option<u32> {
     let h = unsafe { cell(hook, id::OUTFIT_CREATE, &[]) } as u32;
@@ -5413,6 +5505,9 @@ struct Dresser {
     mine: u64,
     /// The request function: looked for once; `Some(None)` when this build has not got it.
     request: Option<Option<FnOutfitRequest>>,
+    /// The allowed-bodies functions, looked for once, and the items whose body was looked up.
+    bodies: Option<Option<BodyFns>>,
+    bodies_seen: std::collections::HashSet<u64>,
     copies: HashMap<String, Dressed>,
     job: Option<DressJob>,
 }
@@ -5549,6 +5644,19 @@ impl Dresser {
                 found
             });
             let Some(request) = request else { return };
+            let bodies = *self.bodies.get_or_insert_with(|| {
+                let found = unsafe { body_fns() };
+                if found.is_none() {
+                    log_line(hook, "outfit: the lead characters' items stay off other players' copies (this build's body list was not found)");
+                }
+                found
+            });
+            if let Some(fns) = bodies {
+                let added = unsafe { allow_bodies(fns, &keys, &mut self.bodies_seen) };
+                if added > 0 {
+                    log_line(hook, &format!("outfit: {added} bodies allowed for {uid}'s items"));
+                }
+            }
             let Some(h) = (unsafe { outfit_create(hook) }) else { return };
             let [a, b] = puppet.entity.cells();
             unsafe { call(hook, id::OUTFIT_BODY, &[a, b, u64::from(h)]) };
