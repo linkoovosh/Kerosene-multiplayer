@@ -481,6 +481,7 @@ fn relay(
     epoch: u64,
 ) -> Result<(), String> {
     let Joined { ws, lobby, code, players, me, role, room, node_id, name } = joined;
+    shared.set_promoted(false);
     let (lobby_id, code, me, role) = (lobby.as_str(), code.as_str(), me.as_str(), role.as_str());
     let (room, node_id, name) = (room.as_str(), node_id.as_str(), name.as_str());
     shared.update(|s| {
@@ -521,6 +522,8 @@ fn relay(
         if now >= next_state {
             next_state = now + period;
             if let Some(local) = shared.local() {
+                // LinkoArts: a server that made this player the world's owner (`promote`).
+                let role = if shared.promoted() { HOST } else { role };
                 let mut packet =
                     State::alive(me, local.p, local.h, local.hp, local.alive).owned_by(role);
                 // A player in a car sends the car, not just where he is in it:
@@ -560,7 +563,7 @@ fn relay(
         // their own packet, so a client can rebuild what it would not see.
         if cfg.entities && now >= next_entities {
             next_entities = now + ent_period;
-            if role == HOST
+            if (role == HOST || shared.promoted())
                 && let Some(list) = shared.local_remotes()
             {
                 ws.send_text(&proto::envelope(
@@ -705,6 +708,8 @@ fn join_lobby(ws: &mut Ws, payload: Value, code: &str) -> Result<Entered, String
 }
 
 fn answered(payload: &Value, lobby: String, code: String, created: bool) -> Entered {
+    // LinkoArts' own server: the first to join a lobby it keeps owns the world, as a creator does.
+    let created = created || payload.get("host").and_then(Value::as_bool) == Some(true);
     let (players, me) = lobby_people(payload);
     // A public lobby carries no code: its own id is what brings us back to it.
     let room = if code.is_empty() && lobby.starts_with("public::") {
@@ -942,6 +947,13 @@ fn handle(
         "kicked" => {
             let why = message.text("reason");
             Err(format!("kicked from the lobby: {why}"))
+        }
+        // LinkoArts' own server: the world's owner left and this player owns it now.
+        "promote" => {
+            (log)("multi: this game owns the lobby's world now (time, weather, the street)");
+            shared.set_promoted(true);
+            shared.update(|s| s.role = HOST.to_string());
+            Ok(false)
         }
         "pong" => {
             let sent = message.payload.get("ts").and_then(Value::as_u64).unwrap_or(0);

@@ -179,6 +179,9 @@ pub struct Shared {
     local_outfit: Mutex<Option<Vec<u64>>>,
     /// What each other player wears, as their last packet said.
     outfits: Mutex<HashMap<String, Vec<u64>>>,
+    /// LinkoArts: the lobby's server made this player the world's owner after the one before
+    /// left (LinkoArts' own server, `promote`); cleared with each new session.
+    promoted: AtomicBool,
 }
 
 /// The public lobby list, and what went wrong fetching it.
@@ -208,6 +211,7 @@ impl Shared {
             left: Mutex::new(Vec::new()),
             local_outfit: Mutex::new(None),
             outfits: Mutex::new(HashMap::new()),
+            promoted: AtomicBool::new(false),
             peers: Mutex::new(HashMap::new()),
             status: Mutex::new(Status::default()),
             commands: Mutex::new(Vec::new()),
@@ -445,6 +449,15 @@ impl Shared {
         if let Ok(mut slot) = self.local_spawns.lock() {
             *slot = list;
         }
+    }
+
+    /// LinkoArts: this player owns the lobby's world from now on (`promote`).
+    pub fn set_promoted(&self, on: bool) {
+        self.promoted.store(on, Ordering::Relaxed);
+    }
+
+    pub fn promoted(&self) -> bool {
+        self.promoted.load(Ordering::Relaxed)
     }
 
     /// LinkoArts: what this player wears now (the fiber reads it about once a second).
