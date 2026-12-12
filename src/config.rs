@@ -84,8 +84,8 @@ pub struct Config {
     /// ladder, swimming) has its double placed where it is, frame by frame,
     /// instead of walked after it.
     pub in_air: bool,
-    /// LinkoArts: each player's clothes are sent and the others' copies dressed in them
-    /// (`crate::outfit`). Off until it has been played with by two.
+    /// LinkoArts: each player's look is sent and the others' copies given theirs: clothes
+    /// (`crate::outfit`), body (`crate::shape`), face (`crate::face`).
     pub outfit_sync: bool,
     /// The legs test: a double of the mod's own walks, runs and sprints in
     /// front of the player, with no lobby, while the ways of giving it legs
@@ -317,9 +317,9 @@ impl Config {
              # frame, and back on its legs when it lands.  0: it is walked\n\
              # after in the air too, as before.\n\
              in_air={}\n\
-             # LinkoArts: 1 sends your clothes to the lobby and dresses the other\n\
-             # players' doubles in theirs (one at a time, with the game's own\n\
-             # outfit commands).  0: everyone is drawn in the default clothes.\n\
+             # LinkoArts: 1 sends your look to the lobby (clothes, body sliders,\n\
+             # size, the face's bones) and gives the other players' doubles\n\
+             # theirs.  0: everyone is drawn as the game makes them.\n\
              outfit_sync={}\n\
              # The legs test, for one player and no lobby: 1 first tries a few\n\
              # movement orders on two doubles of the mod's own (and one on a\n\

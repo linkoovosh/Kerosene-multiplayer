@@ -517,6 +517,9 @@ fn relay(
     // The same for the body's shape (`crate::shape`).
     let mut shape_sent = 0u64;
     let mut next_shape = Instant::now();
+    // And for the face (`crate::face`).
+    let mut face_sent = 0u64;
+    let mut next_face = Instant::now();
     loop {
         if live.version() != version || shared.epoch() != epoch {
             return Err(CHANGED.to_string());
@@ -618,6 +621,22 @@ fn relay(
                     json!({
                         "lobby_id": lobby_id,
                         "data": { "t": "b", "b": crate::shape::to_wire(&shape) },
+                    }),
+                ))?;
+            }
+        }
+        if cfg.outfit_sync
+            && let Some(face) = shared.local_face()
+        {
+            let fold = face.fold();
+            if fold != face_sent || now >= next_face {
+                face_sent = fold;
+                next_face = now + Duration::from_secs(8);
+                ws.send_text(&proto::envelope(
+                    "relay",
+                    json!({
+                        "lobby_id": lobby_id,
+                        "data": { "t": "h", "h": crate::face::to_wire(&face) },
                     }),
                 ))?;
             }
@@ -890,6 +909,13 @@ fn handle(
             if data.get("t").and_then(Value::as_str) == Some("b") {
                 if let Some(shape) = data.get("b").and_then(Value::as_str).and_then(crate::shape::from_wire) {
                     shared.set_peer_shape(&from, shape);
+                }
+                return Ok(false);
+            }
+            // LinkoArts: another player's face shape (`t` = "h", `crate::face`).
+            if data.get("t").and_then(Value::as_str) == Some("h") {
+                if let Some(face) = data.get("h").and_then(Value::as_str).and_then(crate::face::from_wire) {
+                    shared.set_peer_face(&from, face);
                 }
                 return Ok(false);
             }

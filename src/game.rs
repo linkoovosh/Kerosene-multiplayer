@@ -5532,6 +5532,9 @@ struct Shaper {
     read_at: Option<Instant>,
     mine: u64,
     copies: HashMap<String, Shaped>,
+    /// The faces, on the same copies, and Modmee's own copies kept off them.
+    facer: Facer,
+    quiet: EditorQuiet,
 }
 
 /// A copy's controls are looked at this often; a control written this many times within
@@ -5580,7 +5583,7 @@ impl Shaper {
             if !puppet.entity.valid() || puppet.ride.is_some() || (peer.model != 0 && puppet.model != peer.model) {
                 continue;
             }
-            let Some(shape) = shared.peer_shape(uid) else { continue };
+            let shape = shared.peer_shape(uid).unwrap_or_default();
             let entry = self.copies.entry(uid.clone()).or_default();
             if entry.entity != puppet.entity {
                 *entry = Shaped { entity: puppet.entity, since: Some(now), ..Shaped::default() };
@@ -5639,6 +5642,816 @@ impl Shaper {
                 entry.told = true;
                 log_line(hook, &format!("shape: {uid}'s copy given their body ({wrote} of {} controls)", shape.controls.len()));
             }
+        }
+        let copies: Vec<(String, u64)> = self.copies.iter().filter(|(_, c)| c.ped != 0).map(|(u, c)| (u.clone(), c.ped)).collect();
+        let me = unsafe { rd64(fns.base + PLAYER_PED_RVA) };
+        unsafe { self.facer.tick(hook, shared, fns.base, me, &copies, now) };
+        unsafe { self.quiet.tick(hook, !peers.is_empty(), now) };
+    }
+}
+
+// ---- LinkoArts: faces (`crate::face`) ----------------------------------------------------
+//
+// A face shape lives in the pose: an editor moves some head bones each time the game poses a
+// skeleton. So does ours on the copies, from a hook on the game's pose routine. The hook is the
+// one Modmee puts there when it is in use (it says where in `MODMEE_POSE_HOOK`), with our step
+// put in front of Modmee's; otherwise ours, laid out as Modmee's so that a Modmee started later
+// takes it over instead of failing on a routine already changed (Modmee found the routine, the
+// way to change a pose in place and this layout, `posehook.inc`). Our code.
+//
+// On a copy only our step runs: an editor that takes every body of a main character's model for
+// its player's own (Modmee does) would put this player's face on everyone else's copy.
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn VirtualAlloc(addr: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
+    fn VirtualProtect(addr: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
+    fn FlushInstructionCache(process: *mut c_void, addr: *const c_void, size: usize) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn GetCurrentProcessId() -> u32;
+    fn GetCurrentThreadId() -> u32;
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+    fn Thread32First(snap: *mut c_void, entry: *mut ThreadEntry) -> i32;
+    fn Thread32Next(snap: *mut c_void, entry: *mut ThreadEntry) -> i32;
+    fn OpenThread(access: u32, inherit: i32, id: u32) -> *mut c_void;
+    fn SuspendThread(thread: *mut c_void) -> u32;
+    fn ResumeThread(thread: *mut c_void) -> u32;
+    fn GetThreadContext(thread: *mut c_void, context: *mut ThreadContext) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+    fn RtlAddFunctionTable(table: *const RuntimeFunction, count: u32, base: u64) -> u8;
+    fn GetEnvironmentVariableA(name: *const u8, out: *mut u8, size: u32) -> u32;
+    fn SetEnvironmentVariableA(name: *const u8, value: *const u8) -> i32;
+    fn K32EnumProcessModules(process: *mut c_void, out: *mut Module, size: u32, needed: *mut u32) -> i32;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ThreadEntry {
+    size: u32,
+    usage: u32,
+    thread: u32,
+    process: u32,
+    base_priority: i32,
+    delta_priority: i32,
+    flags: u32,
+}
+
+/// `CONTEXT` on x64: only the flags (+0x30) and the instruction pointer (+0xF8) are used.
+#[repr(C, align(16))]
+struct ThreadContext([u8; 0x4D0]);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RuntimeFunction {
+    begin: u32,
+    end: u32,
+    unwind: u32,
+}
+
+/// The hook as Modmee lays it out, so either can take over the other's: the routine's first
+/// bytes, the code that runs it and then the step, and the step (`cb`, a `fn(skeleton)`).
+#[repr(C)]
+struct PoseHook {
+    magic: u64,
+    target: u64,
+    cb: std::sync::atomic::AtomicU64,
+    busy: std::sync::atomic::AtomicI32,
+    installed: u32,
+    saved: [u8; 24],
+    tramp: u64,
+    rf: RuntimeFunction,
+    unwind: [u8; 12],
+    stub: [u8; 0x60],
+    tramp_code: [u8; 0x40],
+}
+
+const POSE_HOOK_MAGIC: u64 = 0x3148_4545_4D44_4F4D; // "MODMEEH1"
+const POSE_HOOK_ENV: &[u8] = b"MODMEE_POSE_HOOK\0";
+/// In a hook of ours, a second step after `cb` (ours while `cb` is free for an editor to take),
+/// and a mark that it is ours; both past Modmee's layout, in the same page.
+const OWN_STEP: u64 = 0x100;
+const OWN_MARK: u64 = 0x108;
+const OWN_MARK_VALUE: u64 = 0x3143_4641_4F4B_4E49; // "INKOAFC1"
+
+const SKEL_POSE_RVA: u64 = 0x4DA_5740;
+const SKEL_POSE_HEAD: [u8; 19] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x28, 0x01, 0x00, 0x00];
+const SKEL_UPDATE_RVA: u64 = 0x4DA_4DB0;
+const SKEL_UPDATE_HEAD: [u8; 16] = [0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x81, 0xD4, 0x01, 0x00, 0x00, 0x85, 0xC0, 0x7E, 0x4A];
+const BONE_INDEX_RVA: u64 = 0x7_46E0;
+const BONE_INDEX_HEAD: [u8; 16] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38];
+
+type FnSkelUpdate = unsafe extern "C" fn(u64);
+type FnBoneIndex = unsafe extern "C" fn(u64, u32, *mut i32) -> u8;
+type FnGetter = unsafe extern "C" fn(u64) -> u64;
+type FnStep = unsafe extern "C" fn(u64);
+
+/// One bone of a skeleton the step looks after: its slot, the change wanted (copies), and what
+/// the step keeps between poses.
+struct FaceSlot {
+    slot: u32,
+    bone: crate::face::Bone,
+    state: Mutex<(crate::face::Steer, crate::face::Watch)>,
+}
+
+/// A skeleton the step looks after: the local player's (watched) or a copy's (steered; Modmee's
+/// step is not run on it).
+struct FaceSkel {
+    skel: u64,
+    slots_in_pose: u32,
+    mine: bool,
+    slots: Vec<FaceSlot>,
+}
+
+/// What the step reads, swapped whole by the script; an old set is freed some seconds later.
+static FACE_SETS: std::sync::atomic::AtomicPtr<Vec<FaceSkel>> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+/// The step that was in the hook before ours (Modmee's), run from ours; 0 for none.
+static PRIOR_STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SKEL_UPDATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A bone's pose in the skeleton's local array: position at +16, scale at +32.
+unsafe fn pose_at(buf: u64, slot: u32) -> crate::face::Pose {
+    let d = (buf + slot as u64 * 48) as *const f32;
+    unsafe { [*d.add(4), *d.add(5), *d.add(6), *d.add(8), *d.add(9), *d.add(10)] }
+}
+
+unsafe fn pose_put(buf: u64, slot: u32, p: &crate::face::Pose) {
+    let d = (buf + slot as u64 * 48) as *mut f32;
+    unsafe {
+        *d.add(4) = p[0];
+        *d.add(5) = p[1];
+        *d.add(6) = p[2];
+        *d.add(8) = p[3];
+        *d.add(9) = p[4];
+        *d.add(10) = p[5];
+    }
+}
+
+unsafe fn run_prior(skel: u64) {
+    let prior = PRIOR_STEP.load(Ordering::Acquire);
+    if prior != 0 && prior != face_step as *const () as usize as u64 {
+        unsafe { std::mem::transmute::<u64, FnStep>(prior)(skel) };
+    }
+}
+
+/// Our step, on whatever thread posed `skel`, after the game's routine.
+unsafe extern "C" fn face_step(skel: u64) {
+    let sets = FACE_SETS.load(Ordering::Acquire);
+    let found = if sets.is_null() { None } else { unsafe { (*sets).iter().find(|s| s.skel == skel) } };
+    let Some(set) = found else {
+        unsafe { run_prior(skel) };
+        return;
+    };
+    let buf = unsafe { rd64(skel) };
+    let n = unsafe { rd32(skel + 0x1D8) };
+    let usable = buf != 0 && n == set.slots_in_pose && unsafe { readable(buf, n as usize * 48) };
+    if set.mine {
+        if !usable {
+            unsafe { run_prior(skel) };
+            return;
+        }
+        let before: Vec<crate::face::Pose> = set.slots.iter().map(|s| unsafe { pose_at(buf, s.slot) }).collect();
+        unsafe { run_prior(skel) };
+        for (s, b) in set.slots.iter().zip(&before) {
+            if let Ok(mut st) = s.state.try_lock() {
+                st.1.observe(b, &unsafe { pose_at(buf, s.slot) });
+            }
+        }
+        return;
+    }
+    if !usable || set.slots.is_empty() {
+        return;
+    }
+    let mut wrote = false;
+    for s in &set.slots {
+        let Ok(mut st) = s.state.try_lock() else { continue };
+        let now = unsafe { pose_at(buf, s.slot) };
+        if let Some(out) = st.0.apply(&now, &s.bone) {
+            unsafe { pose_put(buf, s.slot, &out) };
+            wrote = true;
+        }
+    }
+    let update = SKEL_UPDATE.load(Ordering::Acquire);
+    if wrote && update != 0 {
+        unsafe { std::mem::transmute::<u64, FnSkelUpdate>(update)(skel) };
+    }
+}
+
+/// Writes `bytes` over code while every other thread of the game is held, and only when none of
+/// them is inside the first `guard` bytes. `Err` with why not.
+unsafe fn patch_code(target: u64, bytes: &[u8], guard: u64) -> Result<usize, &'static str> {
+    const SNAP_THREAD: u32 = 0x4;
+    const SUSPEND_RESUME: u32 = 0x2;
+    const GET_CONTEXT: u32 = 0x8;
+    const CONTEXT_CONTROL: u32 = 0x0010_0001;
+    const RWX: u32 = 0x40;
+    let (pid, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
+    let snap = unsafe { CreateToolhelp32Snapshot(SNAP_THREAD, 0) };
+    if snap.is_null() || snap as isize == -1 {
+        return Err("the threads could not be listed");
+    }
+    let mut threads = Vec::new();
+    let mut e = ThreadEntry { size: std::mem::size_of::<ThreadEntry>() as u32, ..ThreadEntry::default() };
+    let mut more = unsafe { Thread32First(snap, &mut e) } != 0;
+    while more {
+        if e.process == pid && e.thread != me && threads.len() < 4096 {
+            let t = unsafe { OpenThread(SUSPEND_RESUME | GET_CONTEXT, 0, e.thread) };
+            if !t.is_null() {
+                threads.push(t);
+            }
+        }
+        more = unsafe { Thread32Next(snap, &mut e) } != 0;
+    }
+    unsafe { CloseHandle(snap) };
+    let held: Vec<bool> = threads.iter().map(|t| unsafe { SuspendThread(*t) } != u32::MAX).collect();
+    let mut result = Ok(threads.len());
+    for (t, h) in threads.iter().zip(&held) {
+        if !*h {
+            continue;
+        }
+        let mut c = ThreadContext([0; 0x4D0]);
+        c.0[0x30..0x34].copy_from_slice(&CONTEXT_CONTROL.to_le_bytes());
+        if unsafe { GetThreadContext(*t, &mut c) } != 0 {
+            let rip = u64::from_le_bytes(c.0[0xF8..0x100].try_into().unwrap_or([0; 8]));
+            if (target..target + guard).contains(&rip) {
+                result = Err("a thread was inside the routine's first bytes");
+                break;
+            }
+        }
+    }
+    if result.is_ok() {
+        let mut old = 0u32;
+        if unsafe { VirtualProtect(target as *mut c_void, bytes.len(), RWX, &mut old) } != 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), target as *mut u8, bytes.len());
+                VirtualProtect(target as *mut c_void, bytes.len(), old, &mut old);
+                FlushInstructionCache(GetCurrentProcess(), target as *const c_void, bytes.len());
+            }
+        } else {
+            result = Err("the code could not be made writable");
+        }
+    }
+    for (t, h) in threads.iter().zip(&held) {
+        if *h {
+            unsafe { ResumeThread(*t) };
+        }
+        unsafe { CloseHandle(*t) };
+    }
+    result
+}
+
+/// The hook named in `MODMEE_POSE_HOOK`, when it is one on this routine and in place.
+unsafe fn registered_hook(base: u64) -> Option<u64> {
+    let mut v = [0u8; 40];
+    let n = unsafe { GetEnvironmentVariableA(POSE_HOOK_ENV.as_ptr(), v.as_mut_ptr(), v.len() as u32) } as usize;
+    if n == 0 || n >= v.len() {
+        return None;
+    }
+    let at = u64::from_str_radix(std::str::from_utf8(&v[..n]).ok()?, 16).ok()?;
+    if !unsafe { readable(at, std::mem::size_of::<PoseHook>()) } {
+        return None;
+    }
+    let h = unsafe { &*(at as *const PoseHook) };
+    let fits = h.magic == POSE_HOOK_MAGIC
+        && h.target == base + SKEL_POSE_RVA
+        && h.installed == 1
+        && h.tramp == at + std::mem::offset_of!(PoseHook, tramp_code) as u64
+        && h.saved[..19] == SKEL_POSE_HEAD;
+    fits.then_some(at)
+}
+
+/// Puts a hook of ours on the pose routine, registered as Modmee's would be. Its address, or why not.
+unsafe fn install_hook(base: u64) -> Result<u64, &'static str> {
+    if !unsafe { head_is(base, SKEL_POSE_RVA, &SKEL_POSE_HEAD) } {
+        return Err("the pose routine is already changed by something else");
+    }
+    unsafe { build_hook(base + SKEL_POSE_RVA) }
+}
+
+/// The hook itself on a routine at `target` that starts with `SKEL_POSE_HEAD`.
+unsafe fn build_hook(target: u64) -> Result<u64, &'static str> {
+    const COMMIT_RESERVE: u32 = 0x3000;
+    const RWX: u32 = 0x40;
+    let page = unsafe { VirtualAlloc(std::ptr::null_mut(), 0x1000, COMMIT_RESERVE, RWX) } as u64;
+    if page == 0 {
+        return Err("no memory for the hook");
+    }
+    let h = unsafe { &mut *(page as *mut PoseHook) };
+    h.magic = POSE_HOOK_MAGIC;
+    h.target = target;
+    h.saved[..19].copy_from_slice(&SKEL_POSE_HEAD);
+    // The routine's own first instructions, then on into it.
+    let back = target + 19;
+    let mut t = Vec::with_capacity(33);
+    t.extend_from_slice(&SKEL_POSE_HEAD);
+    t.extend_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+    t.extend_from_slice(&back.to_le_bytes());
+    h.tramp_code[..t.len()].copy_from_slice(&t);
+    h.tramp = page + std::mem::offset_of!(PoseHook, tramp_code) as u64;
+    // The routine, then `cb`, then our own step, each with the skeleton.
+    let stub_at = page + std::mem::offset_of!(PoseHook, stub) as u64;
+    let mut s: Vec<u8> = Vec::with_capacity(0x60);
+    let rel = |s: &Vec<u8>, to: u64| -> [u8; 4] { ((to as i64 - (stub_at + s.len() as u64 + 4) as i64) as i32).to_le_bytes() };
+    s.extend_from_slice(&[0x53, 0x56, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCB]); // push rbx; push rsi; sub rsp,28h; mov rbx,rcx
+    s.extend_from_slice(&[0xFF, 0x15]); // call [tramp]
+    let r = rel(&s, page + std::mem::offset_of!(PoseHook, tramp) as u64);
+    s.extend_from_slice(&r);
+    s.extend_from_slice(&[0x48, 0x89, 0xC6, 0xF0, 0xFF, 0x05]); // mov rsi,rax; lock inc [busy]
+    let r = rel(&s, page + std::mem::offset_of!(PoseHook, busy) as u64);
+    s.extend_from_slice(&r);
+    for slot in [page + std::mem::offset_of!(PoseHook, cb) as u64, page + OWN_STEP] {
+        s.extend_from_slice(&[0x48, 0x8B, 0x05]); // mov rax,[step]
+        let r = rel(&s, slot);
+        s.extend_from_slice(&r);
+        s.extend_from_slice(&[0x48, 0x85, 0xC0, 0x74, 0x05, 0x48, 0x89, 0xD9, 0xFF, 0xD0]); // test rax,rax; jz +5; mov rcx,rbx; call rax
+    }
+    s.extend_from_slice(&[0xF0, 0xFF, 0x0D]); // lock dec [busy]
+    let r = rel(&s, page + std::mem::offset_of!(PoseHook, busy) as u64);
+    s.extend_from_slice(&r);
+    s.extend_from_slice(&[0x48, 0x89, 0xF0, 0x48, 0x83, 0xC4, 0x28, 0x5E, 0x5B, 0xC3]); // mov rax,rsi; add rsp,28h; pop rsi; pop rbx; ret
+    if s.len() > h.stub.len() {
+        return Err("the hook's code is too long");
+    }
+    h.stub[..s.len()].copy_from_slice(&s);
+    // Its unwind data (push rbx, push rsi, sub rsp 28h), so the system can walk through it.
+    h.unwind = [0x01, 0x06, 0x03, 0x00, 0x06, 0x42, 0x02, 0x60, 0x01, 0x30, 0x00, 0x00];
+    h.rf = RuntimeFunction {
+        begin: (stub_at - page) as u32,
+        end: (stub_at - page) as u32 + s.len() as u32,
+        unwind: std::mem::offset_of!(PoseHook, unwind) as u32,
+    };
+    unsafe {
+        ((page + OWN_MARK) as *mut u64).write(OWN_MARK_VALUE);
+        FlushInstructionCache(GetCurrentProcess(), page as *const c_void, 0x1000);
+        RtlAddFunctionTable(&h.rf, 1, page);
+    }
+    let mut jump = [0x90u8; 19];
+    jump[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+    jump[6..14].copy_from_slice(&(stub_at).to_le_bytes());
+    let mut tries = 0;
+    loop {
+        match unsafe { patch_code(target, &jump, 19) } {
+            Ok(_) => break,
+            Err(why) if why.starts_with("a thread") && tries < 20 => tries += 1,
+            Err(why) => return Err(why),
+        }
+    }
+    h.installed = 1;
+    let name = format!("{page:x}\0");
+    unsafe { SetEnvironmentVariableA(POSE_HOOK_ENV.as_ptr(), name.as_ptr()) };
+    Ok(page)
+}
+
+/// Puts our step in the hook at `at`: in front of whatever step is there (it is then run from
+/// ours), or, in a hook of ours with its `cb` free, in the second place.
+unsafe fn keep_step(at: u64) {
+    let h = unsafe { &*(at as *const PoseHook) };
+    let ours = face_step as *const () as usize as u64;
+    let own = unsafe { rd64(at + OWN_MARK) } == OWN_MARK_VALUE;
+    let cb = h.cb.load(Ordering::Acquire);
+    if cb == ours {
+        if own {
+            unsafe { (*((at + OWN_STEP) as *const std::sync::atomic::AtomicU64)).store(0, Ordering::Release) };
+        }
+        return;
+    }
+    if cb == 0 && own {
+        PRIOR_STEP.store(0, Ordering::Release);
+        unsafe { (*((at + OWN_STEP) as *const std::sync::atomic::AtomicU64)).store(ours, Ordering::Release) };
+        return;
+    }
+    PRIOR_STEP.store(cb, Ordering::Release);
+    if h.cb.compare_exchange(cb, ours, Ordering::AcqRel, Ordering::Acquire).is_ok() && own {
+        unsafe { (*((at + OWN_STEP) as *const std::sync::atomic::AtomicU64)).store(0, Ordering::Release) };
+    }
+}
+
+/// The skeleton of a ped, checked as a pose array: the object, its pose array and slot count.
+unsafe fn skeleton_of(base: u64, image_end: u64, ped: u64) -> Option<(u64, u64, u32, u32)> {
+    let in_image = |p: u64| (base..image_end).contains(&p);
+    let vt = unsafe { rd64(ped) };
+    if !in_image(vt) {
+        return None;
+    }
+    let getter = unsafe { rd64(vt + 0xA8) };
+    if !in_image(getter) {
+        return None;
+    }
+    let obj = unsafe { std::mem::transmute::<u64, FnGetter>(getter)(ped) };
+    if obj < 0x1_0000 || !unsafe { readable(obj, 0x1E0) } {
+        return None;
+    }
+    let (buf, parts, count, n) = unsafe { (rd64(obj), rd32(obj + 0x14), rd32(obj + 0x1D4), rd32(obj + 0x1D8)) };
+    if buf == 0 || !(1..=2048).contains(&n) || !(1..=4096).contains(&count) || !(1..=48).contains(&parts) {
+        return None;
+    }
+    if !unsafe { readable(buf, (2 * n as usize + 1) * 48 + count as usize * 2) } {
+        return None;
+    }
+    Some((obj, buf, n, count))
+}
+
+/// The slots of `ids` in a skeleton; a bone it has not got is left out.
+unsafe fn slots_of(index: FnBoneIndex, skel: (u64, u64, u32, u32), ids: &[u32]) -> Vec<(u32, u32)> {
+    let (obj, buf, n, count) = skel;
+    let table = buf + (2 * n as u64 + 1) * 48;
+    let mut out = Vec::new();
+    for id in ids {
+        let mut ix = -1i32;
+        if unsafe { index(obj, *id, &mut ix) } & 1 == 0 || ix < 0 || ix as u32 >= count {
+            continue;
+        }
+        let slot = unsafe { ((table + ix as u64 * 2) as *const i16).read_unaligned() };
+        if slot >= 0 && (slot as u32) < n {
+            out.push((*id, slot as u32));
+        }
+    }
+    out
+}
+
+/// LinkoArts: watches this player's face as the editor shapes it, and keeps each other player's
+/// copy in theirs (`outfit_sync=1`).
+#[derive(Default)]
+struct Facer {
+    /// The title's base and end, the bone lookup; looked for once.
+    ready: Option<Option<(u64, u64, FnBoneIndex)>>,
+    hook: u64,
+    hook_tried: bool,
+    next: Option<Instant>,
+    read_at: Option<Instant>,
+    mine: u64,
+    /// What the step reads now, as built: (skeleton, slot count, mine, face fold).
+    key: Vec<(u64, u32, bool, u64)>,
+    old: Vec<(Instant, *mut Vec<FaceSkel>)>,
+    told: std::collections::HashSet<String>,
+}
+
+const FACE_EVERY: Duration = Duration::from_millis(250);
+
+impl Facer {
+    unsafe fn tick(&mut self, hook: &Hook, shared: &Shared, base: u64, me: u64, copies: &[(String, u64)], now: Instant) {
+        let ready = *self.ready.get_or_insert_with(|| {
+            let ok = unsafe { head_is(base, SKEL_UPDATE_RVA, &SKEL_UPDATE_HEAD) && head_is(base, BONE_INDEX_RVA, &BONE_INDEX_HEAD) };
+            let size = unsafe { rd32(base + rd32(base + 0x3C) as u64 + 0x18 + 0x38) } as u64;
+            if !ok || size == 0 {
+                log_line(hook, "face: faces stay as the game makes them (this build's pose functions were not found)");
+                return None;
+            }
+            SKEL_UPDATE.store(base + SKEL_UPDATE_RVA, Ordering::Release);
+            Some((base, base + size, unsafe { std::mem::transmute::<u64, FnBoneIndex>(base + BONE_INDEX_RVA) }))
+        });
+        let Some((base, image_end, index)) = ready else { return };
+        if self.next.is_some_and(|at| now < at) {
+            return;
+        }
+        self.next = Some(now + FACE_EVERY);
+        // Old sets, freed once no step can be reading them.
+        self.old.retain(|(at, p)| {
+            if now.duration_since(*at) > Duration::from_secs(10) {
+                drop(unsafe { Box::from_raw(*p) });
+                false
+            } else {
+                true
+            }
+        });
+        // The hook: Modmee's when it has one; ours when a copy has a face to show.
+        if self.hook == 0 {
+            self.hook = unsafe { registered_hook(base) }.unwrap_or(0);
+        }
+        let faces: Vec<(String, u64, crate::face::Face)> =
+            copies.iter().map(|(uid, ped)| (uid.clone(), *ped, shared.peer_face(uid).unwrap_or_default())).collect();
+        if self.hook == 0 && !self.hook_tried && faces.iter().any(|(_, _, f)| !f.bones.is_empty()) {
+            self.hook_tried = true;
+            match unsafe { install_hook(base) } {
+                Ok(at) => {
+                    self.hook = at;
+                    log_line(hook, "face: pose hook in place");
+                }
+                Err(why) => log_line(hook, &format!("face: other players' faces cannot be shown ({why})")),
+            }
+        }
+        if self.hook == 0 {
+            return;
+        }
+        unsafe { keep_step(self.hook) };
+        // What the step is to look after now.
+        let ids: Vec<u32> = crate::face::BONES.iter().map(|b| crate::face::joaat(b)).collect();
+        let mut sets: Vec<FaceSkel> = Vec::new();
+        let mut key = Vec::new();
+        if me >= 0x1_0000
+            && let Some(skel) = unsafe { skeleton_of(base, image_end, me) }
+        {
+            let slots = unsafe { slots_of(index, skel, &ids) };
+            key.push((skel.0, skel.2, true, slots.len() as u64));
+            sets.push(FaceSkel {
+                skel: skel.0,
+                slots_in_pose: skel.2,
+                mine: true,
+                slots: slots
+                    .into_iter()
+                    .map(|(id, slot)| FaceSlot { slot, bone: crate::face::Bone { id, t: [0.0; 3], s: [1.0; 3] }, state: Mutex::default() })
+                    .collect(),
+            });
+        }
+        for (uid, ped, face) in &faces {
+            let Some(skel) = (unsafe { skeleton_of(base, image_end, *ped) }) else { continue };
+            let slots = unsafe { slots_of(index, skel, &face.bones.iter().map(|b| b.id).collect::<Vec<_>>()) };
+            key.push((skel.0, skel.2, false, face.fold()));
+            let slots: Vec<FaceSlot> = slots
+                .into_iter()
+                .filter_map(|(id, slot)| face.bones.iter().find(|b| b.id == id).map(|b| FaceSlot { slot, bone: *b, state: Mutex::default() }))
+                .collect();
+            if !slots.is_empty() && self.told.insert(uid.clone()) {
+                log_line(hook, &format!("face: {uid}'s copy given their face ({} bones)", slots.len()));
+            }
+            sets.push(FaceSkel { skel: skel.0, slots_in_pose: skel.2, mine: false, slots });
+        }
+        self.told.retain(|u| copies.iter().any(|(c, _)| c == u));
+        // This player's face, as watched across the editor's step.
+        let live = FACE_SETS.load(Ordering::Acquire);
+        if self.read_at.is_none_or(|at| now >= at) {
+            self.read_at = Some(now + Duration::from_secs(1));
+            let mut face = crate::face::Face::default();
+            if !live.is_null() && PRIOR_STEP.load(Ordering::Acquire) != 0 {
+                for set in unsafe { (*live).iter() }.filter(|s| s.mine) {
+                    for s in &set.slots {
+                        if let Ok(st) = s.state.lock()
+                            && let Some((t, sc)) = st.1.change
+                        {
+                            face.bones.push(crate::face::Bone { id: s.bone.id, t, s: sc });
+                        }
+                    }
+                }
+            }
+            let face = face.tidy();
+            if face.fold() != self.mine {
+                self.mine = face.fold();
+                log_line(hook, &format!("face: our face changes {} bones", face.bones.len()));
+            }
+            shared.set_local_face(face);
+        }
+        if key == self.key {
+            return;
+        }
+        // A new set: what the step kept for a bone carries over.
+        if !live.is_null() {
+            for set in sets.iter_mut() {
+                let Some(old) = (unsafe { (*live).iter() }).find(|o| o.skel == set.skel && o.slots_in_pose == set.slots_in_pose) else { continue };
+                for s in set.slots.iter_mut() {
+                    if let Some(o) = old.slots.iter().find(|o| o.slot == s.slot)
+                        && let Ok(st) = o.state.lock()
+                    {
+                        s.state = Mutex::new(*st);
+                    }
+                }
+            }
+        }
+        self.key = key;
+        let fresh = Box::into_raw(Box::new(sets));
+        let was = FACE_SETS.swap(fresh, Ordering::AcqRel);
+        if !was.is_null() {
+            self.old.push((now, was));
+        }
+    }
+}
+
+#[cfg(test)]
+mod pose_hook_tests {
+    use super::*;
+
+    /// The tests share the step's globals: one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static ORDER: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn first(skel: u64) {
+        SEEN.store(skel, Ordering::SeqCst);
+        ORDER.lock().unwrap().push(1);
+    }
+    unsafe extern "C" fn second(skel: u64) {
+        assert_eq!(skel, SEEN.load(Ordering::SeqCst));
+        ORDER.lock().unwrap().push(2);
+    }
+
+    /// A routine that starts as the game's pose routine does and gives 42 + its argument.
+    fn fake_routine() -> u64 {
+        let page = unsafe { VirtualAlloc(std::ptr::null_mut(), 0x1000, 0x3000, 0x40) } as u64;
+        let mut code = SKEL_POSE_HEAD.to_vec();
+        // add rsp,128h; pop rbx; pop rbp; pop rdi; pop rsi; pop r12; pop r13; pop r14; pop r15
+        code.extend_from_slice(&[0x48, 0x81, 0xC4, 0x28, 0x01, 0x00, 0x00, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F]);
+        // lea rax,[rcx+42]; ret
+        code.extend_from_slice(&[0x48, 0x8D, 0x41, 0x2A, 0xC3]);
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len()) };
+        page
+    }
+
+    #[test]
+    fn the_hook_runs_the_routine_then_both_steps_and_keeps_its_result() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let target = fake_routine();
+        let routine = unsafe { std::mem::transmute::<u64, unsafe extern "C" fn(u64) -> u64>(target) };
+        assert_eq!(unsafe { routine(100) }, 142);
+        let at = unsafe { build_hook(target) }.expect("hook");
+        // Free, both steps empty: the routine alone.
+        assert_eq!(unsafe { routine(7) }, 49);
+        let h = unsafe { &*(at as *const PoseHook) };
+        assert_eq!(h.installed, 1);
+        assert_eq!(h.tramp, at + std::mem::offset_of!(PoseHook, tramp_code) as u64);
+        h.cb.store(first as *const () as usize as u64, Ordering::SeqCst);
+        unsafe { (*((at + OWN_STEP) as *const std::sync::atomic::AtomicU64)).store(second as *const () as usize as u64, Ordering::SeqCst) };
+        assert_eq!(unsafe { routine(0x1234) }, 0x1234 + 42);
+        assert_eq!(SEEN.load(Ordering::SeqCst), 0x1234);
+        assert_eq!(*ORDER.lock().unwrap(), vec![1, 2]);
+        assert_eq!(h.busy.load(Ordering::SeqCst), 0);
+        // Registered as Modmee's hook is, for Modmee to find.
+        let mut v = [0u8; 40];
+        let n = unsafe { GetEnvironmentVariableA(POSE_HOOK_ENV.as_ptr(), v.as_mut_ptr(), 40) } as usize;
+        assert_eq!(u64::from_str_radix(std::str::from_utf8(&v[..n]).unwrap(), 16).unwrap(), at);
+    }
+
+    static EDITOR_RUNS: AtomicU32 = AtomicU32::new(0);
+    static UPDATES: AtomicU32 = AtomicU32::new(0);
+
+    /// An editor's step: moves slot 3 of the skeleton 1 cm along x and doubles its x scale.
+    unsafe extern "C" fn editor(skel: u64) {
+        EDITOR_RUNS.fetch_add(1, Ordering::SeqCst);
+        let buf = unsafe { rd64(skel) };
+        let mut p = unsafe { pose_at(buf, 3) };
+        p[0] += 0.01;
+        p[3] *= 2.0;
+        unsafe { pose_put(buf, 3, &p) };
+    }
+    unsafe extern "C" fn update(_skel: u64) {
+        UPDATES.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A skeleton object with `n` slots of identity poses.
+    fn fake_skeleton(n: u32) -> (u64, Vec<f32>) {
+        let mut buf = vec![0f32; n as usize * 12];
+        for i in 0..n as usize {
+            buf[i * 12 + 4] = i as f32;
+            buf[i * 12 + 8..i * 12 + 11].copy_from_slice(&[1.0; 3]);
+        }
+        let obj = Box::leak(vec![0u8; 0x200].into_boxed_slice()).as_mut_ptr() as u64;
+        unsafe {
+            (obj as *mut u64).write_unaligned(buf.as_ptr() as u64);
+            ((obj + 0x1D8) as *mut u32).write_unaligned(n);
+        }
+        (obj, buf)
+    }
+
+    #[test]
+    fn the_step_learns_the_editors_change_and_puts_it_on_a_copy_without_the_editor() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (mine, _mine_buf) = fake_skeleton(8);
+        let (copy, copy_buf) = fake_skeleton(8);
+        let bone = crate::face::Bone { id: 9, t: [0.0; 3], s: [1.0; 3] };
+        let sets = vec![
+            FaceSkel { skel: mine, slots_in_pose: 8, mine: true, slots: vec![FaceSlot { slot: 3, bone, state: Mutex::default() }] },
+            FaceSkel {
+                skel: copy,
+                slots_in_pose: 8,
+                mine: false,
+                slots: vec![FaceSlot { slot: 3, bone: crate::face::Bone { id: 9, t: [0.02, 0.0, 0.0], s: [1.5, 1.0, 1.0] }, state: Mutex::default() }],
+            },
+        ];
+        FACE_SETS.store(Box::into_raw(Box::new(sets)), Ordering::SeqCst);
+        PRIOR_STEP.store(editor as *const () as usize as u64, Ordering::SeqCst);
+        SKEL_UPDATE.store(update as *const () as usize as u64, Ordering::SeqCst);
+        unsafe { face_step(mine) };
+        assert_eq!(EDITOR_RUNS.load(Ordering::SeqCst), 1);
+        let sets = unsafe { &*FACE_SETS.load(Ordering::SeqCst) };
+        let (t, s) = sets[0].slots[0].state.lock().unwrap().1.change.unwrap();
+        assert!((t[0] - 0.01).abs() < 1e-6 && (s[0] - 2.0).abs() < 1e-6);
+        // The copy: ours only, twice without a new pose, the change once.
+        for _ in 0..2 {
+            unsafe { face_step(copy) };
+        }
+        assert_eq!(EDITOR_RUNS.load(Ordering::SeqCst), 1, "the editor's step is not run on a copy");
+        assert!((copy_buf[3 * 12 + 4] - 3.02).abs() < 1e-6);
+        assert!((copy_buf[3 * 12 + 8] - 1.5).abs() < 1e-6);
+        assert_eq!(UPDATES.load(Ordering::SeqCst), 2);
+        // A skeleton nobody looks after: the editor's step alone.
+        let (other, _b) = fake_skeleton(8);
+        unsafe { face_step(other) };
+        assert_eq!(EDITOR_RUNS.load(Ordering::SeqCst), 2);
+        FACE_SETS.store(std::ptr::null_mut(), Ordering::SeqCst);
+        PRIOR_STEP.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn our_step_goes_in_front_of_an_editors_and_leaves_a_free_place_for_one() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let at = unsafe { build_hook(fake_routine()) }.expect("hook");
+        let h = unsafe { &*(at as *const PoseHook) };
+        let own_step = unsafe { &*((at + OWN_STEP) as *const std::sync::atomic::AtomicU64) };
+        let ours = face_step as *const () as usize as u64;
+        unsafe { keep_step(at) };
+        assert_eq!(h.cb.load(Ordering::SeqCst), 0, "the editor's place stays free");
+        assert_eq!(own_step.load(Ordering::SeqCst), ours);
+        // An editor takes the hook over: ours goes in front of it, the second place is emptied.
+        h.cb.store(editor as *const () as usize as u64, Ordering::SeqCst);
+        unsafe { keep_step(at) };
+        assert_eq!(h.cb.load(Ordering::SeqCst), ours);
+        assert_eq!(PRIOR_STEP.load(Ordering::SeqCst), editor as *const () as usize as u64);
+        assert_eq!(own_step.load(Ordering::SeqCst), 0);
+        // The editor leaves (its place emptied): ours alone, nothing of the editor's run.
+        h.cb.store(0, Ordering::SeqCst);
+        unsafe { keep_step(at) };
+        assert_eq!(PRIOR_STEP.load(Ordering::SeqCst), 0);
+        assert_eq!(own_step.load(Ordering::SeqCst), ours);
+        PRIOR_STEP.store(0, Ordering::SeqCst);
+    }
+}
+
+// ---- LinkoArts: an editor's own copies kept off other players --------------------------
+//
+// Modmee dresses every body of its main character's models as its player (a cutscene's copies),
+// which in a lobby would be every other player playing her. Its list of those models is found in
+// its data by the one model of hers it always puts second, and emptied while other players are
+// here; it is put back when they are gone.
+
+const LUCIA_COPY_MODEL: u64 = 0x6B13_B6B4_3F95_9856;
+
+#[derive(Default)]
+struct EditorQuiet {
+    /// The list's place in Modmee's data and its end as Modmee left it.
+    list: Option<(u64, u64)>,
+    look_at: Option<Instant>,
+    quiet: bool,
+}
+
+/// Modmee's list of its copies' models: a vector of 2 to 16 model hashes whose second is hers.
+unsafe fn find_copy_models() -> Option<u64> {
+    let mut mods: Vec<Module> = vec![std::ptr::null_mut(); 1024];
+    let mut needed = 0u32;
+    let size = (mods.len() * std::mem::size_of::<Module>()) as u32;
+    if unsafe { K32EnumProcessModules(GetCurrentProcess(), mods.as_mut_ptr(), size, &mut needed) } == 0 {
+        return None;
+    }
+    mods.truncate((needed as usize / std::mem::size_of::<Module>()).min(1024));
+    let mut found = Vec::new();
+    for m in mods {
+        if unsafe { GetProcAddress(m, c"core_tick".as_ptr().cast()) }.is_null() {
+            continue;
+        }
+        let base = m as u64;
+        let pe = base + unsafe { rd32(base + 0x3C) } as u64;
+        let (count, opt) = unsafe { (*((pe + 6) as *const u16), *((pe + 20) as *const u16)) };
+        for i in 0..count.min(32) as u64 {
+            let sec = pe + 24 + opt as u64 + i * 40;
+            let (vsize, va, flags) = unsafe { (rd32(sec + 8) as u64, rd32(sec + 12) as u64, rd32(sec + 36)) };
+            if flags & 0x8000_0000 == 0 || !(24..=64 << 20).contains(&vsize) || !unsafe { readable(base + va, vsize as usize) } {
+                continue;
+            }
+            let mut off = 0;
+            while off + 24 <= vsize {
+                let at = base + va + off;
+                let (b, e, c) = unsafe { (rd64(at), rd64(at + 8), rd64(at + 16)) };
+                off += 8;
+                if b < 0x1_0000 || e <= b || c < e || (e - b) % 8 != 0 || !(2..=16).contains(&((e - b) / 8)) {
+                    continue;
+                }
+                if unsafe { readable(b, 16) } && unsafe { rd64(b + 8) } == LUCIA_COPY_MODEL && unsafe { rd64(b) } != 0 {
+                    found.push(at);
+                }
+            }
+        }
+    }
+    (found.len() == 1).then(|| found[0])
+}
+
+impl EditorQuiet {
+    unsafe fn tick(&mut self, hook: &Hook, want_quiet: bool, now: Instant) {
+        if want_quiet && self.list.is_none() && self.look_at.is_none_or(|at| now >= at) {
+            self.look_at = Some(now + Duration::from_secs(5));
+            if let Some(at) = unsafe { find_copy_models() } {
+                self.list = Some((at, unsafe { rd64(at + 8) }));
+            }
+        }
+        let Some((at, end)) = self.list else { return };
+        let begin = unsafe { rd64(at) };
+        let live_end = unsafe { rd64(at + 8) };
+        if want_quiet {
+            if live_end != begin {
+                // Modmee may have filled it again (a load): note its end and empty it again.
+                if unsafe { rd64(begin + 8) } == LUCIA_COPY_MODEL {
+                    self.list = Some((at, live_end));
+                    unsafe { ((at + 8) as *mut u64).write_volatile(begin) };
+                    if !self.quiet {
+                        log_line(hook, "editor: Modmee's own copies kept off other players while they are here");
+                    }
+                    self.quiet = true;
+                } else {
+                    self.list = None;
+                }
+            }
+        } else if self.quiet {
+            if live_end == begin && end > begin {
+                unsafe { ((at + 8) as *mut u64).write_volatile(end) };
+            }
+            self.quiet = false;
+            log_line(hook, "editor: Modmee's own copies back");
         }
     }
 }
@@ -5886,7 +6699,7 @@ impl Dresser {
                 }
                 None => {
                     self.read_fails += 1;
-                    if self.read_fails == 1 || self.read_fails % 120 == 0 {
+                    if self.read_fails == 1 || self.read_fails.is_multiple_of(120) {
                         log_line(hook, &format!("outfit: our clothes could not be read ({} times)", self.read_fails));
                     }
                 }
