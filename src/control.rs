@@ -115,7 +115,11 @@ pub fn parse(text: &str) -> Option<Request> {
             let code: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_uppercase();
             let ok_server = !server.is_empty()
                 && server.len() <= 100
-                && server.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b));
+                && server
+                    .strip_prefix("https://")
+                    .unwrap_or(&server)
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-:/_".contains(&b));
             if !ok_server {
                 Err("bad server".to_string())
             } else if code.chars().count() != 6 {
@@ -233,7 +237,13 @@ pub fn obey(order: Order, live: &Live, shared: &Shared) -> Result<(), String> {
         }
         Order::JoinServer { server, code } => {
             let mut cfg = live.config();
-            cfg.nodes_url = format!("http://{server}/nodes.json");
+            // LinkoArts: a server behind a web server is a whole address (MurCHAT's,
+            // `https://linkoarst-murchat.ru/linkoarts/online`); one at home is `host:port`.
+            cfg.nodes_url = if server.starts_with("https://") {
+                format!("{}/nodes.json", server.trim_end_matches('/'))
+            } else {
+                format!("http://{server}/nodes.json")
+            };
             cfg.max_players = 30;
             cfg.outfit_sync = true;
             live.save(&cfg);
@@ -284,6 +294,12 @@ mod tests {
             Ok(Order::JoinServer { server: "95.12.34.56:7790".into(), code: "LINKO1".into() })
         );
         assert!(order("id=1\ncommand=join_server\nserver=a b\ncode=LINKO1\n").is_err());
+        // LinkoArts: a server behind MurCHAT's web server, by its whole address.
+        assert_eq!(
+            order("id=1\ncommand=join_server\nserver=https://linkoarst-murchat.ru/linkoarts/online\ncode=online\n"),
+            Ok(Order::JoinServer { server: "https://linkoarst-murchat.ru/linkoarts/online".into(), code: "ONLINE".into() })
+        );
+        assert!(order("id=1\ncommand=join_server\nserver=https://x.ru/a b\ncode=ONLINE\n").is_err());
         assert_eq!(order("id=1\ncommand=refresh\n"), Ok(Order::Refresh));
         assert_eq!(order("id=1\ncommand=enabled\nvalue=1\n"), Ok(Order::Enabled(true)));
         assert_eq!(order("id=1\ncommand=enabled\nvalue=0\n"), Ok(Order::Enabled(false)));
