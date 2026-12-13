@@ -210,13 +210,17 @@ pub struct Shared {
     /// fiber's `Dresser` and `Shaper` take them).
     restore_outfit: Mutex<Option<Vec<u64>>>,
     restore_shape: Mutex<Option<crate::shape::Shape>>,
+    /// LinkoArts: a new look is being seen before it is kept (`crate::preview`), and the look the
+    /// lobby is sent meanwhile: kept in step with the status by [`Shared::update`].
+    previewing: AtomicBool,
+    look_out: Mutex<(Option<serde_json::Value>, Option<crate::account::Look>)>,
 }
 
 /// LinkoArts: an order of F10's welcome page for the server, with the order's id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountAsk {
-    /// Buy a shop item (`buy { item }`).
-    Buy { id: String, item: String },
+    /// Buy a shop item (`buy { item }`); `save`: the look is saved once it is bought.
+    Buy { id: String, item: String, save: bool },
     /// Save this player's look as their character (`character_save`).
     SaveCharacter { id: String },
 }
@@ -261,6 +265,8 @@ impl Shared {
             account_asks: Mutex::new(Vec::new()),
             restore_outfit: Mutex::new(None),
             restore_shape: Mutex::new(None),
+            previewing: AtomicBool::new(false),
+            look_out: Mutex::new((None, None)),
             peers: Mutex::new(HashMap::new()),
             status: Mutex::new(Status::default()),
             commands: Mutex::new(Vec::new()),
@@ -725,12 +731,64 @@ impl Shared {
     pub fn update(&self, f: impl FnOnce(&mut Status)) {
         if let Ok(mut status) = self.status.lock() {
             f(&mut status);
+            self.follow_preview(&status);
         }
     }
 
     /// [`Shared::update`] that says what `f` returned (`None` when the lock was poisoned).
     pub fn update_with<T>(&self, f: impl FnOnce(&mut Status) -> T) -> Option<T> {
-        self.status.lock().ok().map(|mut status| f(&mut status))
+        self.status.lock().ok().map(|mut status| {
+            let out = f(&mut status);
+            self.follow_preview(&status);
+            out
+        })
+    }
+
+    /// LinkoArts: the preview's flag and the look sent, as the status now says.
+    fn follow_preview(&self, status: &Status) {
+        let preview = &status.account.preview;
+        self.previewing.store(preview.active, Ordering::Relaxed);
+        if let Ok(mut out) = self.look_out.lock()
+            && out.0 != preview.shown
+        {
+            *out = (preview.shown.clone(), preview.shown.as_ref().map(crate::account::Look::parse));
+        }
+    }
+
+    /// LinkoArts: a new look is being seen before it is kept: the player stands still, the mod's
+    /// status line and names are hidden, the lobby is sent nothing of the look.
+    pub fn previewing(&self) -> bool {
+        self.previewing.load(Ordering::Relaxed)
+    }
+
+    /// The saved look the lobby is sent instead of the player's own (after «Отмена»).
+    fn shown(&self) -> Option<crate::account::Look> {
+        self.look_out.lock().ok().and_then(|o| o.1.clone())
+    }
+
+    /// What the lobby is sent of this player's clothes: nothing while a preview lasts, the saved
+    /// look's after «Отмена», else what the player wears.
+    pub fn outfit_out(&self) -> Option<Vec<u64>> {
+        if self.previewing() {
+            return None;
+        }
+        self.shown().and_then(|l| l.outfit).or_else(|| self.local_outfit())
+    }
+
+    /// The same for the body.
+    pub fn shape_out(&self) -> Option<crate::shape::Shape> {
+        if self.previewing() {
+            return None;
+        }
+        self.shown().and_then(|l| l.shape).or_else(|| self.local_shape())
+    }
+
+    /// The same for the face.
+    pub fn face_out(&self) -> Option<crate::face::Face> {
+        if self.previewing() {
+            return None;
+        }
+        self.shown().and_then(|l| l.face).or_else(|| self.local_face())
     }
 }
 

@@ -45,8 +45,15 @@ pub enum Order {
     Enabled(bool),
     /// LinkoArts: the welcome page's «Играть»: the server's greeting answered.
     WelcomeDone,
-    /// LinkoArts: buy an item of the server's shop (`buy`), paid in Mur tokens.
-    Buy(String),
+    /// LinkoArts: buy an item of the server's shop (`buy`), paid in Mur tokens (`crate::shop`);
+    /// `save=1`: the look is saved once it is bought.
+    Buy { item: String, save: bool },
+    /// LinkoArts: the character editor opens: a preview of the new look starts (`crate::preview`).
+    EditorOpen,
+    /// LinkoArts: «Отмена»: the saved look goes back on.
+    EditorCancel,
+    /// LinkoArts: «Готово»: the preview ends, keeping the look where nothing is to be paid.
+    EditorClose,
     /// LinkoArts: save this player's look as their character on the server.
     SaveCharacter,
     /// LinkoArts: sign in again with what `settings.ini` has now (a new `mur_token`).
@@ -70,6 +77,7 @@ pub fn parse(text: &str) -> Option<Request> {
     let mut server = String::new();
     let mut value = String::new();
     let mut item = String::new();
+    let mut save = String::new();
     for line in text.lines() {
         let line = line.trim().trim_start_matches('\u{feff}');
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
@@ -91,6 +99,7 @@ pub fn parse(text: &str) -> Option<Request> {
             "server" => server = val,
             "value" => value = val,
             "item" => item = val,
+            "save" => save = val,
             _ => {}
         }
     }
@@ -150,10 +159,13 @@ pub fn parse(text: &str) -> Option<Request> {
             if item.is_empty() || item.len() > 64 || !item.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) {
                 Err("bad item".to_string())
             } else {
-                Ok(Order::Buy(item))
+                Ok(Order::Buy { item, save: matches!(save.as_str(), "1" | "on" | "true" | "yes") })
             }
         }
         "character_save" | "save_character" => Ok(Order::SaveCharacter),
+        "editor_open" => Ok(Order::EditorOpen),
+        "editor_cancel" => Ok(Order::EditorCancel),
+        "editor_close" => Ok(Order::EditorClose),
         "login" => Ok(Order::Login),
         "" => Err("no command".to_string()),
         _ => Err("unknown command".to_string()),
@@ -287,26 +299,29 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
             }
         }
         Order::WelcomeDone => shared.update(|s| s.account.play()),
-        Order::Buy(item) => {
+        Order::Buy { item, save } => {
             let status = shared.status();
-            let account = &status.account;
-            if !status.connected {
-                return Err("not_connected".into());
+            crate::shop::check_buy(&status.account, status.connected, &item)?;
+            shared.ask_account(AccountAsk::Buy { id: id.to_string(), item, save });
+        }
+        Order::EditorOpen => {
+            // The look to go back to when nothing is saved on the server yet: the one on now.
+            let current = crate::account::character(
+                shared.local().map_or(0, |l| l.model),
+                shared.local_outfit().as_deref(),
+                shared.local_shape().as_ref(),
+                shared.local_face().as_ref(),
+            );
+            shared.update(|s| crate::preview::open(&mut s.account, current));
+        }
+        Order::EditorCancel | Order::EditorClose => {
+            let cancel = order == Order::EditorCancel;
+            let back = shared
+                .update_with(|s| if cancel { crate::preview::cancel(&mut s.account) } else { crate::preview::close(&mut s.account) })
+                .flatten();
+            if let Some(look) = back {
+                shared.set_restore(&crate::account::Look::parse(&look));
             }
-            if account.signed.is_none() {
-                return Err("not_signed_in".into());
-            }
-            if account.welcome.as_ref().and_then(|w| w.price(&item)).is_none() {
-                return Err("unknown_item".into());
-            }
-            // A change of look that costs nothing now is not bought.
-            if item == crate::account::CHARACTER_EDIT && account.edit() != crate::account::Edit::Paid {
-                return Err("not_needed".into());
-            }
-            if account.waiting.iter().any(|(_, op)| op == "buy") {
-                return Err("busy".into());
-            }
-            shared.ask_account(AccountAsk::Buy { id: id.to_string(), item });
         }
         Order::SaveCharacter => {
             let status = shared.status();
@@ -515,7 +530,11 @@ mod tests {
     fn the_welcome_pages_orders_are_read() {
         assert_eq!(order("id=1\ncommand=welcome_done\n"), Ok(Order::WelcomeDone));
         assert_eq!(order("id=1\ncommand=play\n"), Ok(Order::WelcomeDone));
-        assert_eq!(order("id=1\ncommand=buy\nitem=character_edit\n"), Ok(Order::Buy("character_edit".into())));
+        assert_eq!(order("id=1\ncommand=buy\nitem=character_edit\n"), Ok(Order::Buy { item: "character_edit".into(), save: false }));
+        assert_eq!(order("id=1\ncommand=buy\nitem=character_edit\nsave=1\n"), Ok(Order::Buy { item: "character_edit".into(), save: true }));
+        assert_eq!(order("id=1\ncommand=editor_open\n"), Ok(Order::EditorOpen));
+        assert_eq!(order("id=1\ncommand=editor_cancel\n"), Ok(Order::EditorCancel));
+        assert_eq!(order("id=1\ncommand=editor_close\n"), Ok(Order::EditorClose));
         assert_eq!(order("id=1\ncommand=buy\n"), Err("bad item".into()));
         assert_eq!(order("id=1\ncommand=buy\nitem=a b\n"), Err("bad item".into()));
         assert_eq!(order("id=1\ncommand=character_save\n"), Ok(Order::SaveCharacter));
@@ -528,7 +547,7 @@ mod tests {
         use serde_json::json;
         let live = Live::new(PathBuf::new(), PathBuf::new(), Config { enabled: true, ..Config::default() });
         let shared = Shared::new();
-        let buy = || obey_with(Order::Buy("character_edit".into()), "7", &live, &shared);
+        let buy = || obey_with(Order::Buy { item: "character_edit".into(), save: true }, "7", &live, &shared);
         let save = || obey_with(Order::SaveCharacter, "8", &live, &shared);
         assert_eq!(buy(), Err("not_connected".into()));
         shared.update(|s| {
@@ -547,9 +566,19 @@ mod tests {
         // With a character saved, a change is paid for first.
         shared.update(|s| s.account.profile.as_mut().unwrap().character = Some(json!({ "v": 1 })));
         assert_eq!(save(), Err("pay_first".into()));
-        assert_eq!(obey_with(Order::Buy("hat".into()), "9", &live, &shared), Err("unknown_item".into()));
+        assert_eq!(obey_with(Order::Buy { item: "hat".into(), save: false }, "9", &live, &shared), Err("unknown_item".into()));
         assert_eq!(buy(), Ok(()));
-        assert_eq!(shared.take_account_asks(), vec![AccountAsk::Buy { id: "7".into(), item: "character_edit".into() }]);
+        assert_eq!(shared.take_account_asks(), vec![AccountAsk::Buy { id: "7".into(), item: "character_edit".into(), save: true }]);
+        // The editor: a preview of the look, and «Отмена» puts the saved one back on.
+        shared.set_local_outfit(vec![9]);
+        shared.update(|s| s.account.profile.as_mut().unwrap().character = Some(json!({ "v": 1, "w": ["1"] })));
+        assert_eq!(obey(Order::EditorOpen, &live, &shared), Ok(()));
+        assert!(shared.previewing());
+        assert_eq!(shared.outfit_out(), None, "nothing of the new look goes to the lobby");
+        assert_eq!(obey(Order::EditorCancel, &live, &shared), Ok(()));
+        assert!(!shared.previewing());
+        assert_eq!(shared.restore_outfit(), Some(vec![1]), "the saved clothes go back on");
+        assert_eq!(shared.outfit_out(), Some(vec![1]), "and are what the lobby sees");
         // «Играть» answers the greeting.
         assert!(shared.status().account.welcome_pending);
         assert_eq!(obey(Order::WelcomeDone, &live, &shared), Ok(()));

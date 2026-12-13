@@ -5691,9 +5691,15 @@ unsafe fn tick(
         unsafe { fight.get_or_insert_with(Fight::default).tick(hook, shared, cfg, ped, puppets, &peers, now) };
     }
     part_done(11, &mut part_at);
-    unsafe { name_tags(hook, &peers, puppets) };
+    // LinkoArts: while a new look is previewed the player stands still and the mod draws nothing.
+    unsafe { dresser.preview.tick(hook, shared, cfg, ped, now) };
+    if !shared.previewing() {
+        unsafe { name_tags(hook, &peers, puppets) };
+    }
     part_done(12, &mut part_at);
-    unsafe { hud(hook, shared) };
+    if !shared.previewing() {
+        unsafe { hud(hook, shared) };
+    }
     part_done(13, &mut part_at);
     if cfg.outfit_sync {
         unsafe { dresser.tick(hook, shared, ped, puppets, &peers, now) };
@@ -7105,7 +7111,12 @@ struct Dresser {
     job: Option<DressJob>,
     /// The bodies' shapes, alongside the clothes.
     shaper: Shaper,
+    /// LinkoArts: a new look seen before it is kept (`crate::preview`, `preview_cam`).
+    preview: preview_cam::PreviewCam,
 }
+
+/// LinkoArts: the preview of a new look: the player held still, and a camera at the front.
+mod preview_cam;
 
 /// LinkoArts: the key the local player is kept under among the dressed copies, when the
 /// character saved on the server is put on them.

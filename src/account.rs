@@ -10,15 +10,14 @@
 //! Mur tokens and the character saved there, which is put on this player's ped.
 //!
 //! F10 shows all of it from `Multi\status.ini` ([`status_text`]) and asks through
-//! `Multi\command.ini` (`welcome_done`, `buy`, `character_save`, `login`).  Only MurCHAT's server
-//! takes tokens: this mod asks the game server to (`buy`) and shows the balance it is told.
+//! `Multi\command.ini` (`welcome_done`, `character_save`, `login`, `editor_open`…).  What is paid
+//! for is in `crate::shop`, the look seen before it is kept in `crate::preview`.
 //!
 //! Only what needs no game and no socket is here, so it can be tested.
 
 use serde_json::{Value, json};
 
-/// The shop item a repeat change of look is.
-pub const CHARACTER_EDIT: &str = "character_edit";
+pub use crate::shop::{CHARACTER_EDIT, Edit, ShopItem};
 
 /// Whether the server keeps accounts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -48,14 +47,6 @@ impl Accounts {
             Accounts::Required => "required",
         }
     }
-}
-
-/// One thing the server's shop sells (`welcome.shop`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ShopItem {
-    pub id: String,
-    pub title: String,
-    pub price: i64,
 }
 
 /// The server's `welcome`.
@@ -92,24 +83,7 @@ impl Welcome {
                     .collect()
             })
             .unwrap_or_default();
-        let shop = payload
-            .get("shop")
-            .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(|item| {
-                        let id = item.get("id").and_then(Value::as_str)?;
-                        let price = item.get("price").and_then(Value::as_i64)?;
-                        (!id.is_empty() && price >= 0).then(|| ShopItem {
-                            id: cut(id, 64),
-                            title: cut(item.get("title").and_then(Value::as_str).unwrap_or(id), 100),
-                            price,
-                        })
-                    })
-                    .take(MOST)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let shop = crate::shop::parse_items(payload.get("shop"));
         Welcome {
             server: text("server", 80),
             motd: text("motd", 2000),
@@ -122,7 +96,7 @@ impl Welcome {
 
     /// What the shop asks for `item`, if it sells it.
     pub fn price(&self, item: &str) -> Option<i64> {
-        self.shop.iter().find(|i| i.id == item).map(|i| i.price)
+        crate::shop::price(&self.shop, item)
     }
 }
 
@@ -174,30 +148,6 @@ pub struct Signed {
     pub new: bool,
 }
 
-/// What the editor button of F10's welcome page does now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Edit {
-    /// Not signed in: the editor opens, nothing can be saved on the server.
-    Local,
-    /// No character saved yet, or a server without a shop: free.
-    Free,
-    /// A change of look has to be bought first (`buy character_edit`).
-    Paid,
-    /// Bought, not saved yet.
-    Bought,
-}
-
-impl Edit {
-    pub fn word(self) -> &'static str {
-        match self {
-            Edit::Local => "local",
-            Edit::Free => "free",
-            Edit::Paid => "paid",
-            Edit::Bought => "bought",
-        }
-    }
-}
-
 /// Everything about the server's accounts this game knows, for `status.ini` and F10's orders.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AccountState {
@@ -215,8 +165,10 @@ pub struct AccountState {
     /// Why the last sign-in failed (`bad_login`, `banned`, `auth_required`…), and what it said.
     pub auth_error: String,
     pub auth_message: String,
-    /// A change of look bought and not saved yet.
-    pub edit_bought: bool,
+    /// The paid shop's part (`crate::shop`).
+    pub shop: crate::shop::Shop,
+    /// A new look being seen before it is kept (`crate::preview`).
+    pub preview: crate::preview::Preview,
     /// The character last put on this player's ped, so a reconnect does not do it again.
     pub restored: Option<Value>,
     /// What came of the last shop or save order: `buy:ok`, `buy:error:insufficient_tokens`,
@@ -231,18 +183,9 @@ pub struct AccountState {
 }
 
 impl AccountState {
-    /// What the editor button does now.
+    /// What saving a look costs now (`crate::shop`).
     pub fn edit(&self) -> Edit {
-        let (Some(_), Some(profile)) = (&self.signed, &self.profile) else { return Edit::Local };
-        if self.edit_bought {
-            return Edit::Bought;
-        }
-        let priced = self.welcome.as_ref().and_then(|w| w.price(CHARACTER_EDIT)).is_some_and(|p| p > 0);
-        if profile.character.is_none() || !priced {
-            Edit::Free
-        } else {
-            Edit::Paid
-        }
+        crate::shop::edit(self)
     }
 
     /// A new greeting: the page opens unless this server's was answered in this game already.
@@ -257,7 +200,7 @@ impl AccountState {
     pub fn sign_out(&mut self) {
         self.signed = None;
         self.profile = None;
-        self.edit_bought = false;
+        self.shop = crate::shop::Shop::default();
         self.waiting.clear();
         self.saving = None;
         self.need_login = false;
@@ -271,6 +214,8 @@ impl AccountState {
         *self = AccountState {
             welcome_done: std::mem::take(&mut self.welcome_done),
             restored: self.restored.take(),
+            // What the others see of this player is the saved look, whatever server is next.
+            preview: crate::preview::Preview { shown: self.preview.shown.take(), ..Default::default() },
             kicked: std::mem::take(&mut self.kicked),
             answer: std::mem::take(&mut self.answer),
             ..AccountState::default()
@@ -303,15 +248,11 @@ impl AccountState {
         Some(character)
     }
 
-    /// `ok`: an order the server carried out.
-    pub fn done(&mut self, payload: &Value) {
+    /// `ok`: an order the server carried out.  The id of an order whose look is to be saved now
+    /// (a change of look bought to save it, `crate::shop`).
+    pub fn done(&mut self, payload: &Value) -> Option<String> {
         match payload.get("op").and_then(Value::as_str).unwrap_or_default() {
-            "buy" => {
-                if payload.get("item").and_then(Value::as_str) == Some(CHARACTER_EDIT) {
-                    self.edit_bought = true;
-                }
-                self.answered("buy", Ok(()));
-            }
+            "buy" => return crate::shop::bought(self, payload),
             "character_save" => {
                 if let Some(saved) = self.saving.take() {
                     if let Some(p) = self.profile.as_mut() {
@@ -320,15 +261,23 @@ impl AccountState {
                     // What is on the ped now is the character: a reconnect leaves it alone.
                     self.restored = Some(saved);
                 }
-                self.edit_bought = false;
+                self.shop.bought = false;
+                crate::preview::saved(self);
                 self.answered("character_save", Ok(()));
             }
             _ => {}
         }
+        None
     }
 
     /// An `error` that answers the order waiting longest.
     pub fn refused(&mut self, code: &str) {
+        self.refused_with(code, &Value::Null);
+    }
+
+    /// [`AccountState::refused`] with the error's payload (MurCHAT's balance, for the shop).
+    pub fn refused_with(&mut self, code: &str, payload: &Value) {
+        crate::shop::refused(self, payload);
         let Some(op) = self.waiting.first().map(|(_, op)| op.clone()) else { return };
         if op == "character_save" {
             self.saving = None;
@@ -402,14 +351,16 @@ impl<'a> Tokens<'a> {
 /// this start), then the 30-day token a sign-in gave.  Nothing for a server without accounts.
 ///
 /// Each token goes only to the server it is for (`mur_token_server`, `token_server`, written by
-/// LinkoArts Launcher; see [`token_is_for`]): a host's own server is not given the official
-/// one's tokens.
-pub fn logins(accounts: Accounts, tokens: Tokens, nodes_url: &str) -> Vec<(Kind, Value)> {
+/// LinkoArts Launcher): a host's own server is never given the official one's tokens.  MurCHAT's
+/// token needs its server named ([`mur_token_is_for`]); the 30-day one goes anywhere when
+/// `token_server` is empty ([`token_is_for`]).
+pub fn logins(accounts: Accounts, tokens: Tokens, server: &Server) -> Vec<(Kind, Value)> {
     if accounts == Accounts::Off {
         return Vec::new();
     }
+    let nodes_url = server.nodes_url;
     let mut out = Vec::new();
-    if !tokens.mur_token.is_empty() && token_is_for(tokens.mur_token_server, nodes_url) {
+    if !tokens.mur_token.is_empty() && mur_token_is_for(tokens.mur_token_server, server) {
         out.push((Kind::Mur, json!({ "mur_token": tokens.mur_token })));
     }
     if !tokens.token.is_empty() && token_is_for(tokens.token_server, nodes_url) {
@@ -423,6 +374,32 @@ pub fn logins(accounts: Accounts, tokens: Tokens, nodes_url: &str) -> Vec<(Kind,
 pub enum Kind {
     Mur,
     Token,
+}
+
+/// The server being signed in to: where it is, the name its `welcome` gave and its node id.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Server<'a> {
+    pub nodes_url: &'a str,
+    pub name: &'a str,
+    pub node_id: &'a str,
+}
+
+/// Whether MurCHAT's one-time token, issued for `issued_for`, may go to `server`.  Never when
+/// the launcher named no server.  `official` (MurCHAT issues it for the official server only)
+/// goes by the address alone: a server's `welcome.server` is what that server says of itself,
+/// and a host's own one could call itself `official`.  Another name goes to the server whose
+/// `welcome.server` or node id it is, or whose address it is.
+pub fn mur_token_is_for(issued_for: &str, server: &Server) -> bool {
+    let issued_for = issued_for.trim();
+    if issued_for.is_empty() {
+        return false;
+    }
+    if issued_for.eq_ignore_ascii_case("official") {
+        return token_is_for(OFFICIAL, server.nodes_url);
+    }
+    issued_for.eq_ignore_ascii_case(server.name.trim())
+        || (!server.node_id.is_empty() && issued_for.eq_ignore_ascii_case(server.node_id))
+        || token_is_for(issued_for, server.nodes_url)
 }
 
 /// The official server, as `mur_token_server=official` names it (LinkoArts Launcher).
@@ -556,12 +533,10 @@ pub fn status_text(state: &AccountState) -> String {
     line(&mut text, "auth_error", &state.auth_error);
     line(&mut text, "auth_message", &state.auth_message);
     line(&mut text, "character", if profile.is_some_and(|p| p.character.is_some()) { "1" } else { "0" });
-    line(&mut text, "edit", state.edit().word());
-    line(
-        &mut text,
-        "edit_price",
-        &w.and_then(|w| w.price(CHARACTER_EDIT)).map_or(String::new(), |p| p.to_string()),
-    );
+    for (k, v) in crate::shop::status_keys(state) {
+        line(&mut text, k, &v);
+    }
+    line(&mut text, "preview", if state.preview.active { "1" } else { "0" });
     line(&mut text, "shop_answer", &state.answer);
     line(&mut text, "kicked", &state.kicked);
     if let Some(w) = w {
@@ -569,12 +544,7 @@ pub fn status_text(state: &AccountState) -> String {
             text.push_str("[rule]\n");
             line(&mut text, "text", rule);
         }
-        for item in &w.shop {
-            text.push_str("[shop]\n");
-            line(&mut text, "id", &item.id);
-            line(&mut text, "title", &item.title);
-            line(&mut text, "price", &item.price.to_string());
-        }
+        text.push_str(&crate::shop::status_sections(&w.shop));
     }
     text
 }
@@ -626,10 +596,10 @@ mod tests {
         assert_eq!(s.edit(), Edit::Free, "no character yet");
         s.profile.as_mut().unwrap().character = Some(json!({ "v": 1 }));
         assert_eq!(s.edit(), Edit::Paid);
-        s.edit_bought = true;
+        s.shop.bought = true;
         assert_eq!(s.edit(), Edit::Bought);
         // A server without a shop (the host's own) charges nothing.
-        s.edit_bought = false;
+        s.shop.bought = false;
         s.welcome = Some(welcome("optional", None));
         assert_eq!(s.edit(), Edit::Free);
     }
@@ -653,12 +623,18 @@ mod tests {
         Tokens { mur_token: mur, mur_token_server: mur_server, token, token_server }
     }
 
+    fn at(nodes_url: &str) -> Server<'_> {
+        Server { nodes_url, name: "LinkoArts", node_id: "linkoarts-host" }
+    }
+
     #[test]
     fn the_sign_ins_are_tried_mur_token_first() {
-        let url = "https://linkoarst-murchat.ru/linkoarts/online/nodes.json";
-        let home = "http://95.1.2.3:7790/nodes.json";
-        assert!(logins(Accounts::Off, tokens("m", "", "t", ""), url).is_empty());
-        let both = logins(Accounts::Required, tokens("m", "", "t", ""), url);
+        let (url, home) = (at("https://linkoarst-murchat.ru/linkoarts/online/nodes.json"), at("http://95.1.2.3:7790/nodes.json"));
+        let (url, home) = (&url, &home);
+        assert!(logins(Accounts::Off, tokens("m", "official", "t", ""), url).is_empty());
+        // MurCHAT's token with no server named goes nowhere.
+        assert_eq!(logins(Accounts::Required, tokens("m", "", "t", ""), url), vec![(Kind::Token, json!({ "token": "t" }))]);
+        let both = logins(Accounts::Required, tokens("m", "official", "t", ""), url);
         assert_eq!(both.len(), 2);
         assert_eq!(both[0], (Kind::Mur, json!({ "mur_token": "m" })));
         assert_eq!(both[1], (Kind::Token, json!({ "token": "t" })));
@@ -673,9 +649,16 @@ mod tests {
         assert_eq!(logins(Accounts::Optional, tokens("m", "linkoarst-murchat.ru", "", ""), url).len(), 1);
         assert!(logins(Accounts::Optional, tokens("m", "https://linkoarst-murchat.ru/other", "", ""), url).is_empty());
         assert!(logins(Accounts::Required, tokens("", "", "", ""), url).is_empty());
-        assert_eq!(server_address(url), "https://linkoarst-murchat.ru/linkoarts/online");
-        assert_eq!(server_address(home), "95.1.2.3:7790");
-        assert!(token_is_for(&server_address(home), home));
+        // By the name the server greets with, or its node id.
+        assert!(mur_token_is_for("LinkoArts", home));
+        assert!(mur_token_is_for("linkoarts-host", home));
+        assert!(!mur_token_is_for("Другой", home));
+        // A host's server that calls itself `official` is not the official one.
+        let liar = Server { nodes_url: "http://95.1.2.3:7790/nodes.json", name: "official", node_id: "official" };
+        assert!(!mur_token_is_for("official", &liar));
+        assert_eq!(server_address(url.nodes_url), "https://linkoarst-murchat.ru/linkoarts/online");
+        assert_eq!(server_address(home.nodes_url), "95.1.2.3:7790");
+        assert!(token_is_for(&server_address(home.nodes_url), home.nodes_url));
     }
 
     #[test]

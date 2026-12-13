@@ -554,7 +554,7 @@ fn attach(
     }
 
     // LinkoArts: a LinkoArts server's greeting, and its sign-in when it keeps accounts.
-    greet(&mut ws, shared, live, cfg, log)?;
+    greet(&mut ws, shared, live, cfg, &node.id, log)?;
     // Signed in: the lobby lists this player under the account's name.
     let signed = shared.status().account.signed.map(|s| s.name).filter(|n| !n.is_empty());
     let named;
@@ -763,8 +763,9 @@ fn relay(
                 ))?;
             }
         }
+        // LinkoArts: a look being previewed is not sent (`crate::preview`).
         if cfg.outfit_sync
-            && let Some(keys) = shared.local_outfit()
+            && let Some(keys) = shared.outfit_out()
         {
             let fold = crate::outfit::fold(&keys);
             if fold != outfit_sent || now >= next_outfit {
@@ -780,7 +781,7 @@ fn relay(
             }
         }
         if cfg.outfit_sync
-            && let Some(shape) = shared.local_shape()
+            && let Some(shape) = shared.shape_out()
         {
             let fold = shape.fold();
             if fold != shape_sent || now >= next_shape {
@@ -796,7 +797,7 @@ fn relay(
             }
         }
         if cfg.outfit_sync
-            && let Some(face) = shared.local_face()
+            && let Some(face) = shared.face_out()
         {
             let fold = face.fold();
             if fold != face_sent || now >= next_face {
@@ -1058,7 +1059,7 @@ fn handle(
         if account::is_answer(code) {
             (log)(&format!("multi: the server refused: {code} {why}"));
             let code = code.to_string();
-            shared.update(|s| s.account.refused(&code));
+            shared.update(|s| s.account.refused_with(&code, &message.payload));
             return Ok(false);
         }
         (log)(&format!("multi: node error {code}: {why}"));
@@ -1229,7 +1230,10 @@ fn handle(
         }
         "ok" => {
             (log)(&format!("multi: the server did {}", message.text("op")));
-            shared.update(|s| s.account.done(&message.payload));
+            // A change of look bought to be saved: saved now.
+            if let Some(id) = shared.update_with(|s| s.account.done(&message.payload)).flatten() {
+                shared.ask_account(AccountAsk::SaveCharacter { id });
+            }
             Ok(false)
         }
         // LinkoArts' own server: the world's owner left and this player owns it now.
@@ -1275,7 +1279,7 @@ const LOGIN_WAIT: Duration = Duration::from_secs(15);
 /// LinkoArts: the server's greeting, then the sign-in if it keeps accounts: MurCHAT's one-time
 /// token first, then the 30-day one.  A server that requires one and gets none ends the dial
 /// (`auth_required`); one that bans this player too (`banned`).
-fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, log: &Log) -> Result<(), String> {
+fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str, log: &Log) -> Result<(), String> {
     // ROCKNITE's own nodes greet nobody: no wait for them.
     let welcome = if cfg.nodes_url.contains("rocknite-studio.com") {
         None
@@ -1288,6 +1292,7 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, log: &Log) -> 
     };
     let key = account::welcome_key(&welcome, &cfg.nodes_url);
     let accounts = welcome.accounts;
+    let name = welcome.server.clone();
     (log)(&format!(
         "multi: the server greets: {} (accounts {}, {} rules, {} in the shop)",
         welcome.server,
@@ -1304,7 +1309,8 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, log: &Log) -> 
     }
     // The file as it is now: the launcher may have written a new token since the dial.
     let now = live.config();
-    let tries = account::logins(accounts, account::Tokens::of(&now), &cfg.nodes_url);
+    let server = account::Server { nodes_url: &cfg.nodes_url, name: &name, node_id };
+    let tries = account::logins(accounts, account::Tokens::of(&now), &server);
     let mut failed = ("no_token".to_string(), String::new());
     for (kind, payload) in tries {
         ws.send_text(&proto::envelope("login", payload))?;
@@ -1440,10 +1446,13 @@ fn restore_character(shared: &Shared, character: &Value, log: &Log) {
 /// One order of F10's welcome page, sent to the server.
 fn send_account_ask(ws: &mut Ws, shared: &Shared, ask: AccountAsk, log: &Log) -> Result<(), String> {
     match ask {
-        AccountAsk::Buy { id, item } => {
-            (log)(&format!("multi: buying {item}"));
-            shared.update(|s| s.account.waiting.push((id, "buy".into())));
-            ws.send_text(&proto::envelope("buy", json!({ "item": item })))?;
+        AccountAsk::Buy { id, item, save } => {
+            (log)(&format!("multi: buying {item}{}", if save { ", then saving the look" } else { "" }));
+            shared.update(|s| {
+                s.account.waiting.push((id.clone(), "buy".into()));
+                s.account.shop.save_after = save.then_some(id);
+            });
+            ws.send_text(&proto::envelope("buy", crate::shop::buy_payload(&item)))?;
         }
         AccountAsk::SaveCharacter { id } => {
             let model = shared.local().map_or(0, |l| l.model);
@@ -1973,7 +1982,7 @@ mod tests {
 
     #[test]
     fn a_server_with_accounts_is_signed_in_to_with_murchats_token_and_the_character_comes_back() {
-        let (file, live) = settings("mur", "enabled=1\nmur_token=one-time\n");
+        let (file, live) = settings("mur", "enabled=1\nmur_token=one-time\nmur_token_server=LinkoArts\n");
         let shared = Shared::new();
         let log: Log = Arc::new(|_| {});
         let sent = account::character(7, Some(&[0x1_0000_0002]), None, None).unwrap();
@@ -1989,7 +1998,7 @@ mod tests {
                             "profile": { "money": 300, "character": sent, "mur_tokens": 120, "playtime_s": 5 } }),
                 );
             },
-            |ws, cfg| greet(ws, &shared, &live, cfg, &log),
+            |ws, cfg| greet(ws, &shared, &live, cfg, "linkoarts-host", &log),
         );
         assert_eq!(result, Ok(()));
         let account = shared.status().account;
@@ -2006,7 +2015,7 @@ mod tests {
 
     #[test]
     fn a_bad_murchat_token_falls_back_to_the_kept_one() {
-        let (file, live) = settings("fallback", "enabled=1\nmur_token=old\ntoken=kept\n");
+        let (file, live) = settings("fallback", "enabled=1\nmur_token=old\nmur_token_server=linkoarts-host\ntoken=kept\n");
         let shared = Shared::new();
         let log: Log = Arc::new(|_| {});
         let result = against(
@@ -2017,7 +2026,7 @@ mod tests {
                 assert_eq!(fake.recv()["payload"], json!({ "token": "kept" }));
                 fake.send("auth_ok", json!({ "account": 3, "name": "Linko", "token": "", "role": "admin", "new": true, "profile": { "money": 0, "character": null } }));
             },
-            |ws, cfg| greet(ws, &shared, &live, cfg, &log),
+            |ws, cfg| greet(ws, &shared, &live, cfg, "linkoarts-host", &log),
         );
         assert_eq!(result, Ok(()));
         let account = shared.status().account;
@@ -2033,7 +2042,7 @@ mod tests {
         let (_, live) = settings("none", "enabled=1\n");
         let shared = Shared::new();
         let log: Log = Arc::new(|_| {});
-        let result = against(|mut fake| fake.send("welcome", welcome_payload("required")), |ws, cfg| greet(ws, &shared, &live, cfg, &log));
+        let result = against(|mut fake| fake.send("welcome", welcome_payload("required")), |ws, cfg| greet(ws, &shared, &live, cfg, "linkoarts-host", &log));
         assert!(result.unwrap_err().starts_with("auth_required"));
         let account = shared.status().account;
         assert!(account.need_login);
@@ -2043,7 +2052,7 @@ mod tests {
         // Optional: the game plays without one.
         let (_, live) = settings("optional", "enabled=1\n");
         let shared = Shared::new();
-        let result = against(|mut fake| fake.send("welcome", welcome_payload("optional")), |ws, cfg| greet(ws, &shared, &live, cfg, &log));
+        let result = against(|mut fake| fake.send("welcome", welcome_payload("optional")), |ws, cfg| greet(ws, &shared, &live, cfg, "linkoarts-host", &log));
         assert_eq!(result, Ok(()));
         assert!(shared.status().account.need_login);
 
@@ -2056,7 +2065,7 @@ mod tests {
                 let _ = fake.recv();
                 fake.send("error", json!({ "code": "banned", "message": "читы, до 20.12" }));
             },
-            |ws, cfg| greet(ws, &shared, &live, cfg, &log),
+            |ws, cfg| greet(ws, &shared, &live, cfg, "linkoarts-host", &log),
         );
         assert!(sent_away(&result.unwrap_err()));
         assert_eq!(shared.status().account.kicked, "читы, до 20.12");
@@ -2068,7 +2077,7 @@ mod tests {
         let shared = Shared::new();
         let log: Log = Arc::new(|_| {});
         let started = Instant::now();
-        let result = against(|_fake| std::thread::sleep(Duration::from_millis(1200)), |ws, cfg| greet(ws, &shared, &live, cfg, &log));
+        let result = against(|_fake| std::thread::sleep(Duration::from_millis(1200)), |ws, cfg| greet(ws, &shared, &live, cfg, "linkoarts-host", &log));
         assert_eq!(result, Ok(()));
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(shared.status().account, account::AccountState::default());
@@ -2096,7 +2105,7 @@ mod tests {
                 assert_eq!(save["payload"]["character"]["b"], wire);
             },
             |ws, _| {
-                send_account_ask(ws, &shared, AccountAsk::Buy { id: "41".into(), item: "character_edit".into() }, &log).unwrap();
+                send_account_ask(ws, &shared, AccountAsk::Buy { id: "41".into(), item: "character_edit".into(), save: false }, &log).unwrap();
                 send_account_ask(ws, &shared, AccountAsk::SaveCharacter { id: "42".into() }, &log).unwrap();
             },
         );
@@ -2124,6 +2133,44 @@ mod tests {
         let kicked = handle(&shared, r#"{"v":1,"op":"kicked","payload":{"reason":"AFK"}}"#, &mut players, &mut ping, &log);
         assert!(sent_away(&kicked.unwrap_err()));
         assert_eq!(shared.status().account.kicked, "AFK");
+    }
+
+    #[test]
+    fn a_change_of_look_bought_to_save_is_saved_once_paid_and_the_preview_ends() {
+        let shared = Shared::new();
+        let log: Log = Arc::new(|_| {});
+        let (mut players, mut ping) = (Vec::new(), 0);
+        shared.update(|s| {
+            s.account.greet(account::Welcome::parse(&welcome_payload("required")), "k");
+            s.account.signed_in(&json!({ "name": "Linko", "profile": { "character": { "v": 1 }, "mur_tokens": 120 } }));
+            crate::preview::open(&mut s.account, None);
+            s.account.waiting.push(("7".into(), "buy".into()));
+            s.account.shop.save_after = Some("7".into());
+        });
+        assert!(shared.previewing());
+        handle(&shared, r#"{"v":1,"op":"ok","payload":{"op":"buy","item":"character_edit","mur_tokens":70}}"#, &mut players, &mut ping, &log).unwrap();
+        assert_eq!(shared.take_account_asks(), vec![AccountAsk::SaveCharacter { id: "7".into() }]);
+        shared.update(|s| {
+            s.account.waiting.push(("7".into(), "character_save".into()));
+            s.account.saving = Some(json!({ "v": 1, "w": ["2"] }));
+        });
+        handle(&shared, r#"{"v":1,"op":"ok","payload":{"op":"character_save"}}"#, &mut players, &mut ping, &log).unwrap();
+        assert!(!shared.previewing(), "saved: the preview is over");
+        let account = shared.status().account;
+        assert_eq!(account.answer, "7:character_save:ok");
+        assert_eq!(account.edit(), account::Edit::Paid, "the next change is paid for again");
+        // Not enough tokens: MurCHAT's balance is shown, and nothing is saved after.
+        shared.update(|s| {
+            crate::preview::open(&mut s.account, None);
+            s.account.waiting.push(("8".into(), "buy".into()));
+            s.account.shop.save_after = Some("8".into());
+        });
+        handle(&shared, r#"{"v":1,"op":"error","payload":{"code":"insufficient_tokens","message":"","tokens":20,"price":50}}"#, &mut players, &mut ping, &log).unwrap();
+        let account = shared.status().account;
+        assert_eq!(account.answer, "8:buy:error:insufficient_tokens");
+        assert_eq!(account.profile.unwrap().mur_tokens, Some(20));
+        assert!(shared.take_account_asks().is_empty());
+        assert!(shared.previewing(), "still previewing: the player may cancel");
     }
 
     #[test]

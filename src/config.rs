@@ -107,6 +107,13 @@ pub struct Config {
     pub token: String,
     /// LinkoArts: the server that token is for (`https://host/path` or `host:port`); empty: any.
     pub token_server: String,
+    /// LinkoArts: while a new look is previewed (`crate::preview`), a camera of the mod's looks at
+    /// the player from the front (Z / X turn it, C goes close on the face).  Off by default:
+    /// Modmee turns its own camera onto the character while its editor is open.
+    pub preview_camera: bool,
+    /// The camera type it is made with (`0`: the one Kerosene's freecam found, then
+    /// `DEFAULT_SCRIPTED_CAMERA`).
+    pub preview_cam_hash: u32,
 }
 
 impl Default for Config {
@@ -144,6 +151,8 @@ impl Default for Config {
             mur_token_server: String::new(),
             token: String::new(),
             token_server: String::new(),
+            preview_camera: false,
+            preview_cam_hash: 0,
         }
     }
 }
@@ -234,6 +243,13 @@ impl Config {
                 "mur_token_server" => cfg.mur_token_server = value.chars().take(200).collect(),
                 "token" => cfg.token = value.chars().filter(|c| !c.is_whitespace()).take(512).collect(),
                 "token_server" => cfg.token_server = value.chars().take(200).collect(),
+                "preview_camera" => {
+                    cfg.preview_camera = matches!(value.to_ascii_lowercase().as_str(), "1" | "on" | "yes" | "true")
+                }
+                "preview_cam_hash" => {
+                    let digits = value.trim_start_matches("0x").trim_start_matches("0X");
+                    cfg.preview_cam_hash = u32::from_str_radix(digits, 16).unwrap_or(0);
+                }
                 "legs_test" => {
                     if let Ok(n) = value.parse::<u8>() {
                         cfg.legs_test = n.min(2);
@@ -366,6 +382,12 @@ impl Config {
              mur_token_server={}\n\
              token={}\n\
              token_server={}\n\
+             # LinkoArts: while a new look is previewed (F10 > Сервер > Редактор\n\
+             # персонажа), 1 points a camera of the mod's at you from the front: Z / X\n\
+             # turn it, C goes close on the face.  0: Modmee's own camera only.\n\
+             preview_camera={}\n\
+             # The camera type for it (hex); 0: the one Kerosene's freecam uses.\n\
+             preview_cam_hash=0x{:08X}\n\
 ",
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
@@ -397,6 +419,8 @@ impl Config {
             c.mur_token_server,
             c.token,
             c.token_server,
+            if c.preview_camera { 1 } else { 0 },
+            c.preview_cam_hash,
         )
     }
 }
