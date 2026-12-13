@@ -10,6 +10,18 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.8: LinkoArts Online servers, passengers, world sync
+
+- **A LinkoArts Online server** greets the player (`welcome`: name, text, rules), signs in by nick and
+  password or a MurCHAT token, keeps the character, has a player menu on **Home** (character, shop,
+  players, rules, report, settings) and says which Kerosene features it locks (`welcome.locks`, read by
+  the LinkoArts edition of Kerosene). Servers of other kinds are as before.
+- **Passengers:** F at another player's car takes a free passenger seat; every game shows the
+  passenger in that car (`ps {o, s}` instead of a car of one's own).
+- **World sync:** cars' doors, sirens and damage, each player's wanted stars, police near a wanted
+  player, reloads and grenades on every screen.
+- The game's lists are read with one system call per list; the stutter fix of linkoarts.7 is in.
+
 ### The release a server sees, and the timing of each part of a pass
 
 From `linkoarts.6` the mod tells the server its LinkoArts release in `hello` (`"linkoarts": 6`, taken
