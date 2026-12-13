@@ -20,7 +20,7 @@ const LEFT_KEPT: Duration = Duration::from_secs(60);
 const MAX_SHOTS: usize = 96;
 
 /// The local player, as the fiber last saw it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Local {
     pub p: [f32; 3],
     pub h: f32,
@@ -33,6 +33,8 @@ pub struct Local {
     pub gun: Gun,
     /// The model the player's ped is (`0`: unknown).
     pub model: u64,
+    /// LinkoArts: the seat this player has in another player's car (then `vehicle` is none).
+    pub seat: Option<crate::proto::Seat>,
 }
 
 /// Another player, as their packets describe them.
@@ -50,6 +52,8 @@ pub struct Peer {
     pub gun: Gun,
     /// The model their ped is, when their mod says (`0`: draw `ped_model`).
     pub model: u64,
+    /// LinkoArts: the seat they have in another player's car, when they ride in one.
+    pub seat: Option<crate::proto::Seat>,
 }
 
 /// What the HUD says, and what `multiprobe` prints.
@@ -343,7 +347,7 @@ impl Shared {
     }
 
     pub fn local(&self) -> Option<Local> {
-        self.local.lock().ok().and_then(|l| *l)
+        self.local.lock().ok().and_then(|l| l.clone())
     }
 
     /// The world this player's own game has, as the fiber last read it.
@@ -677,6 +681,7 @@ mod tests {
             vehicle: None,
             gun: Gun::default(),
             model: 0,
+            seat: None,
         }
     }
 
@@ -810,6 +815,7 @@ mod tests {
             vehicle: None,
             gun: Gun::default(),
             model: 0,
+            seat: None,
         }));
         assert_eq!(s.local().unwrap().p, [1.0, 2.0, 3.0]);
         s.set_local(None);

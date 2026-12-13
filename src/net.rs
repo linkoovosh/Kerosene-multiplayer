@@ -645,6 +645,10 @@ fn relay(
                 if let Some(ride) = local.vehicle {
                     packet = packet.with_ride(ride);
                 }
+                // LinkoArts: a passenger in another player's car says whose and which seat.
+                if let Some(seat) = local.seat.clone() {
+                    packet = packet.with_seat(seat);
+                }
                 // What is in this player's hands, so the other side can put the
                 // same gun in the puppet's: a player carrying a rifle reads as
                 // one from across the street, not as a man with empty hands.
@@ -1106,6 +1110,7 @@ fn handle(
                     vehicle: state.v,
                     gun: state.g.unwrap_or_else(Gun::default),
                     model: state.pm,
+                    seat: state.ps.clone(),
                 },
             );
             Ok(false)

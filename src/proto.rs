@@ -324,6 +324,19 @@ pub struct Ride {
     pub h: f32,
 }
 
+/// LinkoArts: the seat a player has in another player's car: whose car (the name that player
+/// goes by in the lobby) and which seat (`0` the front passenger's, `1` and on the back ones).
+/// A passenger sends this instead of a car of their own ([`State::v`]), so the others put their
+/// copy in that car rather than drawing a second car on the same spot.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Seat {
+    /// The car's driver: the name their packets carry (`n`).
+    pub o: String,
+    /// The seat.
+    #[serde(default)]
+    pub s: i32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
     pub t: String,
@@ -353,6 +366,9 @@ pub struct State {
     /// the author's other model keys since 1.1.1 ([`u64hex`]): a number is rounded by the relay.
     #[serde(default, skip_serializing_if = "is_zero", with = "u64hex")]
     pub pm: u64,
+    /// LinkoArts: the seat this player has in another player's car, when they ride in one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ps: Option<Seat>,
 }
 
 fn is_zero(v: &u64) -> bool {
@@ -379,6 +395,12 @@ impl State {
     /// Attaches the car this player is sitting in, when it is in one.
     pub fn with_ride(mut self, ride: Ride) -> State {
         self.v = Some(ride);
+        self
+    }
+
+    /// Attaches the seat this player has in another player's car.
+    pub fn with_seat(mut self, seat: Seat) -> State {
+        self.ps = Some(seat);
         self
     }
 
@@ -617,5 +639,20 @@ mod tests {
     fn the_clock_stays_inside_a_day() {
         assert_eq!(World::at(25, 70, 0, 0).tm, [1, 10]);
         assert_eq!(World::at(-1, -1, 0, -3), World::at(23, 59, 0, 0));
+    }
+
+    #[test]
+    fn a_passenger_says_whose_car_and_which_seat() {
+        let seat = Seat { o: "zoe".into(), s: 2 };
+        let state = State::alive("adam", [1.0, 2.0, 3.0], 0.5, 200, true).with_seat(seat.clone());
+        let text = serde_json::to_string(&state).unwrap();
+        assert!(text.contains(r#""ps":{"o":"zoe","s":2}"#), "{text}");
+        let back: State = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.ps, Some(seat));
+        assert!(back.v.is_none());
+        // A mod before the seat leaves it out, and one without it reads none.
+        let old: State = serde_json::from_str(r#"{"t":"s","n":"bob","p":[0,0,0],"h":0,"hp":200,"a":true}"#).unwrap();
+        assert!(old.ps.is_none());
+        assert!(!serde_json::to_string(&old).unwrap().contains("ps"));
     }
 }

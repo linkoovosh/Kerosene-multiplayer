@@ -294,6 +294,15 @@ mod id {
     pub const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
     /// The vehicle a ped is sitting in (`0` when it is on foot).
     pub const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
+    /// LinkoArts: a seat in another player's car (Kerosene's SDK names, this build's hashes):
+    /// the car a ped is getting into and the seat it aims for, who sits in a seat, whether a
+    /// seat is free, how many passengers a car takes, and the walk-up-and-get-in task.
+    pub const GET_VEHICLE_PED_IS_ENTERING: u64 = 0x27C8_5A03_06D9_6E51;
+    pub const GET_SEAT_PED_IS_TRYING_TO_ENTER: u64 = 0x29BE_432D_90B3_7A53;
+    pub const GET_PED_IN_VEHICLE_SEAT: u64 = 0x8F49_AC99_44BF_22DD;
+    pub const IS_VEHICLE_SEAT_FREE: u64 = 0x355B_131B_1FAD_3E4E;
+    pub const GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS: u64 = 0xEA19_D1F9_563A_A0E3;
+    pub const TASK_ENTER_VEHICLE: u64 = 0xB92F_6357_3DF1_AF55;
     pub const REQUEST_MODEL: u64 = 0x9DB9_03CF_05D7_01C5;
     pub const HAS_MODEL_LOADED: u64 = 0x622A_2E49_ED7C_4747;
     // Guns: what is in a hand, where a shot goes, and who it hurts.  Each of
@@ -1400,6 +1409,101 @@ unsafe fn sit_in(hook: &Hook, ped: Entity, car: Entity, seat: i32) {
     let [a, b] = ped.cells();
     let [v, w] = car.cells();
     unsafe { call(hook, id::SET_PED_INTO_VEHICLE, &[a, b, v, w, seat as u64]) };
+}
+
+// ---- LinkoArts: riding in another player's car ------------------------------
+//
+// A player who gets into the copy of a friend's car (F, as into any car) is put in a passenger
+// seat of it, not the driver's: the copy's driver is the friend's double, and the game would
+// pull it out. The passenger then sends whose car and which seat ([`Seat`]) instead of a car of
+// their own, and every other game sits its copy of the passenger in that seat: of its own car,
+// for the driver; of its copy of the driver's car, for the others.
+
+/// How long a ped sent to a passenger seat may take to sit in it before it is put there.
+const BOARDING_WAIT: Duration = Duration::from_secs(5);
+
+/// The local player on the way to a seat of another player's car: which car, which seat, since.
+static BOARDING: Mutex<Option<(Entity, i32, Instant)>> = Mutex::new(None);
+
+/// The seat `ped` sits in in `car` (`-1` the driver's), if it sits in it.
+unsafe fn seat_of(hook: &Hook, ped: Entity, car: Entity) -> Option<i32> {
+    let [v, w] = car.cells();
+    let most = unsafe { cell(hook, id::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &[v, w]) } as u32 as i32;
+    (-1..most.clamp(0, 15)).find(|&seat| {
+        let there = unsafe { entity_of(hook, id::GET_PED_IN_VEHICLE_SEAT, &[v, w, seat as u64]) };
+        there.valid() && there == ped
+    })
+}
+
+/// Whether `seat` of `car` is free.
+unsafe fn seat_free(hook: &Hook, car: Entity, seat: i32) -> bool {
+    let [v, w] = car.cells();
+    unsafe { cell(hook, id::IS_VEHICLE_SEAT_FREE, &[v, w, seat as u64]) & 0xFF != 0 }
+}
+
+/// The first free passenger seat of `car`, `wanted` first when it is one.
+unsafe fn free_passenger_seat(hook: &Hook, car: Entity, wanted: Option<i32>) -> Option<i32> {
+    let [v, w] = car.cells();
+    let most = unsafe { cell(hook, id::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &[v, w]) } as u32 as i32;
+    let most = most.clamp(0, 15);
+    wanted
+        .filter(|&s| (0..most).contains(&s))
+        .into_iter()
+        .chain(0..most)
+        .find(|&seat| unsafe { seat_free(hook, car, seat) })
+}
+
+/// Sends `ped` to get into `seat` of `car` on its own legs (the door, the climb in).
+unsafe fn enter_seat(hook: &Hook, ped: Entity, car: Entity, seat: i32) {
+    let [a, b] = ped.cells();
+    let [v, w] = car.cells();
+    unsafe {
+        call(
+            hook,
+            id::TASK_ENTER_VEHICLE,
+            &[a, b, v, w, 10_000, seat as u64, u64::from(1.0f32.to_bits()), 1],
+        )
+    };
+}
+
+/// The local player, on foot, getting into the copy of another player's car: the driver's door
+/// is turned into a passenger seat; one not seated in time is put in it.
+unsafe fn board(hook: &Hook, ped: Entity, rides: &[Entity], now: Instant) {
+    let mut boarding = BOARDING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((car, seat, since)) = *boarding {
+        if unsafe { !exists(hook, car) } || unsafe { seat_of(hook, ped, car) }.is_some() {
+            *boarding = None;
+        } else if now.duration_since(since) > BOARDING_WAIT {
+            *boarding = None;
+            if unsafe { seat_free(hook, car, seat) } {
+                unsafe { sit_in(hook, ped, car, seat) };
+                log_line(hook, "passenger: not in the seat in time; put in it");
+            }
+        }
+        return;
+    }
+    if rides.is_empty() {
+        return;
+    }
+    let [a, b] = ped.cells();
+    let car = unsafe { entity_of(hook, id::GET_VEHICLE_PED_IS_ENTERING, &[a, b, 0]) };
+    if !car.valid() || !rides.contains(&car) {
+        return;
+    }
+    let aimed = unsafe { cell(hook, id::GET_SEAT_PED_IS_TRYING_TO_ENTER, &[a, b]) } as u32 as i32;
+    if aimed >= 0 {
+        // A passenger door already: the game does it, and the seat is sent once taken.
+        return;
+    }
+    unsafe { clear_tasks(hook, ped) };
+    match unsafe { free_passenger_seat(hook, car, None) } {
+        Some(seat) => {
+            unsafe { enter_seat(hook, ped, car, seat) };
+            *boarding = Some((car, seat, now));
+            log_line(hook, &format!("passenger: getting into another player's car, seat {seat}"));
+        }
+        None => log_line(hook, "passenger: that car has no free seat"),
+    }
 }
 
 /// The car `ped` is sitting in, if it is sitting in one.
@@ -3542,6 +3646,7 @@ fn legs_step(
                 gun: Gun::default(),
                 // (The legs test's copies are drawn with the usual model.)
                 model: 0,
+                seat: None,
             },
         ));
     }
@@ -3918,6 +4023,10 @@ unsafe fn ride_along(
 /// A remote player drawn in this world.
 struct Puppet {
     entity: Entity,
+    /// LinkoArts: the name the player goes by in the lobby (whose car a passenger names).
+    name: String,
+    /// LinkoArts: whose car this double sits in as a passenger, when it does.
+    passenger_of: Option<String>,
     p: [f32; 3],
     h: f32,
     retry: Instant,
@@ -4966,6 +5075,9 @@ unsafe fn tick(
     let mut gun = Gun::default();
     // The same player, when alive and on foot: who the legs test is laid for.
     let mut on_foot = None;
+    // LinkoArts: the car this player drives or sits in (not another player's copy): where the
+    // others' passengers in it are seated.
+    let mut own_car: Option<Entity> = None;
     if ped.valid() {
         let p = unsafe { coords(hook, ped) };
         let h = unsafe { heading(hook, ped) };
@@ -4973,7 +5085,22 @@ unsafe fn tick(
         let dead = unsafe { dead_or_dying(hook, ped) };
         // A player in a car owns that car too: it crosses over with him, and
         // the other side drives it instead of watching a ped chase it.
-        let vehicle = unsafe { ride_of(hook, ped) };
+        // LinkoArts: unless the car is the copy of another player's: then this player is
+        // their passenger, and says whose car and which seat instead.
+        let car_in = unsafe { vehicle_in(hook, ped) };
+        let owner = car_in.and_then(|car| puppets.values().find(|p| p.ride == Some(car)).map(|p| (car, p.name.clone())));
+        let (vehicle, seat) = match owner {
+            Some((car, name)) => {
+                let s = unsafe { seat_of(hook, ped, car) }.unwrap_or(0).max(0);
+                (None, Some(crate::proto::Seat { o: name, s }))
+            }
+            None => (if car_in.is_some() { unsafe { ride_of(hook, ped) } } else { None }, None),
+        };
+        own_car = if seat.is_none() { car_in } else { None };
+        if car_in.is_none() && !dead {
+            let rides: Vec<Entity> = puppets.values().filter_map(|p| p.ride).collect();
+            unsafe { board(hook, ped, &rides, now) };
+        }
         gun = unsafe { gun_of(hook, ped) };
         if vehicle.is_none() && !dead {
             on_foot = Some((p, h));
@@ -4987,6 +5114,7 @@ unsafe fn tick(
             vehicle,
             gun,
             model: unsafe { cell(hook, id::GET_ENTITY_MODEL, &ped.cells()) },
+            seat,
         }));
         // What this game has: the host sends it, the clients copy it.
         shared.set_local_world(Some(unsafe { world_of(hook, ped) }));
@@ -5069,9 +5197,17 @@ unsafe fn tick(
     }
     // Until its probe is over, the legs test's copies are the probe's.
     let probing = cfg.legs_test != 0 && legs_test.line.is_some() && legs_test.tour_from.is_none();
+    // LinkoArts: the cars a passenger may name: this player's own, and the copies of the others'.
+    let my_name = shared.status().name;
+    let cars: HashMap<String, Entity> = peers
+        .iter()
+        .filter_map(|(uid, peer)| puppets.get(uid).and_then(|p| p.ride).map(|car| (peer.name.clone(), car)))
+        .collect();
     for (uid, peer) in &peers {
         let puppet = puppets.entry(uid.clone()).or_insert(Puppet {
             entity: Entity::default(),
+            name: peer.name.clone(),
+            passenger_of: None,
             p: peer.p,
             h: peer.h,
             retry: now,
@@ -5108,7 +5244,7 @@ unsafe fn tick(
         // The look the player has: their own model, when their mod says it and this game makes
         // it; on foot only (a ped is not swapped out of a car it sits in).
         let wanted = if peer.model != 0 && peer.model != puppet.refused { peer.model } else { models.key() };
-        if puppet.entity.valid() && puppet.model != 0 && puppet.model != wanted && peer.vehicle.is_none() {
+        if puppet.entity.valid() && puppet.model != 0 && puppet.model != wanted && peer.vehicle.is_none() && peer.seat.is_none() {
             unsafe { delete(hook, puppet.entity) };
             puppet.entity = Entity::default();
             puppet.gun = 0;
@@ -5215,6 +5351,43 @@ unsafe fn tick(
                     &format!("{} carries 0x{:08X}", peer.name, peer.gun.w),
                 );
             }
+        }
+        if puppet.name != peer.name {
+            puppet.name = peer.name.clone();
+        }
+        // LinkoArts: a passenger of another player's car sits in that car here too: in this
+        // player's own car when it is theirs, in the copy of the driver's car otherwise.
+        if let Some(seat) = &peer.seat {
+            let car = if !my_name.is_empty() && seat.o == my_name { own_car } else { cars.get(&seat.o).copied() };
+            if let Some(car) = car.filter(|&car| unsafe { exists(hook, car) }) {
+                if let Some(old) = puppet.ride.take() {
+                    unsafe { delete(hook, old) };
+                    puppet.ride_model = 0;
+                }
+                if puppet.passenger_of.as_deref() != Some(seat.o.as_str()) {
+                    puppet.passenger_of = Some(seat.o.clone());
+                    puppet.seat_at = now;
+                    log_line(hook, &format!("passenger: {} rides in {}'s car", peer.name, seat.o));
+                }
+                if now >= puppet.seat_at {
+                    puppet.seat_at = now + Duration::from_millis(500);
+                    if unsafe { seat_of(hook, puppet.entity, car) }.is_none()
+                        && let Some(free) = unsafe { free_passenger_seat(hook, car, Some(seat.s)) }
+                    {
+                        unsafe { sit_in(hook, puppet.entity, car, free) };
+                    }
+                }
+                puppet.stride = None;
+                unsafe { drop_guide(hook, puppet.entity, puppet.guide.take()) };
+                continue;
+            }
+        }
+        if puppet.passenger_of.take().is_some() {
+            // Out of the other player's car: back on its feet where the packet says.
+            let [a, b] = puppet.entity.cells();
+            unsafe { call(hook, id::CLEAR_PED_TASKS_IMMEDIATELY, &[a, b, 0, 0]) };
+            puppet.glide = Glide::new(peer.p, peer.h, now);
+            log_line(hook, &format!("passenger: {} got out", peer.name));
         }
         if let Some(ride) = peer.vehicle {
             // This player is in a car: the car is what moves and the puppet

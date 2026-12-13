@@ -77,6 +77,8 @@ fn main() {
     // LinkoArts: a settings file read again every second, as the game's mod does, to see what
     // an edit of it does to a session (`--settings path`).
     let mut settings: Option<std::path::PathBuf> = None;
+    // LinkoArts: a passenger of another player's car (`--seat <driver's name>:<seat>`).
+    let mut seat: Option<kerosene_multi::proto::Seat> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -118,6 +120,11 @@ fn main() {
             "--node" => cfg.node_id = value(),
             "--hz" => cfg.sync_hz = value().parse().unwrap_or(cfg.sync_hz).clamp(1, 30),
             "--settings" => settings = Some(value().into()),
+            "--seat" => {
+                let v = value();
+                let (o, n) = v.rsplit_once(':').unwrap_or((v.as_str(), "0"));
+                seat = Some(kerosene_multi::proto::Seat { o: o.to_owned(), s: n.parse().unwrap_or(0) });
+            }
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -213,9 +220,10 @@ fn main() {
             hp: 200,
             alive: true,
             at: Instant::now(),
-            vehicle,
+            vehicle: if seat.is_some() { None } else { vehicle },
             gun: Gun::default(),
             model: 0,
+            seat: seat.clone(),
         }));
         std::thread::sleep(Duration::from_millis(50));
     });
@@ -280,6 +288,7 @@ fn main() {
                         "0x{:016X}@({:.1},{:.1},{:.1})",
                         ride.m, ride.p[0], ride.p[1], ride.p[2]
                     ))
+                    .or_else(|| peer.seat.as_ref().map(|s| format!("passenger of {} seat {}", s.o, s.s)))
                     .unwrap_or_else(|| "-".into())
             );
         }
