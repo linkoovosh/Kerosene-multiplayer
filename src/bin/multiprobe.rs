@@ -88,6 +88,9 @@ fn main() {
     let mut wanted = 0u8;
     let mut siren = false;
     let mut police = false;
+    // LinkoArts: the car stands where it first stopped and drives its lap only while the game's
+    // player sits in it, so they can walk up and get in (`--park`).
+    let mut park = false;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -137,6 +140,7 @@ fn main() {
             "--wanted" => wanted = value().parse::<u8>().unwrap_or(0).min(5),
             "--siren" => siren = true,
             "--police" => police = true,
+            "--park" => park = true,
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -200,8 +204,14 @@ fn main() {
     } else {
         Ride::default()
     };
+    // LinkoArts: where a parked bot stands and how far along its lap it has driven.
+    let mut anchor: Option<[f32; 3]> = None;
+    let mut ridden = 0.0f32;
+    let mut tick = Instant::now();
     std::thread::spawn(move || loop {
-        let t = started.elapsed().as_secs_f32();
+        let mut t = started.elapsed().as_secs_f32();
+        let step = tick.elapsed().as_secs_f32();
+        tick = Instant::now();
         if drive
             && fixed.is_none()
             && let Some((_, peer)) = fiber.peers().first()
@@ -211,7 +221,18 @@ fn main() {
         {
             println!("probe: the game's player is in 0x{:016X}, driving one", ride.m);
         }
-        let pose = match (bot, fiber.peers().first().map(|(_, peer)| peer.p)) {
+        let first = fiber.peers().first().map(|(_, peer)| (peer.p, peer.seat.is_some()));
+        if park && let Some((p, seated)) = first {
+            if anchor.is_none() {
+                anchor = Some(p);
+                println!("probe: parked {away} m from the game's player; press F at the car to get in");
+            }
+            if seated {
+                ridden += step;
+            }
+            t = ridden;
+        }
+        let pose = match (bot, first.map(|(p, _)| anchor.filter(|_| park).unwrap_or(p))) {
             (true, Some(centre)) => Some(orbit_at(centre, t, away, turn)),
             (true, None) => None,
             (false, _) => Some((
