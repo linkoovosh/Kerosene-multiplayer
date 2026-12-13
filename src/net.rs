@@ -302,6 +302,11 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                 continue;
             } else {
                 (log)(&format!("multi: {why}"));
+                // LinkoArts: a server that wants a newer release of the mod says so at once; it
+                // will say the same until the launcher updates the mod, so ask far less often.
+                if why.starts_with("mod_outdated") {
+                    backoff = backoff.max(30);
+                }
                 shared.update(|s| {
                     s.connected = false;
                     s.error = why.clone();
@@ -506,6 +511,8 @@ fn attach(
         json!({
             "version": proto::PROTOCOL,
             "build": crate::VERSION,
+            // LinkoArts: which of our releases this is, for a server that lets in only new ones.
+            "linkoarts": crate::linkoarts_release(),
             "game_id": cfg.game_id,
             "client_kind": "modded",
             "modded_client": true,

@@ -4695,7 +4695,10 @@ unsafe fn boot(module: Module) {
     HUD_KEY.store(crate::config::key_code(&cfg.hud_key), Ordering::Relaxed);
     let _ = CONFIG.set(cfg.clone());
 
-    log_line(hook, &format!("Kerosene Multi {} on {}", crate::VERSION, cfg.game_id));
+    log_line(
+        hook,
+        &format!("Kerosene Multi {} (LinkoArts release {}) on {}", crate::VERSION, crate::linkoarts_release(), cfg.game_id),
+    );
     log_line(hook, &format!("settings: lobby_code={:?} sync_hz={} model={}", cfg.lobby_code, cfg.sync_hz, cfg.ped_model));
     log_line(hook, &format!("legs: gait={} legs_test={}", cfg.gait, cfg.legs_test));
     if cfg.legs_test != 0
@@ -4832,7 +4835,13 @@ fn part_done(i: usize, last: &mut Instant) {
 fn slowest_parts() -> String {
     let mut all: Vec<(u64, &str)> = PART_WORST.iter().zip(PART_NAMES).map(|(w, n)| (w.swap(0, Ordering::Relaxed), n)).collect();
     all.sort_by(|a, b| b.0.cmp(&a.0));
-    all.iter().take(3).map(|(ns, n)| format!("{n} {:.1} ms", *ns as f64 / 1e6)).collect::<Vec<_>>().join(", ")
+    // Only parts that took a measurable time (0.1 ms or more).
+    all.iter()
+        .take(3)
+        .filter(|(ns, _)| *ns >= 100_000)
+        .map(|(ns, n)| format!("{n} {:.1} ms", *ns as f64 / 1e6))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// What the mod's own pass costs the game: how many passes a second, how long
@@ -4860,13 +4869,17 @@ impl Load {
         if over < LOAD_EVERY {
             return None;
         }
-        let line = format!(
-            "load: {:.0} passes a second, {:.2} ms each, the longest {:.1} ms; the slowest parts: {}",
+        let mut line = format!(
+            "load: {:.0} passes a second, {:.2} ms each, the longest {:.1} ms",
             self.passes as f32 / over.as_secs_f32(),
             self.total.as_secs_f32() * 1000.0 / self.passes as f32,
             self.worst.as_secs_f32() * 1000.0,
-            slowest_parts()
         );
+        let parts = slowest_parts();
+        if !parts.is_empty() {
+            line.push_str("; the slowest parts: ");
+            line.push_str(&parts);
+        }
         *self = Load::new(now);
         Some(line)
     }

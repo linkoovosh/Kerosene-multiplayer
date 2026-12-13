@@ -10,6 +10,18 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### The release a server sees, and the timing of each part of a pass
+
+From `linkoarts.6` the mod tells the server its LinkoArts release in `hello` (`"linkoarts": 6`, taken
+from the tag GitHub Actions builds it from; 0 for a local build). A LinkoArts server started with
+`--min-mod <n>` (and the server LinkoArts Launcher runs for a host, at the host's own release) turns
+an older one away with the error `mod_outdated`, shown in F10 and the status line; the mod then asks
+again only every 30 s. LinkoArts Launcher brings the mod to its newest release at every Play.
+
+The log's `load:` line, every ten seconds, names the three slowest parts of the script pass when one
+took 0.1 ms or more (`the slowest parts: street 12.0 ms, ...`): what a stutter of the mod is made of.
+The first line says the release: `Kerosene Multi 1.1.1 (LinkoArts release 6) on america`.
+
 ### Controlled from LinkoArts' interface, not Kerosene's menu
 
 In this version the mod has **no page in Kerosene's menu** (no Addons > Kerosene Multi, no public

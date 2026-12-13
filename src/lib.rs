@@ -43,6 +43,32 @@ mod game;
 /// The version the nodes see in `hello`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The tag GitHub Actions built this from (`v1.1.1-linkoarts.6`); empty for a local build.
+const BUILT_FROM: &str = match option_env!("GITHUB_REF_NAME") {
+    Some(tag) => tag,
+    None => "",
+};
+
+/// LinkoArts' release of the mod (6 for `v1.1.1-linkoarts.6`), 0 for a build from no such tag:
+/// told to the server in `hello`, which may turn away releases older than the one it asks for.
+pub fn linkoarts_release() -> u32 {
+    release_of(BUILT_FROM)
+}
+
+fn release_of(tag: &str) -> u32 {
+    tag.rsplit_once("-linkoarts.").and_then(|(_, n)| n.parse().ok()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod release_tests {
+    #[test]
+    fn the_release_comes_from_the_tag() {
+        assert_eq!(super::release_of("v1.1.1-linkoarts.6"), 6);
+        assert_eq!(super::release_of("linkoarts"), 0);
+        assert_eq!(super::release_of(""), 0);
+    }
+}
+
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(module: *mut core::ffi::c_void, reason: u32, _reserved: *mut core::ffi::c_void) -> i32 {
