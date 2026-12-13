@@ -213,6 +213,8 @@ pub struct Shared {
     /// LinkoArts: a new look is being seen before it is kept (`crate::preview`), and the look the
     /// lobby is sent meanwhile: kept in step with the status by [`Shared::update`].
     previewing: AtomicBool,
+    /// LinkoArts: where the server moved this player (`teleport`), for the fiber.
+    teleport: Mutex<Option<[f32; 3]>>,
     look_out: Mutex<(Option<serde_json::Value>, Option<crate::account::Look>)>,
 }
 
@@ -266,6 +268,7 @@ impl Shared {
             restore_outfit: Mutex::new(None),
             restore_shape: Mutex::new(None),
             previewing: AtomicBool::new(false),
+            teleport: Mutex::new(None),
             look_out: Mutex::new((None, None)),
             peers: Mutex::new(HashMap::new()),
             status: Mutex::new(Status::default()),
@@ -759,6 +762,17 @@ impl Shared {
     /// status line and names are hidden, the lobby is sent nothing of the look.
     pub fn previewing(&self) -> bool {
         self.previewing.load(Ordering::Relaxed)
+    }
+
+    /// LinkoArts: the server moves this player there (`teleport`).
+    pub fn set_teleport(&self, p: [f32; 3]) {
+        if let Ok(mut slot) = self.teleport.lock() {
+            *slot = Some(p);
+        }
+    }
+
+    pub fn take_teleport(&self) -> Option<[f32; 3]> {
+        self.teleport.lock().ok().and_then(|mut t| t.take())
     }
 
     /// The saved look the lobby is sent instead of the player's own (after «Отмена»).

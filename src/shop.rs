@@ -88,7 +88,8 @@ pub struct Shop {
 /// What saving a look costs on this server for this player.
 pub fn edit(state: &AccountState) -> Edit {
     let (Some(_), Some(profile)) = (&state.signed, &state.profile) else { return Edit::Local };
-    if state.shop.bought {
+    // Bought here, or earlier and not used yet (the server counts them).
+    if state.shop.bought || profile.character_edits > 0 {
         return Edit::Bought;
     }
     let priced = state.welcome.as_ref().and_then(|w| price(&w.shop, CHARACTER_EDIT)).is_some_and(|p| p > 0);
@@ -194,6 +195,9 @@ mod tests {
         assert_eq!(edit(&state(Some(50), true)), Edit::Paid);
         assert_eq!(edit(&state(None, true)), Edit::Free, "a server that sells nothing charges nothing");
         assert_eq!(edit(&AccountState::default()), Edit::Local);
+        let mut paid_before = state(Some(50), true);
+        paid_before.profile.as_mut().unwrap().character_edits = 1;
+        assert_eq!(edit(&paid_before), Edit::Bought, "a change bought before and not used yet");
         assert_eq!(check_buy(&state(Some(50), false), true, CHARACTER_EDIT), Err("not_needed".into()));
         assert_eq!(check_buy(&state(Some(50), true), false, CHARACTER_EDIT), Err("not_connected".into()));
         assert_eq!(check_buy(&state(Some(50), true), true, "hat"), Err("unknown_item".into()));

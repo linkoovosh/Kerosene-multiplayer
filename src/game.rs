@@ -5693,6 +5693,13 @@ unsafe fn tick(
     part_done(11, &mut part_at);
     // LinkoArts: while a new look is previewed the player stands still and the mod draws nothing.
     unsafe { dresser.preview.tick(hook, shared, cfg, ped, now) };
+    // LinkoArts: the server moved this player (an admin's `tp`).
+    if let Some(p) = shared.take_teleport()
+        && ped.valid()
+    {
+        unsafe { place(hook, ped, p) };
+        log_line(hook, "teleport: the server moved this player");
+    }
     if !shared.previewing() {
         unsafe { name_tags(hook, &peers, puppets) };
     }

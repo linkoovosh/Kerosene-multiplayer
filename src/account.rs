@@ -109,6 +109,8 @@ pub struct Profile {
     /// MurCHAT's balance; `None` without MurCHAT.
     pub mur_tokens: Option<i64>,
     pub playtime_s: u64,
+    /// Changes of look bought and not used yet (server-core's `character_edits`).
+    pub character_edits: i64,
 }
 
 impl Profile {
@@ -118,6 +120,7 @@ impl Profile {
             character: payload.get("character").filter(|c| c.is_object()).cloned(),
             mur_tokens: payload.get("mur_tokens").and_then(Value::as_i64),
             playtime_s: payload.get("playtime_s").and_then(Value::as_u64).unwrap_or(0),
+            character_edits: payload.get("character_edits").and_then(Value::as_i64).unwrap_or(0),
         }
     }
 
@@ -134,6 +137,9 @@ impl Profile {
         }
         if let Some(time) = payload.get("playtime_s").and_then(Value::as_u64) {
             self.playtime_s = time;
+        }
+        if let Some(edits) = payload.get("character_edits").and_then(Value::as_i64) {
+            self.character_edits = edits;
         }
     }
 }
@@ -171,6 +177,9 @@ pub struct AccountState {
     pub preview: crate::preview::Preview,
     /// The character last put on this player's ped, so a reconnect does not do it again.
     pub restored: Option<Value>,
+    /// What the server said with its last refusal (`error.message`: MurCHAT's reason, the price
+    /// and the balance), for F10.
+    pub answer_message: String,
     /// What came of the last shop or save order: `buy:ok`, `buy:error:insufficient_tokens`,
     /// `character_save:ok`…, with the order's id first (`<id>:buy:ok`) so F10 knows it is new.
     pub answer: String,
@@ -278,6 +287,7 @@ impl AccountState {
     /// [`AccountState::refused`] with the error's payload (MurCHAT's balance, for the shop).
     pub fn refused_with(&mut self, code: &str, payload: &Value) {
         crate::shop::refused(self, payload);
+        self.answer_message = cut(payload.get("message").and_then(Value::as_str).unwrap_or_default(), 200);
         let Some(op) = self.waiting.first().map(|(_, op)| op.clone()) else { return };
         if op == "character_save" {
             self.saving = None;
@@ -538,6 +548,7 @@ pub fn status_text(state: &AccountState) -> String {
     }
     line(&mut text, "preview", if state.preview.active { "1" } else { "0" });
     line(&mut text, "shop_answer", &state.answer);
+    line(&mut text, "shop_message", &state.answer_message);
     line(&mut text, "kicked", &state.kicked);
     if let Some(w) = w {
         for rule in &w.rules {
@@ -706,7 +717,7 @@ mod tests {
         let mut s = AccountState::default();
         s.greet(welcome("required", Some(50)), "k");
         s.signed = Some(Signed { account: 17, name: "Linko".into(), role: "player".into(), new: false });
-        s.profile = Some(Profile { money: 300, character: Some(json!({})), mur_tokens: Some(120), playtime_s: 0 });
+        s.profile = Some(Profile { money: 300, character: Some(json!({})), mur_tokens: Some(120), playtime_s: 0, character_edits: 0 });
         let text = status_text(&s);
         for want in [
             "[account]\nserver=LinkoArts\n",

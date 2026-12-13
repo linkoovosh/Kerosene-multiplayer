@@ -1055,8 +1055,10 @@ fn handle(
 ) -> Result<bool, String> {
     let message = Message::parse(text)?;
     if let Some((code, why)) = message.error() {
-        // LinkoArts: an order of F10's refused (no tokens, MurCHAT away…): the session goes on.
-        if account::is_answer(code) {
+        // LinkoArts: an order of F10's refused (no tokens, MurCHAT away…): the session goes on.  A
+        // LinkoArts server ends a session only by `kicked` or by closing it: none of its errors
+        // does (server-core, 13.12).
+        if account::is_answer(code) || shared.status().account.welcome.is_some() {
             (log)(&format!("multi: the server refused: {code} {why}"));
             let code = code.to_string();
             shared.update(|s| s.account.refused_with(&code, &message.payload));
@@ -1217,6 +1219,16 @@ fn handle(
             let restore = shared.update_with(|s| s.account.signed_in(&message.payload));
             if let Some(character) = restore.flatten() {
                 restore_character(shared, &character, log);
+            }
+            Ok(false)
+        }
+        // LinkoArts: an admin's `tp`.
+        "teleport" => {
+            if let Some(p) = message.payload.get("p").and_then(|p| serde_json::from_value::<[f32; 3]>(p.clone()).ok())
+                && p.iter().all(|v| v.is_finite())
+            {
+                (log)("multi: the server moves this player");
+                shared.set_teleport(p);
             }
             Ok(false)
         }
@@ -1760,6 +1772,14 @@ mod tests {
             &log,
         );
         assert_eq!(err.unwrap_err(), "lobby_full: plein");
+        // A LinkoArts server ends a session only by `kicked`: its errors are logged, no more.
+        shared.update(|s| s.account.greet(account::Welcome::parse(&json!({ "server": "S" })), "k"));
+        let other = r#"{"v":1,"op":"error","payload":{"code":"bad_report","message":"?"}}"#;
+        assert_eq!(handle(&shared, other, &mut players, &mut ping, &log), Ok(false));
+        // An admin's `tp` moves this player.
+        handle(&shared, r#"{"v":1,"op":"teleport","payload":{"p":[1.0,2.0,3.0]}}"#, &mut players, &mut ping, &log).unwrap();
+        assert_eq!(shared.take_teleport(), Some([1.0, 2.0, 3.0]));
+        assert!(handle(&shared, r#"{"v":1,"op":"kicked","payload":{"reason":"x"}}"#, &mut players, &mut ping, &log).is_err());
     }
 
     #[test]
