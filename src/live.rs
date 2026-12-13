@@ -75,6 +75,12 @@ impl Live {
             let Ok(text) = std::fs::read_to_string(&self.settings) else {
                 return false;
             };
+            // LinkoArts: F10 and the launcher write the file in place, so a read
+            // can land between its truncation and its text.  An empty file is
+            // that moment, not new settings (it would switch the mod off and on).
+            if text.trim().is_empty() {
+                return false;
+            }
             if *last == text {
                 return false;
             }
@@ -304,6 +310,20 @@ mod tests {
         assert!(live.reload());
         assert!(!live.config().enabled);
         assert_ne!(live.version(), version);
+    }
+
+    #[test]
+    fn a_file_caught_empty_mid_write_is_not_new_settings() {
+        let dir = temp("empty");
+        let settings = dir.join("settings.ini");
+        std::fs::write(&settings, "enabled=1\nlobby_code=ABC234\n").unwrap();
+        let live = Live::new(settings.clone(), dir.join("status.ini"), Config::default());
+        assert!(live.reload());
+        let version = live.version();
+        std::fs::write(&settings, "").unwrap();
+        assert!(!live.reload());
+        assert_eq!(live.version(), version);
+        assert!(live.config().enabled);
     }
 
     #[test]

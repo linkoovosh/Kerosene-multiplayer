@@ -74,6 +74,9 @@ fn main() {
     let mut away = 3.0f32;
     // Metres per second along the lap; the default is the old angular speed.
     let mut speed = 0.0f32;
+    // LinkoArts: a settings file read again every second, as the game's mod does, to see what
+    // an edit of it does to a session (`--settings path`).
+    let mut settings: Option<std::path::PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -114,6 +117,7 @@ fn main() {
             "--nodes" => cfg.nodes_url = value(),
             "--node" => cfg.node_id = value(),
             "--hz" => cfg.sync_hz = value().parse().unwrap_or(cfg.sync_hz).clamp(1, 30),
+            "--settings" => settings = Some(value().into()),
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -220,7 +224,23 @@ fn main() {
     let netted = Arc::clone(&shared);
     // No files: the probe keeps the settings it was started with (the mod's own
     // ones belong to the game, not to this process).
-    let live = Arc::new(Live::new(std::path::PathBuf::new(), std::path::PathBuf::new(), cfg.clone()));
+    let live = Arc::new(match &settings {
+        Some(path) => {
+            let status = path.with_file_name("status.ini");
+            Live::new(path.clone(), status, cfg.clone())
+        }
+        None => Live::new(std::path::PathBuf::new(), std::path::PathBuf::new(), cfg.clone()),
+    });
+    if settings.is_some() {
+        live.reload();
+        let watched = Arc::clone(&live);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(1000));
+            if watched.reload() {
+                println!("probe: settings.ini changed (version {})", watched.version());
+            }
+        });
+    }
     std::thread::spawn(move || net::run(netted, live, log));
 
     let deadline = Instant::now() + Duration::from_secs(seconds);

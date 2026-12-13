@@ -55,6 +55,63 @@ struct Want {
     rejoin: bool,
     /// Stop dialling until the page says otherwise.
     idle: bool,
+    /// LinkoArts: the lobby this game made, to go back to after a drop (its
+    /// code or room), with the settings' [`lobby_key`] it was made under.
+    /// Without it a dropped host made a new lobby at every reconnect and lost
+    /// everyone in the old one.  Any order from F10, or a lobby setting
+    /// changed in the file, lets it go.
+    made: Option<(Target, String)>,
+}
+
+/// LinkoArts: the settings a session is dialled with.  A change of any other
+/// (the status line, the names, the rate, what is taken at the next start)
+/// leaves the session as it is: F10 writes those into the same file, and every
+/// click on them used to drop the player out of the lobby for a moment.
+pub(crate) fn dial_key(cfg: &Config) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        cfg.enabled,
+        cfg.nodes_url,
+        cfg.game_id,
+        cfg.node_id,
+        cfg.max_players,
+        cfg.name,
+        cfg.lobby_code,
+        cfg.lobby_public,
+        cfg.lobby_room,
+        cfg.lobby_node,
+    )
+}
+
+/// [`dial_key`] without the name: a new name goes back to the same lobby.
+fn lobby_key(cfg: &Config) -> String {
+    dial_key(&Config { name: String::new(), ..cfg.clone() })
+}
+
+/// The lobbies a target makes rather than joins.
+fn creates(target: &Target, cfg: &Config) -> bool {
+    matches!(target, Target::Create { .. })
+        || (matches!(target, Target::Auto) && cfg.lobby_room.is_empty() && cfg.lobby_code.is_empty())
+}
+
+/// A target for the log.
+fn describe(target: &Target) -> String {
+    match target {
+        Target::JoinCode(code) => format!("code {code}"),
+        Target::JoinRoom { id, .. } => format!("public lobby {id}"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// What goes back to a lobby just made: its code, else its room.
+fn back_to(joined: &Joined) -> Option<Target> {
+    if !joined.code.is_empty() {
+        Some(Target::JoinCode(joined.code.clone()))
+    } else if !joined.room.is_empty() {
+        Some(Target::JoinRoom { id: joined.room.clone(), node: joined.node_id.clone() })
+    } else {
+        None
+    }
 }
 
 impl Want {
@@ -72,6 +129,9 @@ impl Want {
     /// One menu action.  Every change of lobby drops the session by bumping
     /// the shared epoch; the relay loop is what notices.
     fn apply(&mut self, command: Command, shared: &Shared, live: &Live, log: &Log) {
+        if command != Command::Refresh {
+            self.made = None;
+        }
         match command {
             Command::Enabled(on) => {
                 // LinkoArts: switching off forgets the lobby asked for; on
@@ -220,7 +280,17 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
         }
         shared.update(|s| s.enabled = true);
         let started = Instant::now();
-        let target = want.target.clone().unwrap_or_default();
+        let mut target = want.target.clone().unwrap_or_default();
+        // LinkoArts: a lobby this game made goes on being the one dialled, as
+        // long as nothing asked for another.
+        if let Some((again, key)) = want.made.clone() {
+            if creates(&target, &cfg) && key == lobby_key(&live.config()) {
+                (log)(&format!("multi: back to the lobby this game made ({})", describe(&again)));
+                target = again;
+            } else {
+                want.made = None;
+            }
+        }
         let epoch = shared.epoch();
         if let Err(why) = session(&shared, &cfg, &target, &mut want, &live, &log, epoch) {
             if why == CHANGED {
@@ -242,6 +312,12 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                 shared.clear_peers();
                 shared.set_world(None);
                 shared.clear_remotes();
+                // LinkoArts: the lobby this game made closed while we were out
+                // (nobody stayed in it): the next round makes a new one.
+                if want.made.is_some() && lobbies_gone(&why) {
+                    (log)("multi: the lobby this game made is closed; making a new one");
+                    want.made = None;
+                }
                 // A rename keeps its lobby or stops: it never creates one in
                 // its place, which is what the player asked not to happen.
                 if want.rejoin && lobbies_gone(&why) {
@@ -343,6 +419,7 @@ fn session(
 ) -> Result<(), String> {
     let nodes = fetch_nodes(&cfg.nodes_url)?;
     let version = live.version();
+    let key = dial_key(&live.config());
     let mut order = pick_all(&nodes, cfg)?;
     // A public lobby lives on the node the list named: try that one first.
     // LinkoArts: one kept in `settings.ini` as well (`lobby_node`).
@@ -354,8 +431,7 @@ fn session(
     if !home.is_empty() {
         order.sort_by_key(|n| u8::from(n.id != home));
     }
-    let creates = matches!(target, Target::Create { .. })
-        || (matches!(target, Target::Auto) && cfg.lobby_room.is_empty() && cfg.lobby_code.is_empty());
+    let creates = creates(target, cfg);
     let code = match target {
         Target::JoinCode(code) => Some(code.clone()),
         Target::Auto if cfg.lobby_room.is_empty() => Some(cfg.lobby_code.clone()).filter(|c| !c.is_empty()),
@@ -366,7 +442,10 @@ fn session(
         match attach(shared, cfg, log, node, target, epoch) {
             Ok(mut joined) => {
                 want.rejoin = false;
-                return relay(shared, cfg, live, log, &mut joined, version, epoch);
+                if creates && let Some(again) = back_to(&joined) {
+                    want.made = Some((again, lobby_key(&live.config())));
+                }
+                return relay(shared, cfg, live, log, &mut joined, version, &key, epoch);
             }
             Err(why) => {
                 (log)(&format!("multi: {why}"));
@@ -472,6 +551,7 @@ fn attach(
 }
 
 /// Our state out, theirs in, until the socket dies or the settings change.
+#[allow(clippy::too_many_arguments)]
 fn relay(
     shared: &Shared,
     cfg: &Config,
@@ -479,8 +559,10 @@ fn relay(
     log: &Log,
     joined: &mut Joined,
     version: u64,
+    key: &str,
     epoch: u64,
 ) -> Result<(), String> {
+    let mut version = version;
     let Joined { ws, lobby, code, players, me, role, room, node_id, name } = joined;
     shared.set_promoted(false);
     let (lobby_id, code, me, role) = (lobby.as_str(), code.as_str(), me.as_str(), role.as_str());
@@ -505,8 +587,8 @@ fn relay(
         s.since = Some(Instant::now());
     });
 
-    let period = Duration::from_millis(1000 / cfg.sync_hz.clamp(1, 30) as u64);
-    let ent_period = Duration::from_millis(1000 / cfg.ent_hz.clamp(1, 10) as u64);
+    let mut period = Duration::from_millis(1000 / cfg.sync_hz.clamp(1, 30) as u64);
+    let mut ent_period = Duration::from_millis(1000 / cfg.ent_hz.clamp(1, 10) as u64);
     let mut next_state = Instant::now();
     let mut next_entities = Instant::now();
     let mut next_ping = Instant::now();
@@ -522,8 +604,25 @@ fn relay(
     let mut face_sent = 0u64;
     let mut next_face = Instant::now();
     loop {
-        if live.version() != version || shared.epoch() != epoch {
+        if shared.epoch() != epoch {
+            (log)("multi: an order from F10; leaving this lobby for the one asked");
             return Err(CHANGED.to_string());
+        }
+        // LinkoArts: the file changed.  Only a setting the session was dialled
+        // with drops it; the rest (names, status line, rates) is taken in place.
+        if live.version() != version {
+            version = live.version();
+            let now = live.config();
+            if dial_key(&now) != key {
+                (log)("multi: the lobby settings changed in settings.ini; dialling again with them");
+                return Err(CHANGED.to_string());
+            }
+            let (sync_hz, ent_hz) = (now.sync_hz.clamp(1, 30), now.ent_hz.clamp(1, 10));
+            period = Duration::from_millis(1000 / sync_hz as u64);
+            ent_period = Duration::from_millis(1000 / ent_hz as u64);
+            (log)(&format!(
+                "multi: settings.ini changed; still in the lobby (positions {sync_hz}/s, street {ent_hz}/s)"
+            ));
         }
         let now = Instant::now();
         if now >= next_state {
@@ -1099,6 +1198,53 @@ mod tests {
         let live = Live::new(std::path::PathBuf::new(), std::path::PathBuf::new(), cfg);
         let log: Log = Arc::new(|_| {});
         (shared, live, log)
+    }
+
+    #[test]
+    fn only_the_lobby_settings_drop_a_session() {
+        let base = Config { enabled: true, lobby_code: "ABC234".into(), ..Config::default() };
+        let key = dial_key(&base);
+        // What F10 changes while playing is taken in place.
+        for other in [
+            Config { hud: !base.hud, ..base.clone() },
+            Config { names: !base.names, ..base.clone() },
+            Config { sync_hz: 30, ..base.clone() },
+            Config { ent_hz: 10, ..base.clone() },
+            Config { entities: !base.entities, ..base.clone() },
+            Config { pvp: !base.pvp, ..base.clone() },
+        ] {
+            assert_eq!(dial_key(&other), key);
+        }
+        // What the session was dialled with is not.
+        for other in [
+            Config { enabled: false, ..base.clone() },
+            Config { lobby_code: "XYZ987".into(), ..base.clone() },
+            Config { lobby_room: "public::x".into(), ..base.clone() },
+            Config { name: "moi".into(), ..base.clone() },
+            Config { nodes_url: "https://x/nodes.json".into(), ..base.clone() },
+        ] {
+            assert_ne!(dial_key(&other), key);
+        }
+    }
+
+    #[test]
+    fn a_lobby_made_here_is_gone_back_to_until_an_order_comes() {
+        let none = Config::default();
+        let code = Config { lobby_code: "ABC234".into(), ..Config::default() };
+        assert!(creates(&Target::Create { public: false }, &code));
+        assert!(creates(&Target::Auto, &none));
+        assert!(!creates(&Target::Auto, &code));
+        assert!(!creates(&Target::JoinCode("ABC234".into()), &none));
+
+        let (shared, live, log) = want_for(Config { enabled: true, ..Config::default() });
+        let mut want = Want {
+            made: Some((Target::JoinCode("ABC234".into()), lobby_key(&live.config()))),
+            ..Want::default()
+        };
+        want.apply(Command::Refresh, &shared, &live, &log);
+        assert!(want.made.is_some(), "the list asked for is not an order to leave");
+        want.apply(Command::Create { public: false }, &shared, &live, &log);
+        assert!(want.made.is_none());
     }
 
     #[test]
