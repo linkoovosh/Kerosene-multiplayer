@@ -378,21 +378,42 @@ pub fn is_answer(code: &str) -> bool {
     ANSWERS.contains(&code)
 }
 
+/// The sign-in keys of `settings.ini`: each token with the server it is for (empty: any).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Tokens<'a> {
+    pub mur_token: &'a str,
+    pub mur_token_server: &'a str,
+    pub token: &'a str,
+    pub token_server: &'a str,
+}
+
+impl<'a> Tokens<'a> {
+    pub fn of(cfg: &'a crate::config::Config) -> Tokens<'a> {
+        Tokens {
+            mur_token: &cfg.mur_token,
+            mur_token_server: &cfg.mur_token_server,
+            token: &cfg.token,
+            token_server: &cfg.token_server,
+        }
+    }
+}
+
 /// The sign-ins to try, in order: MurCHAT's one-time token first (the launcher wrote it for
 /// this start), then the 30-day token a sign-in gave.  Nothing for a server without accounts.
 ///
-/// `mur_token_server`, when the launcher wrote one, names the server the MurCHAT token is for
-/// (a host, or a whole address): any other server is not given it.
-pub fn logins(accounts: Accounts, mur_token: &str, mur_token_server: &str, token: &str, nodes_url: &str) -> Vec<(Kind, Value)> {
+/// Each token goes only to the server it is for (`mur_token_server`, `token_server`, written by
+/// LinkoArts Launcher; see [`token_is_for`]): a host's own server is not given the official
+/// one's tokens.
+pub fn logins(accounts: Accounts, tokens: Tokens, nodes_url: &str) -> Vec<(Kind, Value)> {
     if accounts == Accounts::Off {
         return Vec::new();
     }
     let mut out = Vec::new();
-    if !mur_token.is_empty() && token_is_for(mur_token_server, nodes_url) {
-        out.push((Kind::Mur, json!({ "mur_token": mur_token })));
+    if !tokens.mur_token.is_empty() && token_is_for(tokens.mur_token_server, nodes_url) {
+        out.push((Kind::Mur, json!({ "mur_token": tokens.mur_token })));
     }
-    if !token.is_empty() {
-        out.push((Kind::Token, json!({ "token": token })));
+    if !tokens.token.is_empty() && token_is_for(tokens.token_server, nodes_url) {
+        out.push((Kind::Token, json!({ "token": tokens.token })));
     }
     out
 }
@@ -404,13 +425,42 @@ pub enum Kind {
     Token,
 }
 
-/// Whether the server at `nodes_url` is the one `server` names (empty: any).
+/// The official server, as `mur_token_server=official` names it (LinkoArts Launcher).
+pub const OFFICIAL: &str = "https://linkoarst-murchat.ru/linkoarts/online";
+
+/// Whether the server at `nodes_url` is the one `server` names (empty: any).  `server` is
+/// `official`, a server's address as `servers.ini` has it (`https://host/path` or `host:port`),
+/// or a bare host (any server on it).
 pub fn token_is_for(server: &str, nodes_url: &str) -> bool {
     let server = server.trim();
     if server.is_empty() {
         return true;
     }
-    host_of(server).eq_ignore_ascii_case(&host_of(nodes_url))
+    let server = if server.eq_ignore_ascii_case("official") { OFFICIAL } else { server };
+    let (want, have) = (base_of(server), base_of(nodes_url));
+    if want.eq_ignore_ascii_case(&have) {
+        return true;
+    }
+    // A bare host: any server there.
+    !want.contains(['/', ':']) && host_of(&have).split(':').next().is_some_and(|h| h.eq_ignore_ascii_case(&want))
+}
+
+/// A server's address as LinkoArts Launcher writes it (`https://host/path` or `host:port`), from
+/// the node list's URL: what the mod writes as `token_server=` beside the token a server gave.
+pub fn server_address(nodes_url: &str) -> String {
+    let base = base_of(nodes_url);
+    if nodes_url.trim().to_ascii_lowercase().starts_with("https://") {
+        format!("https://{base}")
+    } else {
+        base
+    }
+}
+
+/// An address without its scheme, its `/nodes.json` and its last `/`.
+fn base_of(address: &str) -> String {
+    let rest = address.trim().split_once("://").map_or(address.trim(), |(_, r)| r);
+    let rest = rest.strip_suffix("/nodes.json").unwrap_or(rest);
+    rest.trim_end_matches('/').to_string()
 }
 
 /// `host:port` of an address, with or without its scheme and path.
@@ -599,19 +649,33 @@ mod tests {
         assert!(s.welcome_pending);
     }
 
+    fn tokens<'a>(mur: &'a str, mur_server: &'a str, token: &'a str, token_server: &'a str) -> Tokens<'a> {
+        Tokens { mur_token: mur, mur_token_server: mur_server, token, token_server }
+    }
+
     #[test]
     fn the_sign_ins_are_tried_mur_token_first() {
         let url = "https://linkoarst-murchat.ru/linkoarts/online/nodes.json";
-        assert!(logins(Accounts::Off, "m", "", "t", url).is_empty());
-        let both = logins(Accounts::Required, "m", "", "t", url);
+        let home = "http://95.1.2.3:7790/nodes.json";
+        assert!(logins(Accounts::Off, tokens("m", "", "t", ""), url).is_empty());
+        let both = logins(Accounts::Required, tokens("m", "", "t", ""), url);
         assert_eq!(both.len(), 2);
         assert_eq!(both[0], (Kind::Mur, json!({ "mur_token": "m" })));
         assert_eq!(both[1], (Kind::Token, json!({ "token": "t" })));
-        // The MurCHAT token is for one server: another one is not given it.
-        let other = logins(Accounts::Optional, "m", "linkoarst-murchat.ru", "t", "http://95.1.2.3:7790/nodes.json");
-        assert_eq!(other, vec![(Kind::Token, json!({ "token": "t" }))]);
-        assert_eq!(logins(Accounts::Optional, "m", "https://linkoarst-murchat.ru/x", "", url).len(), 1);
-        assert!(logins(Accounts::Required, "", "", "", url).is_empty());
+        // Each token is for one server: another one is not given it.
+        let official = tokens("m", "official", "t", "https://linkoarst-murchat.ru/linkoarts/online");
+        assert_eq!(logins(Accounts::Optional, official, url).len(), 2);
+        assert!(logins(Accounts::Optional, official, home).is_empty());
+        let at_home = tokens("m", "official", "t", "95.1.2.3:7790");
+        assert_eq!(logins(Accounts::Optional, at_home, home), vec![(Kind::Token, json!({ "token": "t" }))]);
+        assert_eq!(logins(Accounts::Optional, at_home, url), vec![(Kind::Mur, json!({ "mur_token": "m" }))]);
+        // A bare host: any server on it.
+        assert_eq!(logins(Accounts::Optional, tokens("m", "linkoarst-murchat.ru", "", ""), url).len(), 1);
+        assert!(logins(Accounts::Optional, tokens("m", "https://linkoarst-murchat.ru/other", "", ""), url).is_empty());
+        assert!(logins(Accounts::Required, tokens("", "", "", ""), url).is_empty());
+        assert_eq!(server_address(url), "https://linkoarst-murchat.ru/linkoarts/online");
+        assert_eq!(server_address(home), "95.1.2.3:7790");
+        assert!(token_is_for(&server_address(home), home));
     }
 
     #[test]

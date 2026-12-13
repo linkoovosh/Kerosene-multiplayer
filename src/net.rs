@@ -1304,14 +1304,14 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, log: &Log) -> 
     }
     // The file as it is now: the launcher may have written a new token since the dial.
     let now = live.config();
-    let tries = account::logins(accounts, &now.mur_token, &now.mur_token_server, &now.token, &cfg.nodes_url);
+    let tries = account::logins(accounts, account::Tokens::of(&now), &cfg.nodes_url);
     let mut failed = ("no_token".to_string(), String::new());
     for (kind, payload) in tries {
         ws.send_text(&proto::envelope("login", payload))?;
         match wait_auth(ws, LOGIN_WAIT)? {
             Ok(ok) => {
                 (log)(&format!("multi: signed in{}", if ok.payload.get("new").and_then(Value::as_bool) == Some(true) { " (a new account)" } else { "" }));
-                keep_tokens(live, kind, &ok.text("token"));
+                keep_tokens(live, kind, &ok.text("token"), &cfg.nodes_url);
                 let restore = shared.update_with(|s| s.account.signed_in(&ok.payload));
                 if let Some(character) = restore.flatten() {
                     restore_character(shared, &character, log);
@@ -1393,13 +1393,16 @@ fn wait_auth(ws: &mut Ws, within: Duration) -> Result<Result<Message, (String, S
 }
 
 /// A sign-in that worked: the server's 30-day token kept, MurCHAT's one-time one let go.
-fn keep_tokens(live: &Live, kind: Kind, token: &str) {
+fn keep_tokens(live: &Live, kind: Kind, token: &str, nodes_url: &str) {
     let mut cfg = live.config();
     if kind == Kind::Mur {
         cfg.mur_token.clear();
+        cfg.mur_token_server.clear();
     }
     if !token.is_empty() {
         cfg.token = token.chars().filter(|c| !c.is_whitespace()).take(512).collect();
+        // The token is this server's: another one is not given it.
+        cfg.token_server = account::server_address(nodes_url);
     }
     live.save(&cfg);
 }
@@ -1408,8 +1411,14 @@ fn keep_tokens(live: &Live, kind: Kind, token: &str) {
 fn forget_token(live: &Live, kind: Kind) {
     let mut cfg = live.config();
     match kind {
-        Kind::Mur => cfg.mur_token.clear(),
-        Kind::Token => cfg.token.clear(),
+        Kind::Mur => {
+            cfg.mur_token.clear();
+            cfg.mur_token_server.clear();
+        }
+        Kind::Token => {
+            cfg.token.clear();
+            cfg.token_server.clear();
+        }
     }
     live.save(&cfg);
 }
@@ -1992,6 +2001,7 @@ mod tests {
         // The one-time token is spent; the 30-day one is kept for the next sign-in.
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("\nmur_token=\n") && text.contains("\ntoken=thirty-days\n"), "{text}");
+        assert!(text.contains("\ntoken_server=127.0.0.1:"), "the token is kept for this server: {text}");
     }
 
     #[test]

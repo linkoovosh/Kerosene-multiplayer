@@ -105,6 +105,8 @@ pub struct Config {
     pub mur_token_server: String,
     /// LinkoArts: the 30-day token a sign-in gave (`auth_ok.token`), for the next ones.
     pub token: String,
+    /// LinkoArts: the server that token is for (`https://host/path` or `host:port`); empty: any.
+    pub token_server: String,
 }
 
 impl Default for Config {
@@ -141,6 +143,7 @@ impl Default for Config {
             mur_token: String::new(),
             mur_token_server: String::new(),
             token: String::new(),
+            token_server: String::new(),
         }
     }
 }
@@ -230,6 +233,7 @@ impl Config {
                 "mur_token" => cfg.mur_token = value.chars().filter(|c| !c.is_whitespace()).take(512).collect(),
                 "mur_token_server" => cfg.mur_token_server = value.chars().take(200).collect(),
                 "token" => cfg.token = value.chars().filter(|c| !c.is_whitespace()).take(512).collect(),
+                "token_server" => cfg.token_server = value.chars().take(200).collect(),
                 "legs_test" => {
                     if let Ok(n) = value.parse::<u8>() {
                         cfg.legs_test = n.min(2);
@@ -361,6 +365,7 @@ impl Config {
              mur_token={}\n\
              mur_token_server={}\n\
              token={}\n\
+             token_server={}\n\
 ",
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
@@ -391,6 +396,7 @@ impl Config {
             c.mur_token,
             c.mur_token_server,
             c.token,
+            c.token_server,
         )
     }
 }
@@ -599,7 +605,8 @@ mod tests {
 
     #[test]
     fn a_save_keeps_the_sign_in_the_launcher_wrote() {
-        let cfg = Config::parse("enabled=1\nmur_token = abc.def\nmur_token_server=linkoarst-murchat.ru\ntoken=t-30\n");
+        let cfg = Config::parse("enabled=1\nmur_token = abc.def\nmur_token_server=linkoarst-murchat.ru\ntoken=t-30\ntoken_server=95.1.2.3:7790\n");
+        assert_eq!(cfg.token_server, "95.1.2.3:7790");
         assert_eq!((cfg.mur_token.as_str(), cfg.mur_token_server.as_str(), cfg.token.as_str()), ("abc.def", "linkoarst-murchat.ru", "t-30"));
         assert_eq!(Config::parse(&cfg.to_text()), cfg);
     }
