@@ -5778,9 +5778,22 @@ unsafe fn tick(
         unsafe { fight.get_or_insert_with(Fight::default).tick(hook, shared, cfg, ped, puppets, &peers, now) };
     }
     part_done(11, &mut part_at);
-    unsafe { name_tags(hook, &peers, puppets) };
+    // LinkoArts: while a new look is previewed the player stands still and the mod draws nothing.
+    unsafe { dresser.preview.tick(hook, shared, cfg, ped, now) };
+    // LinkoArts: the server moved this player (an admin's `tp`).
+    if let Some(p) = shared.take_teleport()
+        && ped.valid()
+    {
+        unsafe { place(hook, ped, p) };
+        log_line(hook, "teleport: the server moved this player");
+    }
+    if !shared.previewing() {
+        unsafe { name_tags(hook, &peers, puppets) };
+    }
     part_done(12, &mut part_at);
-    unsafe { hud(hook, shared) };
+    if !shared.previewing() {
+        unsafe { hud(hook, shared) };
+    }
     part_done(13, &mut part_at);
     if cfg.outfit_sync {
         unsafe { dresser.tick(hook, shared, ped, puppets, &peers, now) };
@@ -6078,6 +6091,23 @@ impl Shaper {
                     log_line(hook, &format!("shape: our body has {} controls, size {:?}", shape.controls.len(), shape.size.map(|s| 1.0 + s)));
                 }
                 shared.set_local_shape(shape);
+                // LinkoArts: the body of the character saved on the server (`crate::account`).
+                if let Some(saved) = shared.take_restore_shape() {
+                    if let Some(size) = saved.size {
+                        unsafe { size_set(me, size) };
+                    }
+                    let mut wrote = 0;
+                    if store != 0 {
+                        let have: HashMap<u32, f32> = unsafe { body_controls(store) }.into_iter().collect();
+                        for (id, want) in &saved.controls {
+                            if have.contains_key(id) {
+                                unsafe { (fns.set_param)(store, *id, *want) };
+                                wrote += 1;
+                            }
+                        }
+                    }
+                    log_line(hook, &format!("shape: the saved character's body put on ({wrote} of {} controls)", saved.controls.len()));
+                }
             }
         }
         self.copies.retain(|uid, _| peers.iter().any(|(u, _)| u == uid));
@@ -7175,7 +7205,16 @@ struct Dresser {
     job: Option<DressJob>,
     /// The bodies' shapes, alongside the clothes.
     shaper: Shaper,
+    /// LinkoArts: a new look seen before it is kept (`crate::preview`, `preview_cam`).
+    preview: preview_cam::PreviewCam,
 }
+
+/// LinkoArts: the preview of a new look: the player held still, and a camera at the front.
+mod preview_cam;
+
+/// LinkoArts: the key the local player is kept under among the dressed copies, when the
+/// character saved on the server is put on them.
+const SELF_COPY: &str = "\u{0}self";
 
 /// A body made this long ago takes clothes; a dressing gives up after this long; a copy is read
 /// back this long after it was dressed, and dressed again while items are missing, this many times.
@@ -7217,7 +7256,7 @@ impl Dresser {
                 }
             }
         }
-        self.copies.retain(|uid, _| peers.iter().any(|(u, _)| u == uid));
+        self.copies.retain(|uid, _| uid == SELF_COPY || peers.iter().any(|(u, _)| u == uid));
         // The dressing under way.
         if let Some(job) = self.job.take() {
             let entry = self.copies.entry(job.uid.clone()).or_default();
@@ -7264,6 +7303,9 @@ impl Dresser {
                 log_line(hook, &format!("outfit: {miss} of {} items missing on {uid}'s copy: dressing it again", entry.wanted.len()));
             } else {
                 log_line(hook, &format!("outfit: {uid}'s copy dressed ({} of {} items)", entry.wanted.len() - miss, entry.wanted.len()));
+                if uid == SELF_COPY {
+                    shared.restored_outfit(entry.fold);
+                }
             }
             return;
         }
@@ -7271,23 +7313,32 @@ impl Dresser {
         if matches!(self.request, Some(None)) {
             return;
         }
-        for (uid, peer) in peers {
-            let Some(puppet) = puppets.get(uid) else { continue };
+        // LinkoArts: the character saved on a LinkoArts server goes on this player first
+        // (`crate::account`), then each copy gets its player's clothes.
+        let mine = shared.restore_outfit().filter(|keys| me.valid() && !keys.is_empty()).map(|keys| (SELF_COPY.to_string(), me, keys));
+        let theirs = peers.iter().filter_map(|(uid, peer)| {
+            let puppet = puppets.get(uid)?;
             if !puppet.entity.valid() || puppet.ride.is_some() {
-                continue;
+                return None;
             }
             // A copy drawn in another body (the player's model would not load) is left as it is.
             if peer.model != 0 && puppet.model != peer.model {
-                continue;
+                return None;
             }
-            let Some(keys) = shared.peer_outfit(uid) else { continue };
-            if keys.is_empty() {
-                continue;
-            }
+            let keys = shared.peer_outfit(uid)?;
+            (!keys.is_empty()).then(|| (uid.clone(), puppet.entity, keys))
+        });
+        for (uid, ped, keys) in mine.into_iter().chain(theirs) {
+            let uid = &uid;
             let fold = crate::outfit::fold(&keys);
             let entry = self.copies.entry(uid.clone()).or_default();
-            if entry.ped != puppet.entity {
-                *entry = Dressed { ped: puppet.entity, since: Some(now), ..Dressed::default() };
+            if entry.ped != ped {
+                *entry = Dressed { ped, since: Some(now), ..Dressed::default() };
+            }
+            // This player dressed in it already, or given up on: nothing left to put on.
+            if uid == SELF_COPY && ((entry.fold == fold && entry.check_at.is_none()) || (entry.tries_fold == fold && entry.tries >= DRESS_TRIES)) {
+                shared.restored_outfit(fold);
+                continue;
             }
             if entry.fold == fold
                 || entry.check_at.is_some()
@@ -7323,7 +7374,7 @@ impl Dresser {
                 }
             }
             let Some(h) = (unsafe { outfit_create(hook) }) else { return };
-            let [a, b] = puppet.entity.cells();
+            let [a, b] = ped.cells();
             unsafe { call(hook, id::OUTFIT_BODY, &[a, b, u64::from(h)]) };
             let mut wanted = Vec::new();
             for key in &keys {
@@ -7343,7 +7394,7 @@ impl Dresser {
                 entry.next = Some(now + Duration::from_secs(3));
                 return;
             }
-            self.job = Some(DressJob { uid: uid.clone(), ped: puppet.entity, handle: h, fold, wanted, since: now });
+            self.job = Some(DressJob { uid: uid.clone(), ped, handle: h, fold, wanted, since: now });
             return;
         }
     }

@@ -129,6 +129,22 @@ pub struct Config {
     pub explosions: bool,
     /// The explosion type that is set off (`ADD_EXPLOSION`'s; 0 is a grenade's in the earlier games).
     pub explosion_type: i32,
+    /// LinkoArts: MurCHAT's one-time token for a LinkoArts server's sign-in (10 minutes), written
+    /// by LinkoArts Launcher; spent by the sign-in, which then clears it (`crate::account`).
+    pub mur_token: String,
+    /// LinkoArts: the server that token is for (a host or an address); empty: any.
+    pub mur_token_server: String,
+    /// LinkoArts: the 30-day token a sign-in gave (`auth_ok.token`), for the next ones.
+    pub token: String,
+    /// LinkoArts: the server that token is for (`https://host/path` or `host:port`); empty: any.
+    pub token_server: String,
+    /// LinkoArts: while a new look is previewed (`crate::preview`), a camera of the mod's looks at
+    /// the player from the front (Z / X turn it, C goes close on the face).  Off by default:
+    /// Modmee turns its own camera onto the character while its editor is open.
+    pub preview_camera: bool,
+    /// The camera type it is made with (`0`: the one Kerosene's freecam found, then
+    /// `DEFAULT_SCRIPTED_CAMERA`).
+    pub preview_cam_hash: u32,
 }
 
 impl Default for Config {
@@ -175,6 +191,12 @@ impl Default for Config {
             reload_sync: true,
             explosions: true,
             explosion_type: 0,
+            mur_token: String::new(),
+            mur_token_server: String::new(),
+            token: String::new(),
+            token_server: String::new(),
+            preview_camera: false,
+            preview_cam_hash: 0,
         }
     }
 }
@@ -260,6 +282,17 @@ impl Config {
                 }
                 "outfit_sync" | "outfits" => {
                     cfg.outfit_sync = matches!(value.to_ascii_lowercase().as_str(), "1" | "on" | "yes" | "true")
+                }
+                "mur_token" => cfg.mur_token = value.chars().filter(|c| !c.is_whitespace()).take(512).collect(),
+                "mur_token_server" => cfg.mur_token_server = value.chars().take(200).collect(),
+                "token" => cfg.token = value.chars().filter(|c| !c.is_whitespace()).take(512).collect(),
+                "token_server" => cfg.token_server = value.chars().take(200).collect(),
+                "preview_camera" => {
+                    cfg.preview_camera = matches!(value.to_ascii_lowercase().as_str(), "1" | "on" | "yes" | "true")
+                }
+                "preview_cam_hash" => {
+                    let digits = value.trim_start_matches("0x").trim_start_matches("0X");
+                    cfg.preview_cam_hash = u32::from_str_radix(digits, 16).unwrap_or(0);
                 }
                 "legs_test" => {
                     if let Ok(n) = value.parse::<u8>() {
@@ -441,6 +474,20 @@ impl Config {
              # this explosion type.\n\
              explosions={}\n\
              explosion_type={}\n\
+             # LinkoArts: the sign-in to a LinkoArts server that keeps accounts.\n\
+             # LinkoArts Launcher writes MurCHAT's one-time token here (and the\n\
+             # server it is for); the mod spends it and keeps the 30-day token\n\
+             # the server gives back.  Do not share this file.\n\
+             mur_token={}\n\
+             mur_token_server={}\n\
+             token={}\n\
+             token_server={}\n\
+             # LinkoArts: while a new look is previewed (F10 > Сервер > Редактор\n\
+             # персонажа), 1 points a camera of the mod's at you from the front: Z / X\n\
+             # turn it, C goes close on the face.  0: Modmee's own camera only.\n\
+             preview_camera={}\n\
+             # The camera type for it (hex); 0: the one Kerosene's freecam uses.\n\
+             preview_cam_hash=0x{:08X}\n\
 ",
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
@@ -481,6 +528,12 @@ impl Config {
             if c.reload_sync { 1 } else { 0 },
             if c.explosions { 1 } else { 0 },
             c.explosion_type,
+            c.mur_token,
+            c.mur_token_server,
+            c.token,
+            c.token_server,
+            if c.preview_camera { 1 } else { 0 },
+            c.preview_cam_hash,
         )
     }
 }
@@ -736,5 +789,13 @@ mod tests {
         assert_eq!(native_id("nonsense"), None);
         // What F10 and the launcher write back keeps every one of them.
         assert_eq!(Config::parse(&c.to_text()), c);
+    }
+
+    #[test]
+    fn a_save_keeps_the_sign_in_the_launcher_wrote() {
+        let cfg = Config::parse("enabled=1\nmur_token = abc.def\nmur_token_server=linkoarst-murchat.ru\ntoken=t-30\ntoken_server=95.1.2.3:7790\n");
+        assert_eq!(cfg.token_server, "95.1.2.3:7790");
+        assert_eq!((cfg.mur_token.as_str(), cfg.mur_token_server.as_str(), cfg.token.as_str()), ("abc.def", "linkoarst-murchat.ru", "t-30"));
+        assert_eq!(Config::parse(&cfg.to_text()), cfg);
     }
 }

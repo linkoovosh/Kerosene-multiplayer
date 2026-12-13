@@ -18,6 +18,7 @@
 //! F10 leaves in `Multi/command.ini`, [`entities`] the neighbourhood the host
 //! replicates, and [`model`] the game's model keys.
 
+pub mod account;
 pub mod config;
 pub mod control;
 pub mod entities;
@@ -28,7 +29,9 @@ pub mod model;
 pub mod net;
 pub mod netio;
 pub mod outfit;
+pub mod preview;
 pub mod shape;
+pub mod shop;
 pub mod face;
 pub mod fight;
 pub mod proto;
