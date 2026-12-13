@@ -58,6 +58,9 @@ pub struct Welcome {
     pub accounts: Accounts,
     pub min_release: u32,
     pub shop: Vec<ShopItem>,
+    /// What the server turns off in the players' trainers (Kerosene's F5 menu): `god`, `noclip`,
+    /// `weapons`, `teleport`, `wanted`, `spawn` (proposed `welcome.locks`).
+    pub locks: Vec<String>,
 }
 
 /// The most rules and shop items kept: what a server sends beyond it is not shown.
@@ -84,6 +87,18 @@ impl Welcome {
             })
             .unwrap_or_default();
         let shop = crate::shop::parse_items(payload.get("shop"));
+        let locks = payload
+            .get("locks")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(|l| l.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(32).collect::<String>().to_ascii_lowercase())
+                    .filter(|l| !l.is_empty())
+                    .take(MOST)
+                    .collect()
+            })
+            .unwrap_or_default();
         Welcome {
             server: text("server", 80),
             motd: text("motd", 2000),
@@ -91,6 +106,7 @@ impl Welcome {
             accounts: Accounts::parse(payload.get("accounts").and_then(Value::as_str).unwrap_or_default()),
             min_release: payload.get("min_release").and_then(Value::as_u64).unwrap_or(0).min(u64::from(u32::MAX)) as u32,
             shop,
+            locks,
         }
     }
 
@@ -550,6 +566,7 @@ pub fn status_text(state: &AccountState) -> String {
     line(&mut text, "shop_answer", &state.answer);
     line(&mut text, "shop_message", &state.answer_message);
     line(&mut text, "kicked", &state.kicked);
+    line(&mut text, "locks", &w.map_or(String::new(), |w| w.locks.join(",")));
     if let Some(w) = w {
         for rule in &w.rules {
             text.push_str("[rule]\n");
@@ -595,6 +612,11 @@ mod tests {
         assert_eq!(w.price(CHARACTER_EDIT), Some(50));
         assert_eq!(Welcome::parse(&json!({})).accounts, Accounts::Off);
         assert_eq!(Welcome::parse(&json!({ "accounts": "optional" })).accounts, Accounts::Optional);
+        let locked = Welcome::parse(&json!({ "locks": ["god", "NoClip", "bad id!", ""] }));
+        assert_eq!(locked.locks, vec!["god".to_string(), "noclip".into(), "badid".into()]);
+        let mut s = AccountState::default();
+        s.greet(locked, "k");
+        assert!(status_text(&s).contains("\nlocks=god,noclip,badid\n"));
     }
 
     #[test]

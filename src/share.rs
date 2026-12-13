@@ -225,6 +225,8 @@ pub enum AccountAsk {
     Buy { id: String, item: String, save: bool },
     /// Save this player's look as their character (`character_save`).
     SaveCharacter { id: String },
+    /// Report a player of the lobby, by the name it lists them under (`report`).
+    Report { player: String, text: String },
 }
 
 /// The public lobby list, and what went wrong fetching it.

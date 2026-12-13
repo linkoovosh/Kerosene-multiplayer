@@ -54,6 +54,8 @@ pub enum Order {
     EditorCancel,
     /// LinkoArts: «Готово»: the preview ends, keeping the look where nothing is to be paid.
     EditorClose,
+    /// LinkoArts: report a player of the lobby (by name) to the server's admins, with why.
+    Report { player: String, text: String },
     /// LinkoArts: save this player's look as their character on the server.
     SaveCharacter,
     /// LinkoArts: sign in again with what `settings.ini` has now (a new `mur_token`).
@@ -78,6 +80,8 @@ pub fn parse(text: &str) -> Option<Request> {
     let mut value = String::new();
     let mut item = String::new();
     let mut save = String::new();
+    let mut player = String::new();
+    let mut why = String::new();
     for line in text.lines() {
         let line = line.trim().trim_start_matches('\u{feff}');
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
@@ -100,6 +104,8 @@ pub fn parse(text: &str) -> Option<Request> {
             "value" => value = val,
             "item" => item = val,
             "save" => save = val,
+            "player" => player = val,
+            "text" => why = val,
             _ => {}
         }
     }
@@ -163,6 +169,13 @@ pub fn parse(text: &str) -> Option<Request> {
             }
         }
         "character_save" | "save_character" => Ok(Order::SaveCharacter),
+        "report" => {
+            if player.is_empty() || player.chars().count() > 40 {
+                Err("bad player".to_string())
+            } else {
+                Ok(Order::Report { player, text: why.chars().take(300).collect() })
+            }
+        }
         "editor_open" => Ok(Order::EditorOpen),
         "editor_cancel" => Ok(Order::EditorCancel),
         "editor_close" => Ok(Order::EditorClose),
@@ -303,6 +316,13 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
             let status = shared.status();
             crate::shop::check_buy(&status.account, status.connected, &item)?;
             shared.ask_account(AccountAsk::Buy { id: id.to_string(), item, save });
+        }
+        Order::Report { player, text } => {
+            let status = shared.status();
+            if !status.connected {
+                return Err("not_connected".into());
+            }
+            shared.ask_account(AccountAsk::Report { player, text });
         }
         Order::EditorOpen => {
             // The look to go back to when nothing is saved on the server yet: the one on now.
@@ -533,6 +553,8 @@ mod tests {
         assert_eq!(order("id=1\ncommand=buy\nitem=character_edit\n"), Ok(Order::Buy { item: "character_edit".into(), save: false }));
         assert_eq!(order("id=1\ncommand=buy\nitem=character_edit\nsave=1\n"), Ok(Order::Buy { item: "character_edit".into(), save: true }));
         assert_eq!(order("id=1\ncommand=editor_open\n"), Ok(Order::EditorOpen));
+        assert_eq!(order("id=1\ncommand=report\nplayer=Ann\ntext=cheats\n"), Ok(Order::Report { player: "Ann".into(), text: "cheats".into() }));
+        assert_eq!(order("id=1\ncommand=report\n"), Err("bad player".into()));
         assert_eq!(order("id=1\ncommand=editor_cancel\n"), Ok(Order::EditorCancel));
         assert_eq!(order("id=1\ncommand=editor_close\n"), Ok(Order::EditorClose));
         assert_eq!(order("id=1\ncommand=buy\n"), Err("bad item".into()));

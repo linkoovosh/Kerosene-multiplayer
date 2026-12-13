@@ -1466,6 +1466,12 @@ fn send_account_ask(ws: &mut Ws, shared: &Shared, ask: AccountAsk, log: &Log) ->
             });
             ws.send_text(&proto::envelope("buy", crate::shop::buy_payload(&item)))?;
         }
+        AccountAsk::Report { player, text } => {
+            // The server is told who by their id in the lobby; the name when the id is not known.
+            let about = shared.peers().into_iter().find(|(_, p)| p.name == player).map_or(player.clone(), |(uid, _)| uid);
+            (log)("multi: reporting a player to the server's admins");
+            ws.send_text(&proto::envelope("report", json!({ "about": about, "text": text })))?;
+        }
         AccountAsk::SaveCharacter { id } => {
             let model = shared.local().map_or(0, |l| l.model);
             let character = account::character(
@@ -2191,6 +2197,27 @@ mod tests {
         assert_eq!(account.profile.unwrap().mur_tokens, Some(20));
         assert!(shared.take_account_asks().is_empty());
         assert!(shared.previewing(), "still previewing: the player may cancel");
+    }
+
+    #[test]
+    fn a_report_names_the_player_by_their_id_in_the_lobby() {
+        let shared = Shared::new();
+        let log: Log = Arc::new(|_| {});
+        let (mut players, mut ping) = (Vec::new(), 0);
+        handle(&shared, &relay_of("anon_7", r#"{"t":"s","n":"Ann","p":[0,0,0],"h":0,"hp":200,"a":true}"#), &mut players, &mut ping, &log).unwrap();
+        against(
+            |mut fake| {
+                let report = fake.recv();
+                assert_eq!(report["op"], "report");
+                assert_eq!(report["payload"], json!({ "about": "anon_7", "text": "cheats" }));
+                let unknown = fake.recv();
+                assert_eq!(unknown["payload"]["about"], "Nobody");
+            },
+            |ws, _| {
+                send_account_ask(ws, &shared, AccountAsk::Report { player: "Ann".into(), text: "cheats".into() }, &log).unwrap();
+                send_account_ask(ws, &shared, AccountAsk::Report { player: "Nobody".into(), text: "dm".into() }, &log).unwrap();
+            },
+        );
     }
 
     #[test]
