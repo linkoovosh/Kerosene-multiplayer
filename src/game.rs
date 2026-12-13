@@ -1632,7 +1632,9 @@ unsafe fn scan_managed(hook: &Hook, native: u64, who: Entity, third: Option<u64>
     if array == 0 || !unsafe { readable(array, 0x30) } {
         return None;
     }
-    let count = unsafe { rd64(array + 16) };
+    // LinkoArts: the header and the list are each checked once, then read plainly: `rd64` asked
+    // the system again for every cell, two calls per ped or car of the street.
+    let count = unsafe { ((array + 16) as *const u64).read_unaligned() };
     if count > 512 {
         return None;
     }
@@ -1644,8 +1646,8 @@ unsafe fn scan_managed(hook: &Hook, native: u64, who: Entity, third: Option<u64>
     }
     let mut out = Vec::new();
     for i in 0..count {
-        let a = unsafe { rd64(array + 0x28 + i * 16) };
-        let b = unsafe { rd64(array + 0x28 + i * 16 + 8) };
+        let a = unsafe { ((array + 0x28 + i * 16) as *const u64).read_unaligned() };
+        let b = unsafe { ((array + 0x28 + i * 16 + 8) as *const u64).read_unaligned() };
         let e = Entity { a, b };
         if e.valid() {
             out.push(e);

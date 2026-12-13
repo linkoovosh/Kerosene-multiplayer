@@ -99,14 +99,19 @@ unsafe fn hashes(hook: &Hook, native: u64, e: Entity) -> Vec<u32> {
     let [a, b] = e.cells();
     unsafe { call(hook, native, &[a, b, buf.0.as_mut_ptr() as u64]) };
     let array = buf.0[0];
+    // One check of the header and one of the hashes, then plain reads: `rd32` would ask the
+    // system again for every hash.
     if array == 0 || !unsafe { readable(array, 0x28) } {
         return Vec::new();
     }
-    let count = unsafe { rd64(array + 0x10) };
+    let count = unsafe { ((array + 0x10) as *const u64).read_unaligned() };
     if count == 0 || count > 1024 || !unsafe { readable(array + 0x28, count as usize * 4) } {
         return Vec::new();
     }
-    (0..count).map(|i| unsafe { rd32(array + 0x28 + i * 4) }).filter(|h| *h != 0).collect()
+    (0..count)
+        .map(|i| unsafe { ((array + 0x28 + i * 4) as *const u32).read_unaligned() })
+        .filter(|h| *h != 0)
+        .collect()
 }
 
 /// The version a car is in: the first preset of its kit that keeps the body. `0`: none read.
