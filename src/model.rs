@@ -20,6 +20,20 @@ fn rotl64(x: u64, r: u32) -> u64 {
     x.rotate_left(r)
 }
 
+/// LinkoArts: the game's 32-bit name hash (Jenkins one-at-a-time on the lower-case name): what
+/// weapon groups and relationship groups are filed under.
+pub fn joaat(name: &str) -> u32 {
+    let mut hash = 0u32;
+    for byte in name.bytes() {
+        hash = hash.wrapping_add(u32::from(byte.to_ascii_lowercase()));
+        hash = hash.wrapping_add(hash << 10);
+        hash ^= hash >> 6;
+    }
+    hash = hash.wrapping_add(hash << 3);
+    hash ^= hash >> 11;
+    hash.wrapping_add(hash << 15)
+}
+
 /// The 64-bit model key of `name` (`0x…` hex is taken as the key itself).
 pub fn key(name: &str) -> u64 {
     let name = name.trim();

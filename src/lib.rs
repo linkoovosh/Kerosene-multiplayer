@@ -33,6 +33,7 @@ pub mod face;
 pub mod fight;
 pub mod proto;
 pub mod share;
+pub mod sync;
 pub mod ws;
 
 #[cfg(windows)]

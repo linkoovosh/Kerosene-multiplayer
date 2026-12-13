@@ -98,6 +98,37 @@ pub struct Config {
     /// `2`: those, then the forced state held, the guided ways of the first
     /// runs, the carried double and the walk orders.
     pub legs_test: u8,
+    // ---- LinkoArts: the world the same on every screen (`game::world_sync`) ----
+    /// A driver's car goes out with its doors, windows, health and siren, and the copies of the
+    /// others' cars are given theirs.
+    pub car_state: bool,
+    /// A car's version (a police, taxi or paint preset of its kit) goes out, and a copy whose kit
+    /// differs is given it: a police car is a police car on every screen.
+    pub car_presets: bool,
+    /// The copy of a car its driver's game wrecked is blown up here too.
+    pub car_wreck: bool,
+    /// The id of a native `(vehicle, on)` that turns a siren on (`0x…`). This build's natives have
+    /// no named one, so it is empty (none) until one is found in game.
+    pub siren_native: String,
+    /// Each player's stars go out and are shown by their name and in the player list.
+    pub wanted_sync: bool,
+    /// The host's stars are forced on every client (the mod's behaviour before LinkoArts' 1.1.2).
+    pub host_wanted: bool,
+    /// A player with stars sends the police around them, and the others draw it there.
+    pub police_sync: bool,
+    /// How far around the wanted player the police is sent, in metres (20-300).
+    pub police_radius: f32,
+    /// How many of the nearest police are sent (1-16).
+    pub police_most: u32,
+    /// The relationship groups the game files its police under (names, comma-separated): a ped
+    /// in one of them is police even when it is not fighting the player.
+    pub police_groups: String,
+    /// A player's reload is played on their double.
+    pub reload_sync: bool,
+    /// A grenade that goes off in its thrower's game goes off in every other game too.
+    pub explosions: bool,
+    /// The explosion type that is set off (`ADD_EXPLOSION`'s; 0 is a grenade's in the earlier games).
+    pub explosion_type: i32,
 }
 
 impl Default for Config {
@@ -131,6 +162,19 @@ impl Default for Config {
             pvp: true,
             gait: crate::legs::AUTO,
             legs_test: 0,
+            car_state: true,
+            car_presets: true,
+            car_wreck: true,
+            siren_native: String::new(),
+            wanted_sync: true,
+            host_wanted: false,
+            police_sync: true,
+            police_radius: 120.0,
+            police_most: 8,
+            police_groups: "COP".into(),
+            reload_sync: true,
+            explosions: true,
+            explosion_type: 0,
         }
     }
 }
@@ -220,6 +264,31 @@ impl Config {
                 "legs_test" => {
                     if let Ok(n) = value.parse::<u8>() {
                         cfg.legs_test = n.min(2);
+                    }
+                }
+                "car_state" => cfg.car_state = on(value),
+                "car_presets" => cfg.car_presets = on(value),
+                "car_wreck" => cfg.car_wreck = on(value),
+                "siren_native" => cfg.siren_native = native_id(value).map(|id| format!("0x{id:016X}")).unwrap_or_default(),
+                "wanted_sync" => cfg.wanted_sync = on(value),
+                "host_wanted" => cfg.host_wanted = on(value),
+                "police_sync" | "police" => cfg.police_sync = on(value),
+                "police_radius" => {
+                    if let Ok(n) = value.parse::<f32>() {
+                        cfg.police_radius = n.clamp(20.0, 300.0);
+                    }
+                }
+                "police_most" => {
+                    if let Ok(n) = value.parse::<u32>() {
+                        cfg.police_most = n.clamp(1, 16);
+                    }
+                }
+                "police_groups" => cfg.police_groups = value.to_ascii_uppercase(),
+                "reload_sync" => cfg.reload_sync = on(value),
+                "explosions" => cfg.explosions = on(value),
+                "explosion_type" => {
+                    if let Ok(n) = value.parse::<i32>() {
+                        cfg.explosion_type = n.clamp(-1, 200);
                     }
                 }
                 _ => {}
@@ -341,6 +410,37 @@ impl Config {
              # gaits 12, 13, 3, 9, 0, 8, 10 and walk orders 1, 4, 5, 2, 6 after\n\
              # them.  Read when the game starts.\n\
              legs_test={}\n\
+             \n\
+             # LinkoArts: the world the same on every screen.\n\
+             # A driver's car goes out with its open and torn-off doors, broken\n\
+             # windows, body and engine health and siren, and the copies of the\n\
+             # others' cars are given theirs.  0: a car is its model alone.\n\
+             car_state={}\n\
+             # A car's version (a police, taxi or paint preset of its kit) goes\n\
+             # out, so a police car is one on every screen.  0: plain copies.\n\
+             car_presets={}\n\
+             # A car wrecked in its driver's game is blown up on the others' too.\n\
+             car_wreck={}\n\
+             # The id (0x..) of a native (vehicle, on) that turns a siren on.  This\n\
+             # build names none: empty until one is found in game.\n\
+             siren_native={}\n\
+             # Each player's stars go out and show by their name and in the list.\n\
+             wanted_sync={}\n\
+             # 1: the host's stars are forced on every client, as before 1.1.2.\n\
+             host_wanted={}\n\
+             # A player with stars sends the police around them (the nearest\n\
+             # police_most within police_radius metres), and the others draw it\n\
+             # there.  police_groups: the game's relationship groups of its police.\n\
+             police_sync={}\n\
+             police_radius={}\n\
+             police_most={}\n\
+             police_groups={}\n\
+             # A player's reload is played on their double.\n\
+             reload_sync={}\n\
+             # A grenade going off in its thrower's game goes off in yours, of\n\
+             # this explosion type.\n\
+             explosions={}\n\
+             explosion_type={}\n\
 ",
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
@@ -368,7 +468,44 @@ impl Config {
             if c.outfit_sync { 1 } else { 0 },
             if c.pvp { 1 } else { 0 },
             c.legs_test,
+            if c.car_state { 1 } else { 0 },
+            if c.car_presets { 1 } else { 0 },
+            if c.car_wreck { 1 } else { 0 },
+            c.siren_native,
+            if c.wanted_sync { 1 } else { 0 },
+            if c.host_wanted { 1 } else { 0 },
+            if c.police_sync { 1 } else { 0 },
+            c.police_radius,
+            c.police_most,
+            c.police_groups,
+            if c.reload_sync { 1 } else { 0 },
+            if c.explosions { 1 } else { 0 },
+            c.explosion_type,
         )
+    }
+}
+
+/// A switch's value: anything but `0`, `off`, `no` or `false` is on.
+fn on(value: &str) -> bool {
+    !matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "no" | "false")
+}
+
+/// A native's id written as `0x…` (or bare hex); `None` for an empty or unreadable one.
+pub fn native_id(value: &str) -> Option<u64> {
+    let v = value.trim();
+    let digits = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")).unwrap_or(v);
+    u64::from_str_radix(digits, 16).ok().filter(|id| *id != 0)
+}
+
+impl Config {
+    /// LinkoArts: the police relationship groups, as the game's name hashes.
+    pub fn police_group_hashes(&self) -> Vec<u32> {
+        self.police_groups
+            .split(',')
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .map(crate::model::joaat)
+            .collect()
     }
 }
 
@@ -572,5 +709,32 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(Config::parse(&cfg.to_text()), cfg);
+    }
+
+    #[test]
+    fn the_world_sync_settings_are_read_clamped_and_kept() {
+        let c = Config::default();
+        assert!(c.car_state && c.car_presets && c.car_wreck && c.wanted_sync && c.police_sync);
+        assert!(c.reload_sync && c.explosions);
+        assert!(!c.host_wanted); // each player's own stars, not the host's
+        assert!(c.siren_native.is_empty());
+        assert_eq!((c.police_radius, c.police_most), (120.0, 8));
+        assert_eq!(c.police_group_hashes(), vec![crate::model::joaat("COP")]);
+        let c = Config::parse(
+            "car_state=0\ncar_presets=off\ncar_wreck=no\nwanted_sync=0\nhost_wanted=1\npolice=0\n\
+             police_radius=9999\npolice_most=0\npolice_groups=cop, swat\nreload_sync=0\nexplosions=0\n\
+             explosion_type=5\nsiren_native=4691430de010f97c\n",
+        );
+        assert!(!c.car_state && !c.car_presets && !c.car_wreck && !c.wanted_sync && !c.police_sync);
+        assert!(!c.reload_sync && !c.explosions);
+        assert!(c.host_wanted);
+        assert_eq!((c.police_radius, c.police_most, c.explosion_type), (300.0, 1, 5));
+        assert_eq!(c.police_group_hashes().len(), 2);
+        assert_eq!(c.siren_native, "0x4691430DE010F97C");
+        assert_eq!(native_id(&c.siren_native), Some(0x4691_430D_E010_F97C));
+        assert_eq!(native_id(""), None);
+        assert_eq!(native_id("nonsense"), None);
+        // What F10 and the launcher write back keeps every one of them.
+        assert_eq!(Config::parse(&c.to_text()), c);
     }
 }

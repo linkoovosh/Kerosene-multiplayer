@@ -36,15 +36,41 @@ pub struct Seen {
     /// does; `0` for a vehicle.
     #[serde(default)]
     pub hp: i32,
+    /// LinkoArts: what it is beyond its model: [`POLICE`], [`SIREN`].  Left out
+    /// when nothing, and a mod without it draws the entity as any other.
+    #[serde(default, skip_serializing_if = "crate::proto::is_zero8")]
+    pub f: u8,
+    /// LinkoArts: the model of the ped at a vehicle's wheel, so a police car is
+    /// driven by an officer and not by the mod's usual driver.  `0`: none said.
+    #[serde(default, skip_serializing_if = "is_zero64", with = "crate::proto::u64hex")]
+    pub d: u64,
+    /// LinkoArts: a vehicle's version, a preset of its kit (see
+    /// [`crate::proto::Ride::pr`]): what makes a plain car a police one here.
+    #[serde(default, skip_serializing_if = "crate::proto::is_zero32")]
+    pub pr: u32,
+}
+
+/// LinkoArts: [`Seen::f`]: a police officer, or a police car.
+pub const POLICE: u8 = 1;
+/// LinkoArts: [`Seen::f`]: a vehicle whose siren is on.
+pub const SIREN: u8 = 2;
+
+fn is_zero64(v: &u64) -> bool {
+    *v == 0
 }
 
 impl Seen {
     pub fn ped(m: u64, p: [f32; 3], h: f32) -> Seen {
-        Seen { m, p, h, k: PED, w: 0, hp: 0 }
+        Seen { m, p, h, k: PED, ..Seen::default() }
     }
 
     pub fn vehicle(m: u64, p: [f32; 3], h: f32) -> Seen {
-        Seen { m, p, h, k: VEHICLE, w: 0, hp: 0 }
+        Seen { m, p, h, k: VEHICLE, ..Seen::default() }
+    }
+
+    /// LinkoArts: whether this is a police officer or a police car.
+    pub fn police(&self) -> bool {
+        self.f & POLICE != 0
     }
 
     /// A ped that carries `w` and has `hp` health.
@@ -299,5 +325,24 @@ mod tests {
         assert_eq!(back.m, MAN);
         assert_eq!(back.k, PED);
         assert_eq!(Seen::vehicle(CAR, [0.0; 3], 0.0).w, 0);
+    }
+
+    #[test]
+    fn a_police_car_says_so_and_an_older_mod_reads_a_car() {
+        let mut car = Seen::vehicle(CAR, [1.0, 2.0, 3.0], 0.5);
+        car.f = POLICE | SIREN;
+        car.d = 0x1C5C_A50A_A2D5_F4D8;
+        car.pr = 0x5542_604E;
+        let text = serde_json::to_string(&car).unwrap();
+        assert!(text.contains(r#""d":"1C5CA50AA2D5F4D8""#), "{text}");
+        let back: Seen = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, car);
+        assert!(back.police());
+        // A plain one spends nothing on it, and one from an older mod is plain.
+        let plain = serde_json::to_string(&Seen::vehicle(CAR, [0.0; 3], 0.0)).unwrap();
+        assert!(!plain.contains("\"f\"") && !plain.contains("\"d\"") && !plain.contains("pr"), "{plain}");
+        let old: Seen = serde_json::from_str(r#"{"m":"CA0001","p":[0,0,0],"h":0,"k":1}"#).unwrap();
+        assert!(!old.police());
+        assert_eq!((old.d, old.pr), (0, 0));
     }
 }

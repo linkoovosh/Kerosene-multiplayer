@@ -271,6 +271,13 @@ pub struct Gun {
     /// Firing at this instant (`IS_PED_SHOOTING`).
     #[serde(default)]
     pub sg: bool,
+    /// LinkoArts: the stars the carrier has (`GET_PLAYER_WANTED_LEVEL`), 0-5. They ride on the gun
+    /// because the gun goes in every state packet; a mod without the field ignores it.
+    #[serde(default, skip_serializing_if = "is_zero8")]
+    pub wl: u8,
+    /// LinkoArts: the carrier is reloading (`IS_PED_RELOADING`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rl: bool,
 }
 
 /// One round, as its shooter's game computed it: from the muzzle to whatever
@@ -291,11 +298,25 @@ pub struct Shot {
     /// What the round takes off what it hits.
     #[serde(default)]
     pub dm: i32,
+    /// LinkoArts: not a round but an explosion at `p` (a grenade went off in the thrower's game),
+    /// of this type (`ADD_EXPLOSION`'s). Sent with `dm` 0, so a mod without the field fires nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ex: Option<i32>,
+    /// LinkoArts: a throw (a grenade leaving the hand) whose explosion follows as an `ex` event: a
+    /// mod that draws explosions fires nothing for it, an older one fires it as before.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub th: bool,
 }
 
 impl Shot {
     pub fn new(w: u32, o: [f32; 3], p: [f32; 3], dm: i32) -> Shot {
-        Shot { w, o, p, dm: dm.max(0) }
+        Shot { w, o, p, dm: dm.max(0), ..Shot::default() }
+    }
+
+    /// LinkoArts: an explosion of type `kind` at `p`, set off by weapon `w`. It takes nothing off
+    /// on the wire (`dm` 0): an older mod drops it, a newer one sets the explosion off in its world.
+    pub fn explosion(w: u32, p: [f32; 3], kind: i32) -> Shot {
+        Shot { w, o: p, p, dm: 0, ex: Some(kind), th: false }
     }
 
     /// This round as a relay payload: the round's own keys plus the `t` kind
@@ -322,6 +343,41 @@ pub struct Ride {
     /// Which way it points, in radians.
     #[serde(default)]
     pub h: f32,
+    // LinkoArts: what the car looks like, read by its driver's game (`game::world_sync`). Every
+    // field is left out at its default, and a mod without them ignores them.
+    /// Doors standing fully open, a bit each (0 the driver's, 1 the front passenger's, 2 and 3
+    /// the back ones, 4 the bonnet, 5 the boot).
+    #[serde(default, skip_serializing_if = "is_zero8")]
+    pub dr: u8,
+    /// Doors torn off, the same bits.
+    #[serde(default, skip_serializing_if = "is_zero8")]
+    pub db: u8,
+    /// Windows broken, a bit each (0..7, the game's window indices).
+    #[serde(default, skip_serializing_if = "is_zero8")]
+    pub wb: u8,
+    /// Body health (`GET_VEHICLE_BODY_HEALTH`, 1000 new), when it was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bh: Option<i16>,
+    /// Engine health (`GET_VEHICLE_ENGINE_HEALTH`, 1000 new, below 0 on fire), when it was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eh: Option<i16>,
+    /// The siren is on (`IS_VEHICLE_SIREN_ON`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sr: bool,
+    /// The car is a wreck (`IS_ENTITY_DEAD`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dd: bool,
+    /// The car's version: a preset of its current kit (`_GET_POSSIBLE_PRESETS_FOR_VEHICLE`), which
+    /// is what makes a police or a taxi car of a plain model in this game. `0`: none read.
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub pr: u32,
+}
+
+impl Ride {
+    /// A car at a place, of nothing but its model: the state a mod before LinkoArts' sends.
+    pub fn at(m: u64, p: [f32; 3], h: f32) -> Ride {
+        Ride { m, p, h, ..Ride::default() }
+    }
 }
 
 /// LinkoArts: the seat a player has in another player's car: whose car (the name that player
@@ -375,6 +431,18 @@ fn is_zero(v: &u64) -> bool {
     *v == 0
 }
 
+pub(crate) fn is_zero8(v: &u8) -> bool {
+    *v == 0
+}
+
+pub(crate) fn is_zero32(v: &u32) -> bool {
+    *v == 0
+}
+
+pub(crate) fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 impl State {
     pub fn alive(name: &str, p: [f32; 3], h: f32, hp: i32, alive: bool) -> State {
         State { t: "s".into(), n: name.into(), p, h, hp, a: alive, ..State::default() }
@@ -411,9 +479,10 @@ impl State {
     }
 
     /// Attaches the gun this player has in hand; an empty `Gun` is left out of
-    /// the packet, since bare hands are the default anyway.
+    /// the packet, since bare hands are the default anyway.  LinkoArts: a gun of
+    /// nothing still goes when it carries the player's stars.
     pub fn with_gun(mut self, gun: Gun) -> State {
-        if gun.w != 0 {
+        if gun != Gun::default() {
             self.g = Some(gun);
         }
         self
@@ -508,7 +577,7 @@ mod tests {
     fn a_model_key_crosses_the_relay_as_text() {
         // The relay rounds a big JSON number through a double; a hex string is
         // the same key on both sides.
-        let car = Ride { m: 0x4892_BE1F_9E76_DE37, p: [1.0, 2.0, 3.0], h: 0.5 };
+        let car = Ride::at(0x4892_BE1F_9E76_DE37, [1.0, 2.0, 3.0], 0.5);
         let text = serde_json::to_string(&car).unwrap();
         assert!(text.contains("\"m\":\"4892BE1F9E76DE37\""), "{text}");
         let back: Ride = serde_json::from_str(&text).unwrap();
@@ -539,7 +608,7 @@ mod tests {
 
     #[test]
     fn a_packet_carries_the_car_the_player_is_in() {
-        let car = Ride { m: 0x1234, p: [1.0, 2.0, 3.0], h: 0.5 };
+        let car = Ride::at(0x1234, [1.0, 2.0, 3.0], 0.5);
         let s = State::alive("a", [1.0, 2.0, 3.0], 0.5, 200, true).with_ride(car);
         let back: State = serde_json::from_value(s.value()).unwrap();
         assert_eq!(back.ride(), Some(car));
@@ -612,7 +681,7 @@ mod tests {
 
     #[test]
     fn a_packet_carries_the_gun_in_the_players_hands() {
-        let gun = Gun { w: 0x5875_B5DC, sg: true };
+        let gun = Gun { w: 0x5875_B5DC, sg: true, ..Gun::default() };
         let s = State::alive("a", [0.0; 3], 0.0, 200, true).with_gun(gun);
         let back: State = serde_json::from_value(s.value()).unwrap();
         assert_eq!(back.gun(), gun);
@@ -654,5 +723,51 @@ mod tests {
         let old: State = serde_json::from_str(r#"{"t":"s","n":"bob","p":[0,0,0],"h":0,"hp":200,"a":true}"#).unwrap();
         assert!(old.ps.is_none());
         assert!(!serde_json::to_string(&old).unwrap().contains("ps"));
+    }
+
+    #[test]
+    fn a_cars_state_rides_with_it_and_an_older_mod_reads_the_car_alone() {
+        let car = Ride { dr: 0b10_0001, db: 0b100, wb: 0b11, bh: Some(640), eh: Some(-200), sr: true, dd: false, pr: 0x5542_604E, ..Ride::at(0x1234, [1.0, 2.0, 3.0], 0.5) };
+        let text = serde_json::to_string(&car).unwrap();
+        let back: Ride = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, car);
+        // What an older mod's Ride has is all it reads: the same car at the same place.
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["m"], "0000000000001234");
+        assert_eq!(value["h"], 0.5);
+        // A plain car spends nothing on what it does not have.
+        let plain = serde_json::to_string(&Ride::at(0x1234, [0.0; 3], 0.0)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&plain).unwrap().as_object().unwrap().len(), 3, "{plain}");
+        // And an older mod's car reads as one with nothing open, broken or on.
+        let old: Ride = serde_json::from_str(r#"{"m":"1234","p":[0,0,0],"h":0}"#).unwrap();
+        assert_eq!(old, Ride::at(0x1234, [0.0; 3], 0.0));
+    }
+
+    #[test]
+    fn a_players_stars_go_even_with_empty_hands() {
+        let stars = Gun { wl: 3, ..Gun::default() };
+        let s = State::alive("a", [0.0; 3], 0.0, 200, true).with_gun(stars);
+        let back: State = serde_json::from_value(s.value()).unwrap();
+        assert_eq!(back.gun().wl, 3);
+        assert_eq!(back.gun().w, 0);
+        // A reload goes with the gun, and neither is spent when there is none.
+        let reloading = Gun { w: 1, rl: true, ..Gun::default() };
+        let text = serde_json::to_string(&reloading).unwrap();
+        assert!(text.contains(r#""rl":true"#) && !text.contains("wl"), "{text}");
+        let old: Gun = serde_json::from_str(r#"{"w":5,"sg":false}"#).unwrap();
+        assert_eq!((old.wl, old.rl), (0, false));
+    }
+
+    #[test]
+    fn an_explosion_takes_nothing_off_on_an_older_mod() {
+        let boom = Shot::explosion(0x93E2_20BD, [1.0, 2.0, 3.0], 0);
+        let back: Shot = serde_json::from_value(boom.value()).unwrap();
+        assert_eq!(back.ex, Some(0));
+        assert_eq!(back.p, [1.0, 2.0, 3.0]);
+        // An older mod fires only rounds that take something off.
+        assert_eq!(back.dm, 0);
+        let throw = Shot { th: true, ..Shot::new(1, [0.0; 3], [1.0; 3], 60) };
+        let text = serde_json::to_string(&throw).unwrap();
+        assert!(text.contains(r#""th":true"#) && !text.contains("ex"), "{text}");
     }
 }

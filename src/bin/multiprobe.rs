@@ -10,7 +10,12 @@
 //! multiprobe --create --bot --drive  # a fake host that is in a car
 //! multiprobe --room public::... --bot --drive --car infernus   # in that car
 //! multiprobe --room public::... --bot --drive --away 25   # a lap 25 m out
+//! multiprobe --join ABC123 --bot --drive --siren --wanted 3 --police   # a chase
 //! ```
+//!
+//! LinkoArts: `--wanted N` gives the bot N stars, `--siren` puts its car in a police car's state
+//! (siren on, driver's door open, a broken window, a dented body), and `--police` sends a police
+//! car and an officer beside it on the packet of the bot's spawns, as a wanted player's game does.
 //!
 //! `--bot` is the one that spares a second game: it joins the lobby the game
 //! created, watches where the game's player is in the relay, and walks a ped in
@@ -79,6 +84,10 @@ fn main() {
     let mut settings: Option<std::path::PathBuf> = None;
     // LinkoArts: a passenger of another player's car (`--seat <driver's name>:<seat>`).
     let mut seat: Option<kerosene_multi::proto::Seat> = None;
+    // LinkoArts: the bot's stars, its car's state and the police around it.
+    let mut wanted = 0u8;
+    let mut siren = false;
+    let mut police = false;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -125,6 +134,9 @@ fn main() {
                 let (o, n) = v.rsplit_once(':').unwrap_or((v.as_str(), "0"));
                 seat = Some(kerosene_multi::proto::Seat { o: o.to_owned(), s: n.parse().unwrap_or(0) });
             }
+            "--wanted" => wanted = value().parse::<u8>().unwrap_or(0).min(5),
+            "--siren" => siren = true,
+            "--police" => police = true,
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -183,6 +195,11 @@ fn main() {
     let mirrored = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let fiber = Arc::clone(&shared);
     let seen_car = Arc::clone(&mirrored);
+    let car_state = if siren {
+        Ride { dr: 0b1, wb: 0b100, bh: Some(640), eh: Some(900), sr: true, pr: 0x5542_604E, ..Ride::default() }
+    } else {
+        Ride::default()
+    };
     std::thread::spawn(move || loop {
         let t = started.elapsed().as_secs_f32();
         if drive
@@ -213,7 +230,20 @@ fn main() {
             // `(-sin h, cos h)`, pointing the way it faces.
             p: [p[0] - 4.0 * h.sin(), p[1] + 4.0 * h.cos(), p[2]],
             h,
+            ..car_state
         });
+        // LinkoArts: the police a wanted player's game sends: a car with its siren on and an
+        // officer, a few metres behind the bot.
+        fiber.set_local_spawns(pose.filter(|_| police).map(|(p, h)| {
+            let mut car = entities::Seen::vehicle(model::key("banshee"), [p[0] + 8.0 * h.sin(), p[1] - 8.0 * h.cos(), p[2]], h);
+            car.f = entities::POLICE | entities::SIREN;
+            car.d = model::key("s_m_x_kc_policeambient_00");
+            car.pr = 0x5542_604E;
+            let mut officer = entities::Seen::ped(model::key("s_m_x_kc_policeambient_00"), [p[0] + 6.0, p[1], p[2]], h);
+            officer.f = entities::POLICE;
+            officer.hp = 200;
+            vec![car, officer]
+        }));
         fiber.set_local(pose.map(|(p, h)| Local {
             p,
             h,
@@ -221,7 +251,7 @@ fn main() {
             alive: true,
             at: Instant::now(),
             vehicle: if seat.is_some() { None } else { vehicle },
-            gun: Gun::default(),
+            gun: Gun { wl: wanted, ..Gun::default() },
             model: 0,
             seat: seat.clone(),
         }));
@@ -275,7 +305,7 @@ fn main() {
         for (uid, peer) in &peers {
             seen_peer = true;
             println!(
-                "probe: peer uid={uid} name={} p=({:.1},{:.1},{:.1}) h={:.2} hp={} alive={} ride={}",
+                "probe: peer uid={uid} name={} p=({:.1},{:.1},{:.1}) h={:.2} hp={} alive={} stars={} ride={}",
                 peer.name,
                 peer.p[0],
                 peer.p[1],
@@ -283,10 +313,11 @@ fn main() {
                 peer.h,
                 peer.hp,
                 peer.alive,
+                peer.gun.wl,
                 peer.vehicle
                     .map(|ride| format!(
-                        "0x{:016X}@({:.1},{:.1},{:.1})",
-                        ride.m, ride.p[0], ride.p[1], ride.p[2]
+                        "0x{:016X}@({:.1},{:.1},{:.1}) doors={:06b} torn={:06b} windows={:08b} body={:?} engine={:?} siren={} wreck={} version=0x{:08X}",
+                        ride.m, ride.p[0], ride.p[1], ride.p[2], ride.dr, ride.db, ride.wb, ride.bh, ride.eh, ride.sr, ride.dd, ride.pr
                     ))
                     .or_else(|| peer.seat.as_ref().map(|s| format!("passenger of {} seat {}", s.o, s.s)))
                     .unwrap_or_else(|| "-".into())
@@ -305,6 +336,12 @@ fn main() {
                 world_line = line.clone();
                 println!("probe: the host's world ({}):{line}", list.len());
             }
+        }
+        // LinkoArts: what the other players' games send of their spawns and their police.
+        for (uid, list, _) in shared.peer_spawns() {
+            let police = list.iter().filter(|s| s.police()).count();
+            let sirens = list.iter().filter(|s| s.f & entities::SIREN != 0).count();
+            println!("probe: spawns of {uid}: {} ({police} police, {sirens} sirens on)", list.len());
         }
         std::thread::sleep(Duration::from_millis(500));
     }

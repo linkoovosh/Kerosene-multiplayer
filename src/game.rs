@@ -23,6 +23,9 @@ use crate::net;
 use crate::proto::{Gun, Ride, Shot, World};
 use crate::share::{Local, Peer, Shared, Status};
 
+// LinkoArts: cars, stars, police and grenades the same on every screen.
+mod world_sync;
+
 // ---- Win32 -----------------------------------------------------------------
 
 type Module = *mut c_void;
@@ -1523,7 +1526,7 @@ unsafe fn ride_of(hook: &Hook, ped: Entity) -> Option<Ride> {
     if m == 0 {
         return None;
     }
-    Some(Ride { m, p: unsafe { coords(hook, car) }, h: unsafe { heading(hook, car) } })
+    Some(Ride::at(m, unsafe { coords(hook, car) }, unsafe { heading(hook, car) }))
 }
 
 /// Turns a replicated car's engine over, so it idles, revs and sounds like the
@@ -1734,6 +1737,7 @@ unsafe fn seen_of(hook: &Hook, e: Entity) -> entities::Seen {
         k: if vehicle { entities::VEHICLE } else { entities::PED },
         w,
         hp,
+        ..entities::Seen::default()
     }
 }
 
@@ -2549,7 +2553,7 @@ unsafe fn weapon_of(hook: &Hook, ped: Entity) -> u32 {
 unsafe fn gun_of(hook: &Hook, ped: Entity) -> Gun {
     let [a, b] = ped.cells();
     let shooting = unsafe { cell(hook, id::IS_PED_SHOOTING, &[a, b]) } & 0xFF != 0;
-    Gun { w: unsafe { weapon_of(hook, ped) }, sg: shooting }
+    Gun { w: unsafe { weapon_of(hook, ped) }, sg: shooting, ..Gun::default() }
 }
 
 /// The way an entity is facing: the line its shot goes down.
@@ -2673,7 +2677,17 @@ unsafe fn shoot_bullet(hook: &Hook, shot: Shot, ignore: Entity) {
 /// game's, and a hash it cannot fire is not one.
 unsafe fn replay_shots(hook: &Hook, shared: &Shared, puppets: &HashMap<String, Puppet>, me: Entity) {
     let feet = if me.valid() { Some(unsafe { coords(hook, me) }) } else { None };
+    let explosions = CONFIG.get().is_some_and(|c| c.explosions);
     for (from, mut shot) in shared.take_shots().into_iter().take(MAX_REPLAY) {
+        // LinkoArts: a grenade that went off in its thrower's game goes off here; its throw,
+        // which an older mod fires as a round, is left to that.
+        if explosions && shot.ex.is_some() {
+            unsafe { world_sync::explode(hook, &shot, feet) };
+            continue;
+        }
+        if explosions && shot.th {
+            continue;
+        }
         if shot.w == 0 || shot.dm <= 0 {
             continue;
         }
@@ -2883,7 +2897,11 @@ impl Gunplay {
             return;
         }
         self.last = now;
-        shared.fire(unsafe { aimed_shot(hook, ped, gun) });
+        let mut shot = unsafe { aimed_shot(hook, ped, gun) };
+        // LinkoArts: a grenade's own explosion follows (`world_sync`): a mod that draws it
+        // fires nothing for the throw.
+        shot.th = CONFIG.get().is_some_and(|c| c.explosions) && unsafe { world_sync::thrown(hook, gun.w) };
+        shared.fire(shot);
     }
 }
 
@@ -3813,7 +3831,14 @@ unsafe fn seat_driver(
         return;
     }
     remote.driver_retry = now + Duration::from_secs(3);
-    let Ok(key) = model::key_of(DRIVER_MODEL) else { return };
+    // LinkoArts: a police car is driven by the officer its sender's game had at the wheel.
+    let key = match world_sync::driver_model(&mut remote.look, &remote.seen) {
+        Some(officer) => officer,
+        None => {
+            let Ok(key) = model::key_of(DRIVER_MODEL) else { return };
+            key
+        }
+    };
     if !unsafe { stream.ready(hook, key, now) } {
         return;
     }
@@ -3913,8 +3938,10 @@ fn ride_velocity(at: [f32; 3], goal: [f32; 3], vel: [f32; 3]) -> [f32; 3] {
 /// A peer in a car: makes the car once, sits the puppet in it, and drives the
 /// car to where the packets say -- aimed at where it is going, not where it
 /// was, so four packets a second do not read as four jumps.
+#[allow(clippy::too_many_arguments)]
 unsafe fn ride_along(
     hook: &Hook,
+    cfg: &Config,
     stream: &mut Stream,
     spawner: &mut create::Spawner,
     puppet: &mut Puppet,
@@ -3958,6 +3985,8 @@ unsafe fn ride_along(
                     sit_in(hook, puppet.entity, car, DRIVER_SEAT);
                 }
                 puppet.ride = Some(car);
+                // LinkoArts: a new copy is given all of what the car has.
+                puppet.sync.look = crate::sync::CarLook::default();
                 puppet.p = ride.p;
                 puppet.h = ride.h;
                 puppet.to = ride.p;
@@ -4016,6 +4045,8 @@ unsafe fn ride_along(
                 sit_in(hook, puppet.entity, car, DRIVER_SEAT);
             }
         }
+        // LinkoArts: its doors, windows, health, siren and version, as its driver's game has them.
+        world_sync::dress_ride(hook, cfg, &mut puppet.sync, car, &ride);
     }
     true
 }
@@ -4084,6 +4115,8 @@ struct Puppet {
     aloft_said: Instant,
     aloft_lines: u8,
     aloft_unsaid: u32,
+    /// LinkoArts: what the copy of this player's car and the double have been given (`world_sync`).
+    sync: world_sync::PuppetSync,
 }
 
 /// A puppet drawn for one of the host's own peds or vehicles: what it looked
@@ -4113,6 +4146,8 @@ struct Remote {
     fresh: bool,
     /// When the entity is looked at even without a new packet.
     next_check: Instant,
+    /// LinkoArts: a police car's version and siren, as given to this copy (`world_sync`).
+    look: world_sync::CopyLook,
 }
 
 /// Takes a client's copy of one of the host's entities away: the car and the
@@ -4386,6 +4421,7 @@ impl Neighbourhood {
                                     speed: 1.0,
                                     fresh: true,
                                     next_check: now,
+                                    look: world_sync::CopyLook::default(),
                                 },
                             );
                         }
@@ -4453,6 +4489,9 @@ impl Neighbourhood {
                             give_body(hook, entity);
                             if remote.seen.k == entities::VEHICLE {
                                 start_engine(hook, entity);
+                                // LinkoArts: a police car in its police version, its siren on.
+                                remote.look = world_sync::CopyLook::default();
+                                world_sync::dress_copy(hook, cfg, &mut remote.look, entity, &remote.seen);
                             } else {
                                 give_gait(hook, entity);
                                 // A copy of the host's ped is meant to be hurt
@@ -4488,6 +4527,7 @@ impl Neighbourhood {
                 continue;
             }
             if remote.seen.k == entities::VEHICLE {
+                unsafe { world_sync::dress_copy(hook, cfg, &mut remote.look, remote.entity, &remote.seen) };
                 unsafe { seat_driver(hook, stream, spawner, remote, cfg, now) };
                 unsafe { drive_to(hook, remote, dt, now, fresh) };
             } else {
@@ -4544,17 +4584,23 @@ struct Spawns {
     next_read: Instant,
     /// What the log last said of Kerosene's spawn events.
     said: Option<bool>,
+    /// LinkoArts: how many empty lists in a row have gone out.
+    empties: u8,
 }
 
 impl Spawns {
     fn new() -> Spawns {
-        Spawns { crowds: HashMap::new(), next_read: Instant::now(), said: None }
+        Spawns { crowds: HashMap::new(), next_read: Instant::now(), said: None, empties: 0 }
     }
 
     /// This player's own spawns that still exist, for the others when this player is a client.
     /// Returns them all (with whether each is a vehicle), for the host's street to leave out
     /// nothing it did before.
-    unsafe fn publish(&mut self, hook: &Hook, shared: &Shared, ped: Entity, cfg: &Config, now: Instant) {
+    ///
+    /// LinkoArts: `police` (the police around a player with stars, see `world_sync`) goes on the
+    /// same packet, whatever this player's role: the host's street leaves it out.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn publish(&mut self, hook: &Hook, shared: &Shared, ped: Entity, cfg: &Config, now: Instant, police: &[entities::Seen]) {
         let took = crate::addon::subscribed();
         if took.is_some() && took != self.said {
             self.said = took;
@@ -4572,8 +4618,10 @@ impl Spawns {
             return;
         }
         self.next_read = now + Duration::from_millis(1000 / cfg.ent_hz.clamp(1, 10) as u64);
-        let mine = crate::addon::spawned();
-        if shared.status().role == "host" || !ped.valid() || (mine.is_empty() && shared.local_spawns().is_none()) {
+        // The host's own spawns are in its street already; its police is not.
+        let host = shared.status().role == "host";
+        let mine = if host { Vec::new() } else { crate::addon::spawned() };
+        if !ped.valid() || (mine.is_empty() && police.is_empty() && shared.local_spawns().is_none()) {
             shared.set_local_spawns(None);
             return;
         }
@@ -4594,6 +4642,18 @@ impl Spawns {
         }
         list.sort_by(|a, b| apart(here, a.p).total_cmp(&apart(here, b.p)));
         list.truncate(MAX_OWN_SPAWNS);
+        list.extend(police.iter().copied());
+        // An empty list goes out a few times, so the others take the last copies away at once,
+        // and then nothing goes at all.
+        if list.is_empty() {
+            self.empties = self.empties.saturating_add(1);
+            if self.empties > entities::MISSES {
+                shared.set_local_spawns(None);
+                return;
+            }
+        } else {
+            self.empties = 0;
+        }
         shared.set_local_spawns(Some(list));
     }
 
@@ -4927,11 +4987,11 @@ const LOAD_EVERY: Duration = Duration::from_secs(10);
 
 /// LinkoArts: the parts of a pass, each one's longest since the last load line (ns), so the
 /// line says which part a long pass spent its time in.
-const PART_NAMES: [&str; 16] = [
+const PART_NAMES: [&str; 18] = [
     "own player", "world", "shots out", "street out", "street in", "spawns out", "spawns in", "sweep",
-    "models", "players", "shots in", "fight", "names", "hud", "outfits", "shapes",
+    "models", "players", "shots in", "fight", "names", "hud", "outfits", "shapes", "police out", "car state",
 ];
-static PART_WORST: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static PART_WORST: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 
 /// LinkoArts: the time since `*last` goes to part `i`'s longest; `*last` moves on.
 fn part_done(i: usize, last: &mut Instant) {
@@ -5018,6 +5078,7 @@ unsafe extern "system" fn script_main() {
     let mut legs_test = LegsTest::new(Instant::now());
     let mut dresser = Dresser::default();
     let mut load = Load::new(Instant::now());
+    let mut sync = world_sync::WorldSync::new(Instant::now());
     let mut last = Instant::now();
     loop {
         let now = Instant::now();
@@ -5038,6 +5099,7 @@ unsafe extern "system" fn script_main() {
                 &mut combat,
                 &mut legs_test,
                 &mut dresser,
+                &mut sync,
                 dt,
                 now,
             )
@@ -5066,6 +5128,7 @@ unsafe fn tick(
     combat: &mut Gunplay,
     legs_test: &mut LegsTest,
     dresser: &mut Dresser,
+    sync: &mut world_sync::WorldSync,
     dt: f32,
     now: Instant,
 ) {
@@ -5078,6 +5141,8 @@ unsafe fn tick(
     // LinkoArts: the car this player drives or sits in (not another player's copy): where the
     // others' passengers in it are seated.
     let mut own_car: Option<Entity> = None;
+    // LinkoArts: this game's own stars (`wanted_sync`, `police_sync`).
+    let mut wanted = 0;
     if ped.valid() {
         let p = unsafe { coords(hook, ped) };
         let h = unsafe { heading(hook, ped) };
@@ -5096,12 +5161,24 @@ unsafe fn tick(
             }
             None => (if car_in.is_some() { unsafe { ride_of(hook, ped) } } else { None }, None),
         };
+        // LinkoArts: the car goes out with its doors, windows, health, siren and version.
+        let car_at = Instant::now();
+        let vehicle = vehicle.map(|ride| unsafe { sync.own_car(hook, cfg, car_in, ride, now) });
+        PART_WORST[17].fetch_max(car_at.elapsed().as_nanos() as u64, Ordering::Relaxed);
         own_car = if seat.is_none() { car_in } else { None };
         if car_in.is_none() && !dead {
             let rides: Vec<Entity> = puppets.values().filter_map(|p| p.ride).collect();
             unsafe { board(hook, ped, &rides, now) };
         }
         gun = unsafe { gun_of(hook, ped) };
+        // What this game has: the host sends it, the clients copy it.
+        let world = unsafe { world_of(hook, ped) };
+        wanted = world.wl;
+        // LinkoArts: the player's own stars, and a reload, ride on the gun.
+        if cfg.wanted_sync {
+            gun.wl = world.wl.clamp(0, 5) as u8;
+        }
+        gun.rl = unsafe { world_sync::reloading(hook, cfg, ped) };
         if vehicle.is_none() && !dead {
             on_foot = Some((p, h));
         }
@@ -5116,19 +5193,19 @@ unsafe fn tick(
             model: unsafe { cell(hook, id::GET_ENTITY_MODEL, &ped.cells()) },
             seat,
         }));
-        // What this game has: the host sends it, the clients copy it.
-        shared.set_local_world(Some(unsafe { world_of(hook, ped) }));
+        shared.set_local_world(Some(world));
     } else {
         shared.set_local(None);
         shared.set_local_world(None);
     }
     part_done(0, &mut part_at);
-    unsafe { follow(hook, shared, ped, applied, now) };
+    unsafe { follow(hook, shared, ped, applied, cfg.host_wanted, now) };
     part_done(1, &mut part_at);
     // The local player's round, and the other players' rounds fired here.
     if ped.valid() {
         unsafe { combat.fire(hook, shared, ped, gun, now) };
     }
+    unsafe { sync.throws(hook, cfg, shared, ped, gun, now) };
     // The puppets this mod drew are ours, not the world's to read back.
     // So are the copies of the other players' spawns.
     let mut made: Vec<Entity> = puppets
@@ -5142,15 +5219,20 @@ unsafe fn tick(
         })
         .collect();
     made.extend(spawns.made());
+    part_done(2, &mut part_at);
+    // LinkoArts: the police around this player while they have stars: on the packet of this
+    // player's spawns, not in the host's street (whose copies would have no siren).
+    unsafe { sync.police(hook, cfg, shared, ped, wanted, &made, now) };
+    made.extend(sync.police_entities());
+    part_done(16, &mut part_at);
     // The world's peds and vehicles: ours out when we are the host, the host's
     // in when we are a client.
-    part_done(2, &mut part_at);
     unsafe { neighbourhood.publish(hook, shared, ped, cfg, now, &made) };
     part_done(3, &mut part_at);
     unsafe { neighbourhood.follow(hook, spawner, shared, cfg, dt, now) };
     part_done(4, &mut part_at);
     // What the players' mods spawned: ours out when we are a client, the others' in.
-    unsafe { spawns.publish(hook, shared, ped, cfg, now) };
+    unsafe { spawns.publish(hook, shared, ped, cfg, now, &sync.police_seen()) };
     part_done(5, &mut part_at);
     unsafe { spawns.follow(hook, spawner, shared, cfg, dt, now) };
     part_done(6, &mut part_at);
@@ -5240,6 +5322,7 @@ unsafe fn tick(
             aloft_said: now,
             aloft_lines: 0,
             aloft_unsaid: 0,
+            sync: world_sync::PuppetSync::default(),
         });
         // The look the player has: their own model, when their mod says it and this game makes
         // it; on foot only (a ped is not swapped out of a car it sits in).
@@ -5352,6 +5435,8 @@ unsafe fn tick(
                 );
             }
         }
+        // LinkoArts: the player reloads: so does the double.
+        unsafe { world_sync::reload(hook, cfg, &mut puppet.sync, puppet.entity, peer.gun.rl) };
         if puppet.name != peer.name {
             puppet.name = peer.name.clone();
         }
@@ -5400,7 +5485,7 @@ unsafe fn tick(
                 );
             }
             let along = unsafe {
-                ride_along(hook, &mut neighbourhood.stream, spawner, puppet, ride, dt, now)
+                ride_along(hook, cfg, &mut neighbourhood.stream, spawner, puppet, ride, dt, now)
             };
             if along {
                 // Seated: whatever walk it was on ended at the door, and the
@@ -7269,6 +7354,15 @@ unsafe fn name_tags(hook: &Hook, peers: &[(String, crate::share::Peer)], puppets
             text(hook, &label, x + 0.0012, y + 0.0016, size, alpha.min(0xB0), 1); // black, a shadow
             text(hook, &label, x, y, size, (ink::TEXT & 0xFFFF_FF00) | alpha, 1);
         }
+        // LinkoArts: the player's stars, over their name.
+        let stars = crate::sync::stars(peer.gun.wl);
+        if !stars.is_empty() {
+            let up = y - size * 1.35;
+            unsafe {
+                text(hook, &stars, x + 0.0012, up + 0.0016, size, alpha.min(0xB0), 1);
+                text(hook, &stars, x, up, size, (ink::WARN & 0xFFFF_FF00) | alpha, 1);
+            }
+        }
     }
 }
 
@@ -7351,7 +7445,7 @@ unsafe fn world_of(hook: &Hook, ped: Entity) -> World {
 
 /// Copies the host's world into this game, when this is a client.  The host
 /// itself returns at once: its world is the one being copied.
-unsafe fn follow(hook: &Hook, shared: &Shared, ped: Entity, applied: &mut Applied, now: Instant) {
+unsafe fn follow(hook: &Hook, shared: &Shared, ped: Entity, applied: &mut Applied, host_wanted: bool, now: Instant) {
     if shared.status().role != "client" {
         return;
     }
@@ -7383,7 +7477,9 @@ unsafe fn follow(hook: &Hook, shared: &Shared, ped: Entity, applied: &mut Applie
         }
         applied.weather = world.wt;
     }
-    if ped.valid() && world.wl != applied.wanted {
+    // LinkoArts: each player has their own stars now (`wanted_sync`); the host's are forced on
+    // the clients only when `host_wanted` asks for the old way.
+    if host_wanted && ped.valid() && world.wl != applied.wanted {
         let [a, b] = ped.cells();
         unsafe {
             call(hook, id::CLEAR_PLAYER_WANTED_LEVEL, &[a, b]);
@@ -7476,9 +7572,11 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
     // Held down: who is in the lobby, right under the pill, and gone the moment
     // the key is let go.  The same width as the pill, so the two read as one
     // block and neither moves under the other.
-    let mut names: Vec<(&str, bool)> = Vec::with_capacity(players);
-    names.push(("you", true));
-    names.extend(peers.iter().map(|(_, peer)| (peer.name.as_str(), false)));
+    // LinkoArts: each player's stars beside their name.
+    let mine = shared.local().map(|l| l.gun.wl).unwrap_or(0);
+    let mut names: Vec<(&str, bool, u8)> = Vec::with_capacity(players);
+    names.push(("you", true, mine));
+    names.extend(peers.iter().map(|(_, peer)| (peer.name.as_str(), false, peer.gun.wl)));
     let top = top + STATUS_HEIGHT + 0.006;
     let height = LIST_HEAD + names.len() as f32 * LIST_LINE + 0.006;
     unsafe {
@@ -7509,7 +7607,7 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
                 2,
             );
         }
-        for (i, (name, you)) in names.iter().enumerate() {
+        for (i, (name, you, wl)) in names.iter().enumerate() {
             let y = top + LIST_HEAD + i as f32 * LIST_LINE;
             rect(
                 hook,
@@ -7528,6 +7626,10 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
                 if *you { ink::TEXT } else { ink::DIM },
                 0,
             );
+            let stars = crate::sync::stars(*wl);
+            if !stars.is_empty() {
+                text(hook, &stars, left + LIST_WIDTH - 0.090, y + 0.001, LIST_SIZE, ink::WARN, 2);
+            }
             if *you && !status.role.is_empty() {
                 text(
                     hook,
