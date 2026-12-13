@@ -2444,7 +2444,10 @@ unsafe fn readable(p: u64, n: usize) -> bool {
         {
             return false;
         }
-        page = page.saturating_add(0x1000);
+        // LinkoArts: on to the next region, not the next page: one VirtualQuery per page made a
+        // check of a large range (the ped pool) cost hundreds of system calls.
+        let next = (info.base as u64).saturating_add(info.region_size as u64);
+        page = if next > page { next } else { page.saturating_add(0x1000) };
     }
     true
 }
@@ -5962,6 +5965,17 @@ unsafe fn ped_is(fns: &ShapeFns, ped: u64, e: Entity) -> bool {
     r.a == e.a && r.b == e.b
 }
 
+/// Whether `ped`, a slot of a pool already checked to be readable, is the entity `e` stands for:
+/// as [`ped_is`] without a system call per ped.
+unsafe fn pool_ped_is(fns: &ShapeFns, ped: u64, e: Entity) -> bool {
+    if unsafe { ((ped + 0x20) as *const u64).read_unaligned() } < 0x1_0000 {
+        return false;
+    }
+    let mut r = EntityRef::default();
+    unsafe { (fns.entity_to_ref)(ped, &mut r, 2) };
+    r.a == e.a && r.b == e.b
+}
+
 /// The ped `e` stands for, found by walking the ped pool (not for every tick).
 unsafe fn ped_of(fns: &ShapeFns, e: Entity) -> u64 {
     let pool = unsafe { rd64(fns.base + PED_POOL_RVA) };
@@ -5973,16 +5987,21 @@ unsafe fn ped_of(fns: &ShapeFns, e: Entity) -> u64 {
     if storage < 0x1_0000 || !(0x40..=0x4000).contains(&stride) || capacity == 0 || capacity > 16_384 || mask == 0 {
         return 0;
     }
+    // LinkoArts: the slots and the whole storage checked once; each ped was checked with system
+    // calls of its own, and a walk took 180-560 ms in players' logs (the online stutter).
     if !unsafe { readable(slots, capacity as usize * 4) } {
         return 0;
     }
+    // A storage not readable as a whole (pages of it not committed) keeps the old check per ped.
+    let whole = unsafe { readable(storage, (capacity * stride) as usize) };
     for i in 0..capacity {
         let state = unsafe { ((slots + i * 4) as *const u32).read_unaligned() };
         if state & mask != mask {
             continue;
         }
         let ped = storage + i * stride;
-        if unsafe { ped_is(fns, ped, e) } {
+        let found = if whole { unsafe { pool_ped_is(fns, ped, e) } } else { unsafe { ped_is(fns, ped, e) } };
+        if found {
             return ped;
         }
     }
@@ -6001,6 +6020,10 @@ struct Shaped {
     fights: HashMap<u32, u16>,
     fights_since: Option<Instant>,
     told: bool,
+    /// LinkoArts: when the ped found is next checked to still be this copy's, and how many walks
+    /// of the pool in a row found none (each waits longer).
+    checked_at: Option<Instant>,
+    misses: u32,
 }
 
 /// LinkoArts: reads this player's body shape once a second, and keeps each other player's copy
@@ -6070,9 +6093,13 @@ impl Shaper {
             if entry.since.is_some_and(|at| now < at + DRESS_SETTLE) {
                 continue;
             }
-            // Its ped: checked every tick (a ped gone frees its memory), looked for at most one a tick.
-            if entry.ped != 0 && !unsafe { ped_is(&fns, entry.ped, entry.entity) } {
-                entry.ped = 0;
+            // Its ped: checked twice a second (a ped gone frees its memory), looked for at most one a
+            // tick; a copy whose ped is not found is looked for less and less often (2 s up to 30 s).
+            if entry.ped != 0 && entry.checked_at.is_none_or(|at| now >= at) {
+                entry.checked_at = Some(now + Duration::from_millis(500));
+                if !unsafe { ped_is(&fns, entry.ped, entry.entity) } {
+                    entry.ped = 0;
+                }
             }
             if entry.ped == 0 {
                 if walked || entry.look_at.is_some_and(|at| now < at) {
@@ -6081,9 +6108,13 @@ impl Shaper {
                 walked = true;
                 entry.ped = unsafe { ped_of(&fns, entry.entity) };
                 if entry.ped == 0 {
-                    entry.look_at = Some(now + Duration::from_secs(2));
+                    entry.misses = entry.misses.saturating_add(1);
+                    let wait = (2u64 << entry.misses.min(4)).min(30);
+                    entry.look_at = Some(now + Duration::from_secs(wait));
                     continue;
                 }
+                entry.misses = 0;
+                entry.checked_at = Some(now + Duration::from_millis(500));
             }
             // The size, every tick: the game copies its own back when it moves the body.
             if let Some(size) = shape.size {
