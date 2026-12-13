@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -4813,6 +4813,28 @@ unsafe extern "system" fn on_key(key: u32, _repeats: u16, _scan: u8, _extended: 
 /// How often a lobby's log says what the mod's own pass costs.
 const LOAD_EVERY: Duration = Duration::from_secs(10);
 
+/// LinkoArts: the parts of a pass, each one's longest since the last load line (ns), so the
+/// line says which part a long pass spent its time in.
+const PART_NAMES: [&str; 16] = [
+    "own player", "world", "shots out", "street out", "street in", "spawns out", "spawns in", "sweep",
+    "models", "players", "shots in", "fight", "names", "hud", "outfits", "shapes",
+];
+static PART_WORST: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// LinkoArts: the time since `*last` goes to part `i`'s longest; `*last` moves on.
+fn part_done(i: usize, last: &mut Instant) {
+    let now = Instant::now();
+    PART_WORST[i].fetch_max(now.duration_since(*last).as_nanos() as u64, Ordering::Relaxed);
+    *last = now;
+}
+
+/// LinkoArts: the three slowest parts since the last line, and a new start.
+fn slowest_parts() -> String {
+    let mut all: Vec<(u64, &str)> = PART_WORST.iter().zip(PART_NAMES).map(|(w, n)| (w.swap(0, Ordering::Relaxed), n)).collect();
+    all.sort_by(|a, b| b.0.cmp(&a.0));
+    all.iter().take(3).map(|(ns, n)| format!("{n} {:.1} ms", *ns as f64 / 1e6)).collect::<Vec<_>>().join(", ")
+}
+
 /// What the mod's own pass costs the game: how many passes a second, how long
 /// one takes and the longest of them.  A stutter that is the mod's shows here;
 /// one that is the game's own (or the emulator's) does not.
@@ -4839,10 +4861,11 @@ impl Load {
             return None;
         }
         let line = format!(
-            "load: {:.0} passes a second, {:.2} ms each, the longest {:.1} ms",
+            "load: {:.0} passes a second, {:.2} ms each, the longest {:.1} ms; the slowest parts: {}",
             self.passes as f32 / over.as_secs_f32(),
             self.total.as_secs_f32() * 1000.0 / self.passes as f32,
-            self.worst.as_secs_f32() * 1000.0
+            self.worst.as_secs_f32() * 1000.0,
+            slowest_parts()
         );
         *self = Load::new(now);
         Some(line)
@@ -4925,6 +4948,7 @@ unsafe fn tick(
     now: Instant,
 ) {
     // The local player, which only we are authoritative on.
+    let mut part_at = Instant::now();
     let ped = unsafe { entity_of(hook, id::PLAYER_PED_ID, &[]) };
     let mut gun = Gun::default();
     // The same player, when alive and on foot: who the legs test is laid for.
@@ -4957,7 +4981,9 @@ unsafe fn tick(
         shared.set_local(None);
         shared.set_local_world(None);
     }
+    part_done(0, &mut part_at);
     unsafe { follow(hook, shared, ped, applied, now) };
+    part_done(1, &mut part_at);
     // The local player's round, and the other players' rounds fired here.
     if ped.valid() {
         unsafe { combat.fire(hook, shared, ped, gun, now) };
@@ -4977,16 +5003,23 @@ unsafe fn tick(
     made.extend(spawns.made());
     // The world's peds and vehicles: ours out when we are the host, the host's
     // in when we are a client.
+    part_done(2, &mut part_at);
     unsafe { neighbourhood.publish(hook, shared, ped, cfg, now, &made) };
+    part_done(3, &mut part_at);
     unsafe { neighbourhood.follow(hook, spawner, shared, cfg, dt, now) };
+    part_done(4, &mut part_at);
     // What the players' mods spawned: ours out when we are a client, the others' in.
     unsafe { spawns.publish(hook, shared, ped, cfg, now) };
+    part_done(5, &mut part_at);
     unsafe { spawns.follow(hook, spawner, shared, cfg, dt, now) };
+    part_done(6, &mut part_at);
     unsafe { neighbourhood.sweep(hook, cfg, ped, &made, now) };
+    part_done(7, &mut part_at);
 
     if let Some(note) = unsafe { models.poll(hook, now) } {
         log_line(hook, &note);
     }
+    part_done(8, &mut part_at);
     let ready = models.ready();
     // The reading of the ground just under a ped is tried on the local player,
     // who stands on it, before it says anything of another (`legs::Gauge`).
@@ -5462,15 +5495,22 @@ unsafe fn tick(
         false
     });
 
+    part_done(9, &mut part_at);
     unsafe { replay_shots(hook, shared, puppets, ped) };
+    part_done(10, &mut part_at);
     if let Ok(mut fight) = FIGHT.lock() {
         unsafe { fight.get_or_insert_with(Fight::default).tick(hook, shared, cfg, ped, puppets, &peers, now) };
     }
+    part_done(11, &mut part_at);
     unsafe { name_tags(hook, &peers, puppets) };
+    part_done(12, &mut part_at);
     unsafe { hud(hook, shared) };
+    part_done(13, &mut part_at);
     if cfg.outfit_sync {
         unsafe { dresser.tick(hook, shared, ped, puppets, &peers, now) };
+        part_done(14, &mut part_at);
         unsafe { dresser.shaper.tick(hook, shared, puppets, &peers, now) };
+        part_done(15, &mut part_at);
     }
 }
 
