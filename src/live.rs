@@ -169,6 +169,9 @@ impl Live {
                 text.push_str(&format!("[player]\nname={}\nstate={state}\n", one_line(&name)));
             }
         }
+        // LinkoArts: a LinkoArts server's greeting, the sign-in and the shop, last, in sections
+        // of their own (an F10 that does not know them reads past them).
+        text.push_str(&crate::account::status_text(&status.account));
         let _ = std::fs::write(&self.status, text);
     }
 

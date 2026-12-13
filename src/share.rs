@@ -82,6 +82,8 @@ pub struct Status {
     /// LinkoArts: what came of the last `Multi/command.ini` (`<id>:ok` or
     /// `<id>:error:<reason>`); empty until the first one.
     pub command: String,
+    /// LinkoArts: a LinkoArts server's greeting, the sign-in and the profile (`crate::account`).
+    pub account: crate::account::AccountState,
 }
 
 /// A public lobby the service lists (LinkoArts: `Multi/lobbies.ini` for F10).
@@ -141,6 +143,9 @@ pub enum Command {
     Leave,
     /// Fetch the public lobby list again.
     Refresh,
+    /// LinkoArts: dial again and sign in with what `settings.ini` says now, back into the lobby
+    /// the settings name if the mod was staying out (sent away, or no sign-in).
+    Redial,
 }
 
 pub struct Shared {
@@ -199,6 +204,21 @@ pub struct Shared {
     /// LinkoArts: the lobby's server made this player the world's owner after the one before
     /// left (LinkoArts' own server, `promote`); cleared with each new session.
     promoted: AtomicBool,
+    /// LinkoArts: F10's orders for the server's account (`crate::account`), for the net thread.
+    account_asks: Mutex<Vec<AccountAsk>>,
+    /// LinkoArts: the saved character's clothes and body, to put on this player's ped (the
+    /// fiber's `Dresser` and `Shaper` take them).
+    restore_outfit: Mutex<Option<Vec<u64>>>,
+    restore_shape: Mutex<Option<crate::shape::Shape>>,
+}
+
+/// LinkoArts: an order of F10's welcome page for the server, with the order's id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountAsk {
+    /// Buy a shop item (`buy { item }`).
+    Buy { id: String, item: String },
+    /// Save this player's look as their character (`character_save`).
+    SaveCharacter { id: String },
 }
 
 /// The public lobby list, and what went wrong fetching it.
@@ -238,6 +258,9 @@ impl Shared {
             kill_feed: Mutex::new(Vec::new()),
             faces: Mutex::new(HashMap::new()),
             promoted: AtomicBool::new(false),
+            account_asks: Mutex::new(Vec::new()),
+            restore_outfit: Mutex::new(None),
+            restore_shape: Mutex::new(None),
             peers: Mutex::new(HashMap::new()),
             status: Mutex::new(Status::default()),
             commands: Mutex::new(Vec::new()),
@@ -655,6 +678,46 @@ impl Shared {
         out
     }
 
+    /// LinkoArts: an order for the server's account, sent by the net thread.
+    pub fn ask_account(&self, ask: AccountAsk) {
+        if let Ok(mut asks) = self.account_asks.lock() {
+            asks.push(ask);
+        }
+    }
+
+    pub fn take_account_asks(&self) -> Vec<AccountAsk> {
+        self.account_asks.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default()
+    }
+
+    /// LinkoArts: the saved character to put on this player (its clothes and its body).
+    pub fn set_restore(&self, look: &crate::account::Look) {
+        if let Ok(mut slot) = self.restore_outfit.lock() {
+            *slot = look.outfit.clone();
+        }
+        if let Ok(mut slot) = self.restore_shape.lock() {
+            *slot = look.shape.clone();
+        }
+    }
+
+    /// The clothes still to put on this player; [`Shared::restored_outfit`] once they are.
+    pub fn restore_outfit(&self) -> Option<Vec<u64>> {
+        self.restore_outfit.lock().ok().and_then(|r| r.clone())
+    }
+
+    /// The clothes `fold` are on: nothing left to put on (unless another set came meanwhile).
+    pub fn restored_outfit(&self, fold: u64) {
+        if let Ok(mut slot) = self.restore_outfit.lock()
+            && slot.as_deref().is_some_and(|keys| crate::outfit::fold(keys) == fold)
+        {
+            *slot = None;
+        }
+    }
+
+    /// The body to give this player, once.
+    pub fn take_restore_shape(&self) -> Option<crate::shape::Shape> {
+        self.restore_shape.lock().ok().and_then(|mut r| r.take())
+    }
+
     pub fn status(&self) -> Status {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
@@ -663,6 +726,11 @@ impl Shared {
         if let Ok(mut status) = self.status.lock() {
             f(&mut status);
         }
+    }
+
+    /// [`Shared::update`] that says what `f` returned (`None` when the lock was poisoned).
+    pub fn update_with<T>(&self, f: impl FnOnce(&mut Status) -> T) -> Option<T> {
+        self.status.lock().ok().map(|mut status| f(&mut status))
     }
 }
 

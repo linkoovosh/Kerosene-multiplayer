@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::account::{self, Accounts, Kind, Welcome};
 use crate::config::Config;
 use crate::entities::Seen;
 use crate::live::Live;
 use crate::netio::{self, Url};
 use crate::proto::{self, Gun, Lobby, LobbiesResponse, Message, Node, NodesResponse, Shot, State};
-use crate::share::{Command, Peer, Room, Shared};
+use crate::share::{AccountAsk, Command, Peer, Room, Shared};
 use crate::ws::{Event, Ws};
 
 /// Where the net thread writes what happened.
@@ -211,6 +212,15 @@ impl Want {
                 shared.bump_epoch();
             }
             Command::Refresh => shared.ask_lobbies(),
+            Command::Redial => {
+                if self.target == Some(Target::Idle) {
+                    self.target = None;
+                }
+                self.idle = false;
+                self.rejoin = false;
+                shared.bump_epoch();
+                (log)("multi: dialling again to sign in");
+            }
         }
     }
 }
@@ -265,6 +275,7 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                 s.room.clear();
                 s.lobby.clear();
                 s.error.clear();
+                s.account.offline();
                 s.note = if cfg.enabled {
                     "Multi: out of the lobby (F10 > Linkomods > Party)".into()
                 } else {
@@ -307,13 +318,30 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                 if why.starts_with("mod_outdated") {
                     backoff = backoff.max(30);
                 }
+                // LinkoArts: a server that wants a sign-in this game has not got waits for one
+                // (a new `mur_token` from the launcher ends the wait at once); one that sent the
+                // player away is not dialled again until F10 says so.
+                if why.starts_with("auth_required") {
+                    backoff = backoff.max(30);
+                }
+                let sent_away = sent_away(&why);
+                if sent_away {
+                    want.target = Some(Target::Idle);
+                    want.rejoin = false;
+                    want.idle = true;
+                    want.made = None;
+                }
                 shared.update(|s| {
                     s.connected = false;
                     s.error = why.clone();
                     s.players.clear();
                     s.role.clear();
                     s.note = format!("Multi: {why}");
+                    s.account.waiting.clear();
                 });
+                if sent_away {
+                    continue;
+                }
                 shared.clear_peers();
                 shared.set_world(None);
                 shared.clear_remotes();
@@ -444,7 +472,7 @@ fn session(
     };
     let mut failure = String::new();
     for node in order {
-        match attach(shared, cfg, log, node, target, epoch) {
+        match attach(shared, live, cfg, log, node, target, epoch) {
             Ok(mut joined) => {
                 want.rejoin = false;
                 if creates && let Some(again) = back_to(&joined) {
@@ -491,6 +519,7 @@ struct Joined {
 /// Dials one node, says who we are, and enters (or creates) the lobby.
 fn attach(
     shared: &Shared,
+    live: &Live,
     cfg: &Config,
     log: &Log,
     node: &Node,
@@ -523,6 +552,19 @@ fn attach(
     if !answered.is_empty() && answered != node.id {
         return Err(format!("the node answered as {answered}, not {}", node.id));
     }
+
+    // LinkoArts: a LinkoArts server's greeting, and its sign-in when it keeps accounts.
+    greet(&mut ws, shared, live, cfg, log)?;
+    // Signed in: the lobby lists this player under the account's name.
+    let signed = shared.status().account.signed.map(|s| s.name).filter(|n| !n.is_empty());
+    let named;
+    let cfg = match signed {
+        Some(name) => {
+            named = Config { name, ..cfg.clone() };
+            &named
+        }
+        None => cfg,
+    };
 
     // The menu changed its mind while we were shaking hands: drop this one.
     if epoch != shared.epoch() {
@@ -688,6 +730,10 @@ fn relay(
                 "relay",
                 json!({ "lobby_id": lobby_id, "data": { "t": "k", "by": by } }),
             ))?;
+        }
+        // LinkoArts: F10's welcome page: a purchase, or the look saved as the character.
+        for ask in shared.take_account_asks() {
+            send_account_ask(ws, shared, ask, log)?;
         }
         // The host's neighbourhood: the peds and the vehicles around it, on
         // their own packet, so a client can rebuild what it would not see.
@@ -1008,6 +1054,13 @@ fn handle(
 ) -> Result<bool, String> {
     let message = Message::parse(text)?;
     if let Some((code, why)) = message.error() {
+        // LinkoArts: an order of F10's refused (no tokens, MurCHAT away…): the session goes on.
+        if account::is_answer(code) {
+            (log)(&format!("multi: the server refused: {code} {why}"));
+            let code = code.to_string();
+            shared.update(|s| s.account.refused(&code));
+            return Ok(false);
+        }
         (log)(&format!("multi: node error {code}: {why}"));
         return Err(format!("{code}: {why}"));
     }
@@ -1144,7 +1197,40 @@ fn handle(
         }
         "kicked" => {
             let why = message.text("reason");
+            // LinkoArts: F10 says why; the mod stays out until the player picks a lobby again.
+            let reason: String = why.chars().take(200).collect();
+            shared.update(|s| s.account.kicked = if reason.is_empty() { "kicked".into() } else { reason.clone() });
             Err(format!("kicked from the lobby: {why}"))
+        }
+        // LinkoArts: the server's side of the account (`crate::account`).
+        "welcome" => {
+            let welcome = Welcome::parse(&message.payload);
+            (log)(&format!("multi: the server greets: {}", welcome.server));
+            shared.update(|s| {
+                let key = s.account.key.clone();
+                s.account.greet(welcome, &key);
+            });
+            Ok(false)
+        }
+        "auth_ok" => {
+            let restore = shared.update_with(|s| s.account.signed_in(&message.payload));
+            if let Some(character) = restore.flatten() {
+                restore_character(shared, &character, log);
+            }
+            Ok(false)
+        }
+        "profile" => {
+            shared.update(|s| {
+                if let Some(p) = s.account.profile.as_mut() {
+                    p.merge(&message.payload);
+                }
+            });
+            Ok(false)
+        }
+        "ok" => {
+            (log)(&format!("multi: the server did {}", message.text("op")));
+            shared.update(|s| s.account.done(&message.payload));
+            Ok(false)
         }
         // LinkoArts' own server: the world's owner left and this player owns it now.
         "promote" => {
@@ -1161,11 +1247,214 @@ fn handle(
             Ok(true)
         }
         "notice" => {
-            (log)(&format!("multi: notice {}: {}", message.text("code"), message.text("message")));
+            (log)(&format!(
+                "multi: notice {}: {}{}",
+                message.text("code"),
+                message.text("message"),
+                message.text("text")
+            ));
             Ok(false)
         }
         _ => Ok(false),
     }
+}
+
+/// LinkoArts: what ends a session for good until the player chooses again: the server sent
+/// this player away (`kicked`) or does not let them in (`banned`).
+fn sent_away(why: &str) -> bool {
+    why.starts_with("kicked") || why.starts_with("banned")
+}
+
+/// How long a LinkoArts server's `welcome` is waited for after `hello_ack` (it is sent with it,
+/// so it is there at once; a server that sends none costs this much once per dial).
+const WELCOME_WAIT: Duration = Duration::from_millis(800);
+
+/// How long a sign-in may take: the server asks MurCHAT about a `mur_token`.
+const LOGIN_WAIT: Duration = Duration::from_secs(15);
+
+/// LinkoArts: the server's greeting, then the sign-in if it keeps accounts: MurCHAT's one-time
+/// token first, then the 30-day one.  A server that requires one and gets none ends the dial
+/// (`auth_required`); one that bans this player too (`banned`).
+fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, log: &Log) -> Result<(), String> {
+    // ROCKNITE's own nodes greet nobody: no wait for them.
+    let welcome = if cfg.nodes_url.contains("rocknite-studio.com") {
+        None
+    } else {
+        wait_welcome(ws, WELCOME_WAIT)?
+    };
+    let Some(welcome) = welcome else {
+        shared.update(|s| s.account.offline());
+        return Ok(());
+    };
+    let key = account::welcome_key(&welcome, &cfg.nodes_url);
+    let accounts = welcome.accounts;
+    (log)(&format!(
+        "multi: the server greets: {} (accounts {}, {} rules, {} in the shop)",
+        welcome.server,
+        accounts.word(),
+        welcome.rules.len(),
+        welcome.shop.len()
+    ));
+    shared.update(|s| {
+        s.account.sign_out();
+        s.account.greet(welcome, &key);
+    });
+    if accounts == Accounts::Off {
+        return Ok(());
+    }
+    // The file as it is now: the launcher may have written a new token since the dial.
+    let now = live.config();
+    let tries = account::logins(accounts, &now.mur_token, &now.mur_token_server, &now.token, &cfg.nodes_url);
+    let mut failed = ("no_token".to_string(), String::new());
+    for (kind, payload) in tries {
+        ws.send_text(&proto::envelope("login", payload))?;
+        match wait_auth(ws, LOGIN_WAIT)? {
+            Ok(ok) => {
+                (log)(&format!("multi: signed in{}", if ok.payload.get("new").and_then(Value::as_bool) == Some(true) { " (a new account)" } else { "" }));
+                keep_tokens(live, kind, &ok.text("token"));
+                let restore = shared.update_with(|s| s.account.signed_in(&ok.payload));
+                if let Some(character) = restore.flatten() {
+                    restore_character(shared, &character, log);
+                }
+                return Ok(());
+            }
+            Err((code, why)) => {
+                (log)(&format!("multi: sign-in refused: {code}"));
+                // A MurCHAT token is spent or bad unless MurCHAT was not there to say so; a
+                // 30-day token refused is over.
+                if code != "murchat_unavailable" {
+                    forget_token(live, kind);
+                }
+                if code == "banned" {
+                    let why2 = why.clone();
+                    shared.update(|s| {
+                        s.account.auth_error = "banned".into();
+                        s.account.auth_message = why2.chars().take(200).collect();
+                        s.account.kicked = s.account.auth_message.clone();
+                    });
+                    return Err(format!("banned: {why}"));
+                }
+                failed = (code, why);
+            }
+        }
+    }
+    let (code, why) = failed;
+    shared.update(|s| {
+        s.account.need_login = true;
+        s.account.auth_error = code.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(40).collect();
+        s.account.auth_message = why.chars().take(200).collect();
+    });
+    if accounts == Accounts::Required {
+        return Err(format!("auth_required: no sign-in ({code})"));
+    }
+    Ok(())
+}
+
+/// The server's `welcome`, if it sends one before `within` is out.
+fn wait_welcome(ws: &mut Ws, within: Duration) -> Result<Option<Welcome>, String> {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        match ws.next(Duration::from_millis(50))? {
+            Some(Event::Text(text)) => {
+                let message = Message::parse(&text)?;
+                if message.op == "welcome" {
+                    return Ok(Some(Welcome::parse(&message.payload)));
+                }
+                if let Some((code, why)) = message.error() {
+                    return Err(format!("{code}: {why}"));
+                }
+            }
+            Some(Event::Closed) => return Err("the node closed the connection".into()),
+            None => {}
+        }
+    }
+    Ok(None)
+}
+
+/// The answer to `login`: `auth_ok`, or the error's code and message.
+fn wait_auth(ws: &mut Ws, within: Duration) -> Result<Result<Message, (String, String)>, String> {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        match ws.next(Duration::from_millis(50))? {
+            Some(Event::Text(text)) => {
+                let message = Message::parse(&text)?;
+                if message.op == "auth_ok" {
+                    return Ok(Ok(message));
+                }
+                if let Some((code, why)) = message.error() {
+                    return Ok(Err((code.to_string(), why.to_string())));
+                }
+            }
+            Some(Event::Closed) => return Err("the node closed the connection".into()),
+            None => {}
+        }
+    }
+    Err("the server did not answer the sign-in".into())
+}
+
+/// A sign-in that worked: the server's 30-day token kept, MurCHAT's one-time one let go.
+fn keep_tokens(live: &Live, kind: Kind, token: &str) {
+    let mut cfg = live.config();
+    if kind == Kind::Mur {
+        cfg.mur_token.clear();
+    }
+    if !token.is_empty() {
+        cfg.token = token.chars().filter(|c| !c.is_whitespace()).take(512).collect();
+    }
+    live.save(&cfg);
+}
+
+/// A token the server refused, out of the settings.
+fn forget_token(live: &Live, kind: Kind) {
+    let mut cfg = live.config();
+    match kind {
+        Kind::Mur => cfg.mur_token.clear(),
+        Kind::Token => cfg.token.clear(),
+    }
+    live.save(&cfg);
+}
+
+/// The saved character put on this player: its clothes and body (the fiber does it).
+fn restore_character(shared: &Shared, character: &Value, log: &Log) {
+    let look = account::Look::parse(character);
+    if look.is_empty() {
+        return;
+    }
+    (log)(&format!(
+        "multi: putting the saved character on ({} items{})",
+        look.outfit.as_ref().map_or(0, Vec::len),
+        if look.shape.is_some() { ", the body" } else { "" }
+    ));
+    shared.set_restore(&look);
+}
+
+/// One order of F10's welcome page, sent to the server.
+fn send_account_ask(ws: &mut Ws, shared: &Shared, ask: AccountAsk, log: &Log) -> Result<(), String> {
+    match ask {
+        AccountAsk::Buy { id, item } => {
+            (log)(&format!("multi: buying {item}"));
+            shared.update(|s| s.account.waiting.push((id, "buy".into())));
+            ws.send_text(&proto::envelope("buy", json!({ "item": item })))?;
+        }
+        AccountAsk::SaveCharacter { id } => {
+            let model = shared.local().map_or(0, |l| l.model);
+            let character = account::character(
+                model,
+                shared.local_outfit().as_deref(),
+                shared.local_shape().as_ref(),
+                shared.local_face().as_ref(),
+            );
+            shared.update(|s| s.account.waiting.push((id, "character_save".into())));
+            let Some(character) = character else {
+                shared.update(|s| s.account.refused("not_read"));
+                return Ok(());
+            };
+            (log)("multi: saving the character on the server");
+            shared.update(|s| s.account.saving = Some(character.clone()));
+            ws.send_text(&proto::envelope("character_save", json!({ "character": character })))?;
+        }
+    }
+    Ok(())
 }
 
 fn wait_for(ws: &mut Ws, op: &str, within: Duration) -> Result<Message, String> {
@@ -1568,5 +1857,277 @@ mod tests {
         );
         handle(&shared, &state, &mut players, &mut ping, &log).unwrap();
         assert_eq!(shared.peers()[0].1.model, 1234);
+    }
+
+    // ---- LinkoArts: a LinkoArts server's greeting, sign-in and shop, against a fake server ----
+
+    /// A WebSocket server of one connection, as much of one as the tests need.
+    struct Fake {
+        s: std::net::TcpStream,
+    }
+
+    impl Fake {
+        fn accept(listener: &std::net::TcpListener) -> Fake {
+            use base64::Engine;
+            use sha1::Digest;
+            use std::io::{Read, Write};
+            let (mut s, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                s.read_exact(&mut b).unwrap();
+                head.push(b[0]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            let key = head
+                .lines()
+                .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-key")).map(|(_, v)| v.trim().to_string()))
+                .unwrap();
+            let mut h = sha1::Sha1::new();
+            h.update(key.as_bytes());
+            h.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let accept = base64::engine::general_purpose::STANDARD.encode(h.finalize());
+            write!(s, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
+            Fake { s }
+        }
+
+        fn send(&mut self, op: &str, payload: Value) {
+            use std::io::Write;
+            let text = proto::envelope(op, payload);
+            let mut frame = vec![0x81u8];
+            if text.len() < 126 {
+                frame.push(text.len() as u8);
+            } else {
+                frame.push(126);
+                frame.extend_from_slice(&(text.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(text.as_bytes());
+            self.s.write_all(&frame).unwrap();
+        }
+
+        fn recv(&mut self) -> Value {
+            use std::io::Read;
+            let mut h = [0u8; 2];
+            self.s.read_exact(&mut h).unwrap();
+            let mut len = u64::from(h[1] & 0x7F);
+            if len == 126 {
+                let mut l = [0u8; 2];
+                self.s.read_exact(&mut l).unwrap();
+                len = u64::from(u16::from_be_bytes(l));
+            } else if len == 127 {
+                let mut l = [0u8; 8];
+                self.s.read_exact(&mut l).unwrap();
+                len = u64::from_be_bytes(l);
+            }
+            let mut mask = [0u8; 4];
+            self.s.read_exact(&mut mask).unwrap();
+            let mut data = vec![0u8; len as usize];
+            self.s.read_exact(&mut data).unwrap();
+            for (i, b) in data.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+            serde_json::from_slice(&data).unwrap()
+        }
+    }
+
+    /// A temporary `settings.ini` with `text`, and the [`Live`] over it.
+    fn settings(name: &str, text: &str) -> (std::path::PathBuf, Live) {
+        let dir = std::env::temp_dir().join(format!("kerosene-multi-net-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.ini");
+        std::fs::write(&file, text).unwrap();
+        let live = Live::new(file.clone(), dir.join("status.ini"), Config::default());
+        live.reload();
+        (file, live)
+    }
+
+    /// Runs `server` on a fake server's one connection while `client` dials it.
+    fn against<T>(server: impl FnOnce(Fake) + Send + 'static, client: impl FnOnce(&mut Ws, &Config) -> T) -> T {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || server(Fake::accept(&listener)));
+        let mut ws = Ws::connect(&Url::parse(&format!("ws://127.0.0.1:{port}/ws")).unwrap()).unwrap();
+        let cfg = Config { nodes_url: format!("http://127.0.0.1:{port}/nodes.json"), ..Config::default() };
+        let out = client(&mut ws, &cfg);
+        handle.join().unwrap();
+        out
+    }
+
+    fn welcome_payload(accounts: &str) -> Value {
+        json!({
+            "server": "LinkoArts", "motd": "Добро пожаловать", "rules": ["Без читов"],
+            "accounts": accounts, "min_release": 6, "spawn": null,
+            "shop": [{ "id": "character_edit", "title": "Смена внешности", "price": 50 }]
+        })
+    }
+
+    #[test]
+    fn a_server_with_accounts_is_signed_in_to_with_murchats_token_and_the_character_comes_back() {
+        let (file, live) = settings("mur", "enabled=1\nmur_token=one-time\n");
+        let shared = Shared::new();
+        let log: Log = Arc::new(|_| {});
+        let sent = account::character(7, Some(&[0x1_0000_0002]), None, None).unwrap();
+        let result = against(
+            move |mut fake| {
+                fake.send("welcome", welcome_payload("required"));
+                let login = fake.recv();
+                assert_eq!(login["op"], "login");
+                assert_eq!(login["payload"], json!({ "mur_token": "one-time" }));
+                fake.send(
+                    "auth_ok",
+                    json!({ "account": 17, "name": "Linko", "token": "thirty-days", "role": "player", "new": false,
+                            "profile": { "money": 300, "character": sent, "mur_tokens": 120, "playtime_s": 5 } }),
+                );
+            },
+            |ws, cfg| greet(ws, &shared, &live, cfg, &log),
+        );
+        assert_eq!(result, Ok(()));
+        let account = shared.status().account;
+        assert_eq!(account.signed.as_ref().map(|s| s.name.as_str()), Some("Linko"));
+        assert!(account.welcome_pending);
+        assert_eq!(account.profile.as_ref().and_then(|p| p.mur_tokens), Some(120));
+        assert_eq!(account.edit(), account::Edit::Paid);
+        assert_eq!(shared.restore_outfit(), Some(vec![0x1_0000_0002]), "the saved clothes go on");
+        // The one-time token is spent; the 30-day one is kept for the next sign-in.
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\nmur_token=\n") && text.contains("\ntoken=thirty-days\n"), "{text}");
+    }
+
+    #[test]
+    fn a_bad_murchat_token_falls_back_to_the_kept_one() {
+        let (file, live) = settings("fallback", "enabled=1\nmur_token=old\ntoken=kept\n");
+        let shared = Shared::new();
+        let log: Log = Arc::new(|_| {});
+        let result = against(
+            |mut fake| {
+                fake.send("welcome", welcome_payload("optional"));
+                assert_eq!(fake.recv()["payload"], json!({ "mur_token": "old" }));
+                fake.send("error", json!({ "code": "bad_login", "message": "expired" }));
+                assert_eq!(fake.recv()["payload"], json!({ "token": "kept" }));
+                fake.send("auth_ok", json!({ "account": 3, "name": "Linko", "token": "", "role": "admin", "new": true, "profile": { "money": 0, "character": null } }));
+            },
+            |ws, cfg| greet(ws, &shared, &live, cfg, &log),
+        );
+        assert_eq!(result, Ok(()));
+        let account = shared.status().account;
+        assert_eq!(account.edit(), account::Edit::Free, "a new player's first look is free");
+        assert_eq!(account.signed.unwrap().role, "admin");
+        assert!(shared.restore_outfit().is_none());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\nmur_token=\n") && text.contains("\ntoken=kept\n"), "{text}");
+    }
+
+    #[test]
+    fn a_server_that_requires_a_sign_in_this_game_has_not_got_says_so() {
+        let (_, live) = settings("none", "enabled=1\n");
+        let shared = Shared::new();
+        let log: Log = Arc::new(|_| {});
+        let result = against(|mut fake| fake.send("welcome", welcome_payload("required")), |ws, cfg| greet(ws, &shared, &live, cfg, &log));
+        assert!(result.unwrap_err().starts_with("auth_required"));
+        let account = shared.status().account;
+        assert!(account.need_login);
+        assert_eq!(account.auth_error, "no_token");
+        assert!(account.welcome.is_some(), "the greeting is shown all the same");
+
+        // Optional: the game plays without one.
+        let (_, live) = settings("optional", "enabled=1\n");
+        let shared = Shared::new();
+        let result = against(|mut fake| fake.send("welcome", welcome_payload("optional")), |ws, cfg| greet(ws, &shared, &live, cfg, &log));
+        assert_eq!(result, Ok(()));
+        assert!(shared.status().account.need_login);
+
+        // Banned: the dial ends, and the reason is kept for F10.
+        let (_, live) = settings("banned", "enabled=1\ntoken=t\n");
+        let shared = Shared::new();
+        let result = against(
+            |mut fake| {
+                fake.send("welcome", welcome_payload("optional"));
+                let _ = fake.recv();
+                fake.send("error", json!({ "code": "banned", "message": "читы, до 20.12" }));
+            },
+            |ws, cfg| greet(ws, &shared, &live, cfg, &log),
+        );
+        assert!(sent_away(&result.unwrap_err()));
+        assert_eq!(shared.status().account.kicked, "читы, до 20.12");
+    }
+
+    #[test]
+    fn an_old_server_greets_nobody_and_nothing_waits_long() {
+        let (_, live) = settings("old", "enabled=1\ntoken=t\n");
+        let shared = Shared::new();
+        let log: Log = Arc::new(|_| {});
+        let started = Instant::now();
+        let result = against(|_fake| std::thread::sleep(Duration::from_millis(1200)), |ws, cfg| greet(ws, &shared, &live, cfg, &log));
+        assert_eq!(result, Ok(()));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(shared.status().account, account::AccountState::default());
+    }
+
+    #[test]
+    fn a_purchase_and_a_save_go_to_the_server_and_their_answers_come_back() {
+        let shared = Shared::new();
+        let log: Log = Arc::new(|_| {});
+        shared.update(|s| {
+            s.account.greet(account::Welcome::parse(&welcome_payload("required")), "k");
+            s.account.signed_in(&json!({ "account": 1, "name": "Linko", "profile": { "money": 0, "character": { "v": 1 }, "mur_tokens": 120 } }));
+        });
+        shared.set_local_outfit(vec![5, 6]);
+        let shape = crate::shape::Shape { size: None, controls: vec![(0x12, 0.5)] }.tidy();
+        shared.set_local_shape(shape.clone());
+        let wire = crate::shape::to_wire(&shape);
+        against(
+            move |mut fake| {
+                let buy = fake.recv();
+                assert_eq!((buy["op"].as_str(), &buy["payload"]), (Some("buy"), &json!({ "item": "character_edit" })));
+                let save = fake.recv();
+                assert_eq!(save["op"], "character_save");
+                assert_eq!(save["payload"]["character"]["w"], json!(crate::outfit::to_wire(&[5, 6])));
+                assert_eq!(save["payload"]["character"]["b"], wire);
+            },
+            |ws, _| {
+                send_account_ask(ws, &shared, AccountAsk::Buy { id: "41".into(), item: "character_edit".into() }, &log).unwrap();
+                send_account_ask(ws, &shared, AccountAsk::SaveCharacter { id: "42".into() }, &log).unwrap();
+            },
+        );
+        let mut players = Vec::new();
+        let mut ping = 0;
+        // The server's answers: the purchase taken (and the balance), the save refused for want
+        // of tokens: neither ends the session.
+        handle(&shared, r#"{"v":1,"op":"ok","payload":{"op":"buy","item":"character_edit"}}"#, &mut players, &mut ping, &log).unwrap();
+        handle(&shared, r#"{"v":1,"op":"profile","payload":{"mur_tokens":70}}"#, &mut players, &mut ping, &log).unwrap();
+        let account = shared.status().account;
+        assert_eq!(account.answer, "41:buy:ok");
+        assert_eq!(account.edit(), account::Edit::Bought);
+        assert_eq!(account.profile.as_ref().unwrap().mur_tokens, Some(70));
+        handle(&shared, r#"{"v":1,"op":"ok","payload":{"op":"character_save"}}"#, &mut players, &mut ping, &log).unwrap();
+        let account = shared.status().account;
+        assert_eq!(account.answer, "42:character_save:ok");
+        assert_eq!(account.edit(), account::Edit::Paid, "the next change is paid for again");
+        assert!(account.profile.unwrap().character.unwrap().get("w").is_some());
+        // A refusal answers the order waiting and the session goes on.
+        shared.update(|s| s.account.waiting.push(("43".into(), "buy".into())));
+        let refused = handle(&shared, r#"{"v":1,"op":"error","payload":{"code":"insufficient_tokens","message":"мало"}}"#, &mut players, &mut ping, &log);
+        assert_eq!(refused, Ok(false));
+        assert_eq!(shared.status().account.answer, "43:buy:error:insufficient_tokens");
+        // Kicked: the reason is kept and the session ends.
+        let kicked = handle(&shared, r#"{"v":1,"op":"kicked","payload":{"reason":"AFK"}}"#, &mut players, &mut ping, &log);
+        assert!(sent_away(&kicked.unwrap_err()));
+        assert_eq!(shared.status().account.kicked, "AFK");
+    }
+
+    #[test]
+    fn the_status_file_carries_the_account_for_f10() {
+        let dir = std::env::temp_dir().join(format!("kerosene-multi-net-status-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let live = Live::new(dir.join("settings.ini"), dir.join("status.ini"), Config::default());
+        let mut status = crate::share::Status { enabled: true, connected: true, name: "Linko".into(), players: vec!["Linko".into(), "Ann".into()], ..Default::default() };
+        status.account.greet(account::Welcome::parse(&welcome_payload("required")), "k");
+        live.publish(&status, 2);
+        let text = std::fs::read_to_string(dir.join("status.ini")).unwrap();
+        let account = text.find("[account]").unwrap();
+        assert!(text.find("[player]").unwrap() < account, "the account comes after the players");
+        assert!(text[account..].contains("welcome=1\n"));
+        assert!(text[account..].contains("edit=local\n"));
     }
 }

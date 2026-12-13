@@ -255,9 +255,18 @@ fn main() {
     let mut last = String::new();
     let mut world_line = String::new();
     let mut seen_peer = false;
+    // LinkoArts: what a LinkoArts server said of the account, as `status.ini` has it.
+    let mut account_last = String::new();
     while Instant::now() < deadline {
         let status = shared.status();
         let peers = shared.peers();
+        let account = kerosene_multi::account::status_text(&status.account);
+        if account != account_last {
+            for line in account.lines() {
+                println!("probe: account {line}");
+            }
+            account_last = account;
+        }
         let line = format!(
             "probe: connected={} node={} code={} room={} ping={} peers={} players={}",
             status.connected,

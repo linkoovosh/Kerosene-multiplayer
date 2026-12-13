@@ -1,0 +1,684 @@
+//! LinkoArts: a LinkoArts server's greeting, the sign-in, the character kept on the server and
+//! the shop paid in MurCHAT's Mur tokens (`LinkoArts-Online-план.md`, «Протокол» and «Валюта
+//! онлайна»).
+//!
+//! The server says `welcome` right after `hello_ack`: its name, the message of the day, the
+//! rules, whether it keeps accounts (`off`, `optional`, `required`) and what its shop sells.  A
+//! server that keeps them is signed in to before `create_lobby`/`join`, with the one-time
+//! `mur_token=` LinkoArts Launcher writes into `Multi\settings.ini` (MurCHAT's account), else the
+//! 30-day `token=` a sign-in gave.  The answer, `auth_ok`, carries the player's profile: money,
+//! Mur tokens and the character saved there, which is put on this player's ped.
+//!
+//! F10 shows all of it from `Multi\status.ini` ([`status_text`]) and asks through
+//! `Multi\command.ini` (`welcome_done`, `buy`, `character_save`, `login`).  Only MurCHAT's server
+//! takes tokens: this mod asks the game server to (`buy`) and shows the balance it is told.
+//!
+//! Only what needs no game and no socket is here, so it can be tested.
+
+use serde_json::{Value, json};
+
+/// The shop item a repeat change of look is.
+pub const CHARACTER_EDIT: &str = "character_edit";
+
+/// Whether the server keeps accounts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Accounts {
+    /// No accounts: everybody plays under the name in the settings.
+    #[default]
+    Off,
+    /// A sign-in is taken, and playing without one is allowed.
+    Optional,
+    /// No lobby without a sign-in (`auth_required`).
+    Required,
+}
+
+impl Accounts {
+    pub fn parse(text: &str) -> Accounts {
+        match text {
+            "required" => Accounts::Required,
+            "optional" => Accounts::Optional,
+            _ => Accounts::Off,
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Accounts::Off => "off",
+            Accounts::Optional => "optional",
+            Accounts::Required => "required",
+        }
+    }
+}
+
+/// One thing the server's shop sells (`welcome.shop`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShopItem {
+    pub id: String,
+    pub title: String,
+    pub price: i64,
+}
+
+/// The server's `welcome`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Welcome {
+    pub server: String,
+    pub motd: String,
+    pub rules: Vec<String>,
+    pub accounts: Accounts,
+    pub min_release: u32,
+    pub shop: Vec<ShopItem>,
+}
+
+/// The most rules and shop items kept: what a server sends beyond it is not shown.
+const MOST: usize = 40;
+
+/// A text cut to `most` characters.
+fn cut(text: &str, most: usize) -> String {
+    text.chars().take(most).collect()
+}
+
+impl Welcome {
+    pub fn parse(payload: &Value) -> Welcome {
+        let text = |k: &str, most: usize| cut(payload.get(k).and_then(Value::as_str).unwrap_or_default(), most);
+        let rules = payload
+            .get("rules")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(|r| cut(r, 400))
+                    .filter(|r| !r.trim().is_empty())
+                    .take(MOST)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let shop = payload
+            .get("shop")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|item| {
+                        let id = item.get("id").and_then(Value::as_str)?;
+                        let price = item.get("price").and_then(Value::as_i64)?;
+                        (!id.is_empty() && price >= 0).then(|| ShopItem {
+                            id: cut(id, 64),
+                            title: cut(item.get("title").and_then(Value::as_str).unwrap_or(id), 100),
+                            price,
+                        })
+                    })
+                    .take(MOST)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Welcome {
+            server: text("server", 80),
+            motd: text("motd", 2000),
+            rules,
+            accounts: Accounts::parse(payload.get("accounts").and_then(Value::as_str).unwrap_or_default()),
+            min_release: payload.get("min_release").and_then(Value::as_u64).unwrap_or(0).min(u64::from(u32::MAX)) as u32,
+            shop,
+        }
+    }
+
+    /// What the shop asks for `item`, if it sells it.
+    pub fn price(&self, item: &str) -> Option<i64> {
+        self.shop.iter().find(|i| i.id == item).map(|i| i.price)
+    }
+}
+
+/// The player's profile on the server (`auth_ok.profile`, `profile`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Profile {
+    pub money: i64,
+    /// `None`: no character saved yet (the first one is free).
+    pub character: Option<Value>,
+    /// MurCHAT's balance; `None` without MurCHAT.
+    pub mur_tokens: Option<i64>,
+    pub playtime_s: u64,
+}
+
+impl Profile {
+    pub fn parse(payload: &Value) -> Profile {
+        Profile {
+            money: payload.get("money").and_then(Value::as_i64).unwrap_or(0),
+            character: payload.get("character").filter(|c| c.is_object()).cloned(),
+            mur_tokens: payload.get("mur_tokens").and_then(Value::as_i64),
+            playtime_s: payload.get("playtime_s").and_then(Value::as_u64).unwrap_or(0),
+        }
+    }
+
+    /// A `profile` message: only what it names changes (a server may send only the money).
+    pub fn merge(&mut self, payload: &Value) {
+        if let Some(money) = payload.get("money").and_then(Value::as_i64) {
+            self.money = money;
+        }
+        if let Some(character) = payload.get("character") {
+            self.character = character.is_object().then(|| character.clone());
+        }
+        if let Some(tokens) = payload.get("mur_tokens") {
+            self.mur_tokens = tokens.as_i64();
+        }
+        if let Some(time) = payload.get("playtime_s").and_then(Value::as_u64) {
+            self.playtime_s = time;
+        }
+    }
+}
+
+/// Who this player is signed in as (`auth_ok`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Signed {
+    pub account: i64,
+    pub name: String,
+    pub role: String,
+    /// The account was made by this sign-in.
+    pub new: bool,
+}
+
+/// What the editor button of F10's welcome page does now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edit {
+    /// Not signed in: the editor opens, nothing can be saved on the server.
+    Local,
+    /// No character saved yet, or a server without a shop: free.
+    Free,
+    /// A change of look has to be bought first (`buy character_edit`).
+    Paid,
+    /// Bought, not saved yet.
+    Bought,
+}
+
+impl Edit {
+    pub fn word(self) -> &'static str {
+        match self {
+            Edit::Local => "local",
+            Edit::Free => "free",
+            Edit::Paid => "paid",
+            Edit::Bought => "bought",
+        }
+    }
+}
+
+/// Everything about the server's accounts this game knows, for `status.ini` and F10's orders.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AccountState {
+    /// The greeting of the server dialled, `None` for a server that sends none.
+    pub welcome: Option<Welcome>,
+    /// The welcome page is to open (a server's greeting not yet answered with «Играть»).
+    pub welcome_pending: bool,
+    /// The greeting's key (see [`welcome_key`]), and the one answered last with «Играть».
+    pub key: String,
+    pub welcome_done: String,
+    pub signed: Option<Signed>,
+    pub profile: Option<Profile>,
+    /// The server wants a sign-in and this game has nothing to sign in with, or it failed.
+    pub need_login: bool,
+    /// Why the last sign-in failed (`bad_login`, `banned`, `auth_required`…), and what it said.
+    pub auth_error: String,
+    pub auth_message: String,
+    /// A change of look bought and not saved yet.
+    pub edit_bought: bool,
+    /// The character last put on this player's ped, so a reconnect does not do it again.
+    pub restored: Option<Value>,
+    /// What came of the last shop or save order: `buy:ok`, `buy:error:insufficient_tokens`,
+    /// `character_save:ok`…, with the order's id first (`<id>:buy:ok`) so F10 knows it is new.
+    pub answer: String,
+    /// The order that is waiting for the server, with its id: `buy`/`character_save`.
+    pub waiting: Vec<(String, String)>,
+    /// The character sent with `character_save`, kept until the server says `ok`.
+    pub saving: Option<Value>,
+    /// Why the server sent this player away (`kicked`, `banned`), shown until the next greeting.
+    pub kicked: String,
+}
+
+impl AccountState {
+    /// What the editor button does now.
+    pub fn edit(&self) -> Edit {
+        let (Some(_), Some(profile)) = (&self.signed, &self.profile) else { return Edit::Local };
+        if self.edit_bought {
+            return Edit::Bought;
+        }
+        let priced = self.welcome.as_ref().and_then(|w| w.price(CHARACTER_EDIT)).is_some_and(|p| p > 0);
+        if profile.character.is_none() || !priced {
+            Edit::Free
+        } else {
+            Edit::Paid
+        }
+    }
+
+    /// A new greeting: the page opens unless this server's was answered in this game already.
+    pub fn greet(&mut self, welcome: Welcome, key: &str) {
+        self.welcome_pending = self.welcome_done != key;
+        self.key = key.to_string();
+        self.welcome = Some(welcome);
+        self.kicked.clear();
+    }
+
+    /// The signed-in part forgotten (a new session, or a server without accounts).
+    pub fn sign_out(&mut self) {
+        self.signed = None;
+        self.profile = None;
+        self.edit_bought = false;
+        self.waiting.clear();
+        self.saving = None;
+        self.need_login = false;
+        self.auth_error.clear();
+        self.auth_message.clear();
+    }
+
+    /// Out of every server (the mod off, or out of the lobby): what this game remembers of the
+    /// greetings answered, the character put on and why it was sent away is kept.
+    pub fn offline(&mut self) {
+        *self = AccountState {
+            welcome_done: std::mem::take(&mut self.welcome_done),
+            restored: self.restored.take(),
+            kicked: std::mem::take(&mut self.kicked),
+            answer: std::mem::take(&mut self.answer),
+            ..AccountState::default()
+        };
+    }
+
+    /// «Играть»: the greeting answered, the page stays shut on this server from now on.
+    pub fn play(&mut self) {
+        self.welcome_pending = false;
+        self.welcome_done = self.key.clone();
+    }
+
+    /// `auth_ok`: who this is and their profile.  The character to put on this player's ped,
+    /// when it is not the one put on already.
+    pub fn signed_in(&mut self, payload: &Value) -> Option<Value> {
+        self.signed = Some(Signed {
+            account: payload.get("account").and_then(Value::as_i64).unwrap_or(0),
+            name: cut(payload.get("name").and_then(Value::as_str).unwrap_or_default(), 40),
+            role: cut(payload.get("role").and_then(Value::as_str).unwrap_or("player"), 20),
+            new: payload.get("new").and_then(Value::as_bool).unwrap_or(false),
+        });
+        let profile = Profile::parse(payload.get("profile").unwrap_or(&Value::Null));
+        self.need_login = false;
+        self.auth_error.clear();
+        self.auth_message.clear();
+        let character = profile.character.clone();
+        self.profile = Some(profile);
+        let character = character.filter(|c| self.restored.as_ref() != Some(c))?;
+        self.restored = Some(character.clone());
+        Some(character)
+    }
+
+    /// `ok`: an order the server carried out.
+    pub fn done(&mut self, payload: &Value) {
+        match payload.get("op").and_then(Value::as_str).unwrap_or_default() {
+            "buy" => {
+                if payload.get("item").and_then(Value::as_str) == Some(CHARACTER_EDIT) {
+                    self.edit_bought = true;
+                }
+                self.answered("buy", Ok(()));
+            }
+            "character_save" => {
+                if let Some(saved) = self.saving.take() {
+                    if let Some(p) = self.profile.as_mut() {
+                        p.character = Some(saved.clone());
+                    }
+                    // What is on the ped now is the character: a reconnect leaves it alone.
+                    self.restored = Some(saved);
+                }
+                self.edit_bought = false;
+                self.answered("character_save", Ok(()));
+            }
+            _ => {}
+        }
+    }
+
+    /// An `error` that answers the order waiting longest.
+    pub fn refused(&mut self, code: &str) {
+        let Some(op) = self.waiting.first().map(|(_, op)| op.clone()) else { return };
+        if op == "character_save" {
+            self.saving = None;
+        }
+        self.answered(&op, Err(code));
+    }
+
+    /// An order answered: `<id>:<op>:ok` or `<id>:<op>:error:<code>`; the oldest order waiting
+    /// for `op` is the one.
+    pub fn answered(&mut self, op: &str, outcome: Result<(), &str>) {
+        let id = match self.waiting.iter().position(|(_, o)| o == op) {
+            Some(at) => self.waiting.remove(at).0,
+            None => String::new(),
+        };
+        self.answer = match outcome {
+            Ok(()) => format!("{id}:{op}:ok"),
+            Err(code) => format!("{id}:{op}:error:{}", one_word(code)),
+        };
+    }
+}
+
+/// The key a server's greeting is remembered by: its name and where it is.
+pub fn welcome_key(welcome: &Welcome, nodes_url: &str) -> String {
+    format!("{}|{}", welcome.server, nodes_url)
+}
+
+/// What a code may be in `status.ini`: letters, digits and `_`.
+fn one_word(code: &str) -> String {
+    code.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(40).collect()
+}
+
+/// The error codes that answer an order (or a sign-in) and leave the session as it is.
+pub const ANSWERS: &[&str] = &[
+    "insufficient_tokens",
+    "murchat_unavailable",
+    "forbidden",
+    "unknown_item",
+    "bad_character",
+    "pay_first",
+    "not_signed_in",
+    "limit",
+    "rate_limited",
+];
+
+/// Whether an `error` code answers an order rather than ends the session.
+pub fn is_answer(code: &str) -> bool {
+    ANSWERS.contains(&code)
+}
+
+/// The sign-ins to try, in order: MurCHAT's one-time token first (the launcher wrote it for
+/// this start), then the 30-day token a sign-in gave.  Nothing for a server without accounts.
+///
+/// `mur_token_server`, when the launcher wrote one, names the server the MurCHAT token is for
+/// (a host, or a whole address): any other server is not given it.
+pub fn logins(accounts: Accounts, mur_token: &str, mur_token_server: &str, token: &str, nodes_url: &str) -> Vec<(Kind, Value)> {
+    if accounts == Accounts::Off {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if !mur_token.is_empty() && token_is_for(mur_token_server, nodes_url) {
+        out.push((Kind::Mur, json!({ "mur_token": mur_token })));
+    }
+    if !token.is_empty() {
+        out.push((Kind::Token, json!({ "token": token })));
+    }
+    out
+}
+
+/// Which of the settings' keys a sign-in used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Mur,
+    Token,
+}
+
+/// Whether the server at `nodes_url` is the one `server` names (empty: any).
+pub fn token_is_for(server: &str, nodes_url: &str) -> bool {
+    let server = server.trim();
+    if server.is_empty() {
+        return true;
+    }
+    host_of(server).eq_ignore_ascii_case(&host_of(nodes_url))
+}
+
+/// `host:port` of an address, with or without its scheme and path.
+fn host_of(address: &str) -> String {
+    let rest = address.split_once("://").map_or(address, |(_, r)| r);
+    rest.split('/').next().unwrap_or_default().to_string()
+}
+
+/// The character the server keeps: what the mod already sends of this player's look — the
+/// model (`m`, hex), the clothes (`w`, `crate::outfit`), the body (`b`, `crate::shape`) and the
+/// face (`h`, `crate::face`).  `None` when nothing of it is known yet (the game has not read it).
+pub fn character(
+    model: u64,
+    outfit: Option<&[u64]>,
+    shape: Option<&crate::shape::Shape>,
+    face: Option<&crate::face::Face>,
+) -> Option<Value> {
+    if outfit.is_none() && shape.is_none() && face.is_none() {
+        return None;
+    }
+    let mut c = json!({ "v": 1 });
+    if model != 0 {
+        c["m"] = Value::String(format!("{model:016X}"));
+    }
+    if let Some(keys) = outfit {
+        c["w"] = json!(crate::outfit::to_wire(keys));
+    }
+    if let Some(shape) = shape {
+        c["b"] = Value::String(crate::shape::to_wire(shape));
+    }
+    if let Some(face) = face {
+        c["h"] = Value::String(crate::face::to_wire(face));
+    }
+    Some(c)
+}
+
+/// A saved character, read back: what of it this mod understands.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Look {
+    pub model: u64,
+    pub outfit: Option<Vec<u64>>,
+    pub shape: Option<crate::shape::Shape>,
+    pub face: Option<crate::face::Face>,
+}
+
+impl Look {
+    pub fn parse(character: &Value) -> Look {
+        Look {
+            model: character
+                .get("m")
+                .and_then(Value::as_str)
+                .and_then(|m| u64::from_str_radix(m.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0),
+            outfit: character
+                .get("w")
+                .and_then(|w| serde_json::from_value::<Vec<String>>(w.clone()).ok())
+                .map(|words| crate::outfit::from_wire(&words))
+                .filter(|keys| !keys.is_empty()),
+            shape: character.get("b").and_then(Value::as_str).and_then(crate::shape::from_wire),
+            face: character.get("h").and_then(Value::as_str).and_then(crate::face::from_wire),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.outfit.is_none() && self.shape.is_none() && self.face.is_none()
+    }
+}
+
+/// The account part of `Multi\status.ini`, at its end: an `[account]` section with `server`, `motd`, `accounts`, `welcome` (1: the page is to open), `signed_in`,
+/// `account_role`, `money`, `mur_tokens` (empty without MurCHAT), `need_login`, `auth_error`,
+/// `character` (1: one is saved), `edit` (`local`, `free`, `paid`, `bought`), `edit_price`,
+/// `shop_answer`, `kicked`; then a `[rule]` section per rule (`text=`) and a `[shop]` section per
+/// item (`id=`, `title=`, `price=`).  Nothing at all when the server sent no greeting and
+/// nothing is signed in.
+pub fn status_text(state: &AccountState) -> String {
+    let mut text = String::new();
+    let line = |text: &mut String, k: &str, v: &str| text.push_str(&format!("{k}={}\n", one_line(v)));
+    let w = state.welcome.as_ref();
+    if w.is_none() && state.signed.is_none() && state.kicked.is_empty() && state.auth_error.is_empty() {
+        return text;
+    }
+    text.push_str("[account]\n");
+    line(&mut text, "server", w.map_or("", |w| w.server.as_str()));
+    line(&mut text, "motd", w.map_or("", |w| w.motd.as_str()));
+    line(&mut text, "accounts", w.map_or("off", |w| w.accounts.word()));
+    line(&mut text, "welcome", if state.welcome_pending && w.is_some() { "1" } else { "0" });
+    line(&mut text, "signed_in", state.signed.as_ref().map_or("", |s| s.name.as_str()));
+    line(&mut text, "account_role", state.signed.as_ref().map_or("", |s| s.role.as_str()));
+    let profile = state.profile.as_ref();
+    line(&mut text, "money", &profile.map_or(String::new(), |p| p.money.to_string()));
+    line(&mut text, "mur_tokens", &profile.and_then(|p| p.mur_tokens).map_or(String::new(), |t| t.to_string()));
+    line(&mut text, "need_login", if state.need_login { "1" } else { "0" });
+    line(&mut text, "auth_error", &state.auth_error);
+    line(&mut text, "auth_message", &state.auth_message);
+    line(&mut text, "character", if profile.is_some_and(|p| p.character.is_some()) { "1" } else { "0" });
+    line(&mut text, "edit", state.edit().word());
+    line(
+        &mut text,
+        "edit_price",
+        &w.and_then(|w| w.price(CHARACTER_EDIT)).map_or(String::new(), |p| p.to_string()),
+    );
+    line(&mut text, "shop_answer", &state.answer);
+    line(&mut text, "kicked", &state.kicked);
+    if let Some(w) = w {
+        for rule in &w.rules {
+            text.push_str("[rule]\n");
+            line(&mut text, "text", rule);
+        }
+        for item in &w.shop {
+            text.push_str("[shop]\n");
+            line(&mut text, "id", &item.id);
+            line(&mut text, "title", &item.title);
+            line(&mut text, "price", &item.price.to_string());
+        }
+    }
+    text
+}
+
+/// A value that stays on its line.
+fn one_line(value: &str) -> String {
+    value.chars().map(|c| if c == '\r' || c == '\n' { ' ' } else { c }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn welcome(accounts: &str, price: Option<i64>) -> Welcome {
+        let mut payload = json!({
+            "server": "LinkoArts",
+            "motd": "Добро пожаловать\nна сервер",
+            "rules": ["Без читов", "", "Уважайте других"],
+            "accounts": accounts,
+            "min_release": 6,
+            "spawn": null
+        });
+        if let Some(price) = price {
+            payload["shop"] = json!([{ "id": "character_edit", "title": "Смена внешности", "price": price }, { "title": "no id", "price": 1 }]);
+        }
+        Welcome::parse(&payload)
+    }
+
+    #[test]
+    fn the_greeting_is_read() {
+        let w = welcome("required", Some(50));
+        assert_eq!(w.server, "LinkoArts");
+        assert_eq!(w.accounts, Accounts::Required);
+        assert_eq!(w.rules, vec!["Без читов".to_string(), "Уважайте других".to_string()]);
+        assert_eq!(w.min_release, 6);
+        assert_eq!(w.shop.len(), 1, "an item with no id is left out");
+        assert_eq!(w.price(CHARACTER_EDIT), Some(50));
+        assert_eq!(Welcome::parse(&json!({})).accounts, Accounts::Off);
+        assert_eq!(Welcome::parse(&json!({ "accounts": "optional" })).accounts, Accounts::Optional);
+    }
+
+    #[test]
+    fn the_first_look_is_free_and_a_change_is_paid_for() {
+        let mut s = AccountState::default();
+        s.greet(welcome("optional", Some(50)), "k");
+        assert_eq!(s.edit(), Edit::Local, "not signed in");
+        s.signed = Some(Signed { account: 17, name: "Linko".into(), role: "player".into(), new: true });
+        s.profile = Some(Profile::default());
+        assert_eq!(s.edit(), Edit::Free, "no character yet");
+        s.profile.as_mut().unwrap().character = Some(json!({ "v": 1 }));
+        assert_eq!(s.edit(), Edit::Paid);
+        s.edit_bought = true;
+        assert_eq!(s.edit(), Edit::Bought);
+        // A server without a shop (the host's own) charges nothing.
+        s.edit_bought = false;
+        s.welcome = Some(welcome("optional", None));
+        assert_eq!(s.edit(), Edit::Free);
+    }
+
+    #[test]
+    fn a_greeting_already_answered_does_not_open_the_page_again() {
+        let mut s = AccountState::default();
+        let w = welcome("off", None);
+        let key = welcome_key(&w, "http://127.0.0.1:7795/nodes.json");
+        s.greet(w.clone(), &key);
+        assert!(s.welcome_pending);
+        s.welcome_pending = false;
+        s.welcome_done = key.clone();
+        s.greet(w.clone(), &key);
+        assert!(!s.welcome_pending, "a reconnect to the same server");
+        s.greet(w, "another|server");
+        assert!(s.welcome_pending);
+    }
+
+    #[test]
+    fn the_sign_ins_are_tried_mur_token_first() {
+        let url = "https://linkoarst-murchat.ru/linkoarts/online/nodes.json";
+        assert!(logins(Accounts::Off, "m", "", "t", url).is_empty());
+        let both = logins(Accounts::Required, "m", "", "t", url);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0], (Kind::Mur, json!({ "mur_token": "m" })));
+        assert_eq!(both[1], (Kind::Token, json!({ "token": "t" })));
+        // The MurCHAT token is for one server: another one is not given it.
+        let other = logins(Accounts::Optional, "m", "linkoarst-murchat.ru", "t", "http://95.1.2.3:7790/nodes.json");
+        assert_eq!(other, vec![(Kind::Token, json!({ "token": "t" }))]);
+        assert_eq!(logins(Accounts::Optional, "m", "https://linkoarst-murchat.ru/x", "", url).len(), 1);
+        assert!(logins(Accounts::Required, "", "", "", url).is_empty());
+    }
+
+    #[test]
+    fn a_profile_message_changes_only_what_it_names() {
+        let mut p = Profile::parse(&json!({ "money": 100, "character": { "v": 1 }, "mur_tokens": 120, "playtime_s": 60 }));
+        assert_eq!(p.mur_tokens, Some(120));
+        p.merge(&json!({ "mur_tokens": 70 }));
+        assert_eq!((p.money, p.mur_tokens, p.character.is_some()), (100, Some(70), true));
+        p.merge(&json!({ "mur_tokens": null, "money": 5 }));
+        assert_eq!((p.money, p.mur_tokens), (5, None));
+        assert_eq!(Profile::parse(&json!({ "character": null })).character, None);
+    }
+
+    #[test]
+    fn a_character_goes_to_the_server_and_comes_back() {
+        let shape = crate::shape::Shape { size: Some(0.05), controls: vec![(0x12, 0.25)] }.tidy();
+        let c = character(0x4892_BE1F_9E76_DE37, Some(&[0x1_0000_0002, 7]), Some(&shape), None).unwrap();
+        assert_eq!(c["m"], "4892BE1F9E76DE37");
+        assert!(c.get("h").is_none());
+        let look = Look::parse(&c);
+        assert_eq!(look.model, 0x4892_BE1F_9E76_DE37);
+        assert_eq!(look.outfit, Some(vec![0x1_0000_0002, 7]));
+        assert_eq!(look.shape.unwrap().fold(), shape.fold());
+        assert!(character(0, None, None, None).is_none(), "nothing read yet: nothing to save");
+        assert!(Look::parse(&json!({ "v": 1, "w": [] })).is_empty());
+    }
+
+    #[test]
+    fn an_order_is_answered_with_its_id() {
+        let mut s = AccountState::default();
+        s.waiting.push(("41".into(), "buy".into()));
+        s.waiting.push(("42".into(), "character_save".into()));
+        s.answered("character_save", Ok(()));
+        assert_eq!(s.answer, "42:character_save:ok");
+        s.answered("buy", Err("insufficient tokens!"));
+        assert_eq!(s.answer, "41:buy:error:insufficienttokens");
+        assert!(s.waiting.is_empty());
+        assert!(is_answer("insufficient_tokens"));
+        assert!(!is_answer("banned"));
+    }
+
+    #[test]
+    fn the_status_file_has_what_f10_shows() {
+        assert_eq!(status_text(&AccountState::default()), "", "an old server: nothing new in the file");
+        let mut s = AccountState::default();
+        s.greet(welcome("required", Some(50)), "k");
+        s.signed = Some(Signed { account: 17, name: "Linko".into(), role: "player".into(), new: false });
+        s.profile = Some(Profile { money: 300, character: Some(json!({})), mur_tokens: Some(120), playtime_s: 0 });
+        let text = status_text(&s);
+        for want in [
+            "[account]\nserver=LinkoArts\n",
+            "motd=Добро пожаловать на сервер\n",
+            "accounts=required\n",
+            "welcome=1\n",
+            "signed_in=Linko\n",
+            "money=300\n",
+            "mur_tokens=120\n",
+            "need_login=0\n",
+            "character=1\n",
+            "edit=paid\n",
+            "edit_price=50\n",
+            "[rule]\ntext=Без читов\n",
+            "[shop]\nid=character_edit\ntitle=Смена внешности\nprice=50\n",
+        ] {
+            assert!(text.contains(want), "{want:?} in {text}");
+        }
+        s.profile.as_mut().unwrap().mur_tokens = None;
+        assert!(status_text(&s).contains("mur_tokens=\n"), "no MurCHAT: no balance");
+    }
+}

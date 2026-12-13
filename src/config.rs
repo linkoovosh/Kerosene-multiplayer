@@ -98,6 +98,13 @@ pub struct Config {
     /// `2`: those, then the forced state held, the guided ways of the first
     /// runs, the carried double and the walk orders.
     pub legs_test: u8,
+    /// LinkoArts: MurCHAT's one-time token for a LinkoArts server's sign-in (10 minutes), written
+    /// by LinkoArts Launcher; spent by the sign-in, which then clears it (`crate::account`).
+    pub mur_token: String,
+    /// LinkoArts: the server that token is for (a host or an address); empty: any.
+    pub mur_token_server: String,
+    /// LinkoArts: the 30-day token a sign-in gave (`auth_ok.token`), for the next ones.
+    pub token: String,
 }
 
 impl Default for Config {
@@ -131,6 +138,9 @@ impl Default for Config {
             pvp: true,
             gait: crate::legs::AUTO,
             legs_test: 0,
+            mur_token: String::new(),
+            mur_token_server: String::new(),
+            token: String::new(),
         }
     }
 }
@@ -217,6 +227,9 @@ impl Config {
                 "outfit_sync" | "outfits" => {
                     cfg.outfit_sync = matches!(value.to_ascii_lowercase().as_str(), "1" | "on" | "yes" | "true")
                 }
+                "mur_token" => cfg.mur_token = value.chars().filter(|c| !c.is_whitespace()).take(512).collect(),
+                "mur_token_server" => cfg.mur_token_server = value.chars().take(200).collect(),
+                "token" => cfg.token = value.chars().filter(|c| !c.is_whitespace()).take(512).collect(),
                 "legs_test" => {
                     if let Ok(n) = value.parse::<u8>() {
                         cfg.legs_test = n.min(2);
@@ -341,6 +354,13 @@ impl Config {
              # gaits 12, 13, 3, 9, 0, 8, 10 and walk orders 1, 4, 5, 2, 6 after\n\
              # them.  Read when the game starts.\n\
              legs_test={}\n\
+             # LinkoArts: the sign-in to a LinkoArts server that keeps accounts.\n\
+             # LinkoArts Launcher writes MurCHAT's one-time token here (and the\n\
+             # server it is for); the mod spends it and keeps the 30-day token\n\
+             # the server gives back.  Do not share this file.\n\
+             mur_token={}\n\
+             mur_token_server={}\n\
+             token={}\n\
 ",
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
@@ -368,6 +388,9 @@ impl Config {
             if c.outfit_sync { 1 } else { 0 },
             if c.pvp { 1 } else { 0 },
             c.legs_test,
+            c.mur_token,
+            c.mur_token_server,
+            c.token,
         )
     }
 }
@@ -571,6 +594,13 @@ mod tests {
             lobby_node: "n1".into(),
             ..Config::default()
         };
+        assert_eq!(Config::parse(&cfg.to_text()), cfg);
+    }
+
+    #[test]
+    fn a_save_keeps_the_sign_in_the_launcher_wrote() {
+        let cfg = Config::parse("enabled=1\nmur_token = abc.def\nmur_token_server=linkoarst-murchat.ru\ntoken=t-30\n");
+        assert_eq!((cfg.mur_token.as_str(), cfg.mur_token_server.as_str(), cfg.token.as_str()), ("abc.def", "linkoarst-murchat.ru", "t-30"));
         assert_eq!(Config::parse(&cfg.to_text()), cfg);
     }
 }

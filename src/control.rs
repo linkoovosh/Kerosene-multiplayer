@@ -19,7 +19,7 @@
 use std::time::Duration;
 
 use crate::live::Live;
-use crate::share::{Command, Shared};
+use crate::share::{AccountAsk, Command, Shared};
 
 /// How often the file is looked at.
 pub const POLL: Duration = Duration::from_millis(250);
@@ -43,6 +43,14 @@ pub enum Order {
     Leave,
     Refresh,
     Enabled(bool),
+    /// LinkoArts: the welcome page's «Играть»: the server's greeting answered.
+    WelcomeDone,
+    /// LinkoArts: buy an item of the server's shop (`buy`), paid in Mur tokens.
+    Buy(String),
+    /// LinkoArts: save this player's look as their character on the server.
+    SaveCharacter,
+    /// LinkoArts: sign in again with what `settings.ini` has now (a new `mur_token`).
+    Login,
 }
 
 /// One `command.ini`: its id, and the order or why it is not one.
@@ -61,6 +69,7 @@ pub fn parse(text: &str) -> Option<Request> {
     let mut node = String::new();
     let mut server = String::new();
     let mut value = String::new();
+    let mut item = String::new();
     for line in text.lines() {
         let line = line.trim().trim_start_matches('\u{feff}');
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
@@ -81,6 +90,7 @@ pub fn parse(text: &str) -> Option<Request> {
             "node" => node = val,
             "server" => server = val,
             "value" => value = val,
+            "item" => item = val,
             _ => {}
         }
     }
@@ -135,6 +145,16 @@ pub fn parse(text: &str) -> Option<Request> {
             "0" | "off" | "false" | "no" => Ok(Order::Enabled(false)),
             _ => Err("bad value".to_string()),
         },
+        "welcome_done" | "play" => Ok(Order::WelcomeDone),
+        "buy" => {
+            if item.is_empty() || item.len() > 64 || !item.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) {
+                Err("bad item".to_string())
+            } else {
+                Ok(Order::Buy(item))
+            }
+        }
+        "character_save" | "save_character" => Ok(Order::SaveCharacter),
+        "login" => Ok(Order::Login),
         "" => Err("no command".to_string()),
         _ => Err("unknown command".to_string()),
     };
@@ -192,7 +212,7 @@ impl Commands {
         let outcome = if age > STALE {
             Err("stale".to_string())
         } else {
-            request.order.and_then(|order| obey(order, live, shared))
+            request.order.and_then(|order| obey_with(order, &request.id, live, shared))
         };
         let line = match outcome {
             Ok(()) => format!("{}:ok", request.id),
@@ -206,6 +226,12 @@ impl Commands {
 /// Hands one order to the net thread.  `Ok` means it was taken: what came of a
 /// join shows in `state`, `code` and `room` of the status file a moment later.
 pub fn obey(order: Order, live: &Live, shared: &Shared) -> Result<(), String> {
+    obey_with(order, "", live, shared)
+}
+
+/// [`obey`] for the order with id `id`: what the server answers to a purchase or a save shows
+/// as `shop_answer=<id>:<op>:…` in the status file (`crate::account`).
+pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result<(), String> {
     // Creating or joining a lobby is what switching on is for: an order to do
     // either while the mod is off switches it on first.
     let switch_on = || {
@@ -259,6 +285,50 @@ pub fn obey(order: Order, live: &Live, shared: &Shared) -> Result<(), String> {
             if live.config().enabled != on {
                 shared.ask(Command::Enabled(on));
             }
+        }
+        Order::WelcomeDone => shared.update(|s| s.account.play()),
+        Order::Buy(item) => {
+            let status = shared.status();
+            let account = &status.account;
+            if !status.connected {
+                return Err("not_connected".into());
+            }
+            if account.signed.is_none() {
+                return Err("not_signed_in".into());
+            }
+            if account.welcome.as_ref().and_then(|w| w.price(&item)).is_none() {
+                return Err("unknown_item".into());
+            }
+            // A change of look that costs nothing now is not bought.
+            if item == crate::account::CHARACTER_EDIT && account.edit() != crate::account::Edit::Paid {
+                return Err("not_needed".into());
+            }
+            if account.waiting.iter().any(|(_, op)| op == "buy") {
+                return Err("busy".into());
+            }
+            shared.ask_account(AccountAsk::Buy { id: id.to_string(), item });
+        }
+        Order::SaveCharacter => {
+            let status = shared.status();
+            if !status.connected {
+                return Err("not_connected".into());
+            }
+            match status.account.edit() {
+                crate::account::Edit::Local => return Err("not_signed_in".into()),
+                crate::account::Edit::Paid => return Err("pay_first".into()),
+                _ => {}
+            }
+            if status.account.waiting.iter().any(|(_, op)| op == "character_save") {
+                return Err("busy".into());
+            }
+            shared.ask_account(AccountAsk::SaveCharacter { id: id.to_string() });
+        }
+        Order::Login => {
+            if !live.config().enabled {
+                shared.ask(Command::Enabled(true));
+            }
+            // A new dial, which signs in with what the file says now.
+            shared.ask(Command::Redial);
         }
     }
     Ok(())
@@ -439,5 +509,53 @@ mod tests {
         assert_eq!(shared.take_commands(), vec![Command::JoinCode("ABC234".into())]);
         assert_eq!(obey(Order::Enabled(false), &live, &shared), Ok(()));
         assert_eq!(shared.take_commands(), vec![Command::Enabled(false)]);
+    }
+
+    #[test]
+    fn the_welcome_pages_orders_are_read() {
+        assert_eq!(order("id=1\ncommand=welcome_done\n"), Ok(Order::WelcomeDone));
+        assert_eq!(order("id=1\ncommand=play\n"), Ok(Order::WelcomeDone));
+        assert_eq!(order("id=1\ncommand=buy\nitem=character_edit\n"), Ok(Order::Buy("character_edit".into())));
+        assert_eq!(order("id=1\ncommand=buy\n"), Err("bad item".into()));
+        assert_eq!(order("id=1\ncommand=buy\nitem=a b\n"), Err("bad item".into()));
+        assert_eq!(order("id=1\ncommand=character_save\n"), Ok(Order::SaveCharacter));
+        assert_eq!(order("id=1\ncommand=login\n"), Ok(Order::Login));
+    }
+
+    #[test]
+    fn a_purchase_or_a_save_is_refused_here_when_it_cannot_be_done() {
+        use crate::account::Welcome;
+        use serde_json::json;
+        let live = Live::new(PathBuf::new(), PathBuf::new(), Config { enabled: true, ..Config::default() });
+        let shared = Shared::new();
+        let buy = || obey_with(Order::Buy("character_edit".into()), "7", &live, &shared);
+        let save = || obey_with(Order::SaveCharacter, "8", &live, &shared);
+        assert_eq!(buy(), Err("not_connected".into()));
+        shared.update(|s| {
+            s.connected = true;
+            s.account.greet(Welcome::parse(&json!({ "server": "S", "accounts": "required", "shop": [{ "id": "character_edit", "price": 50 }] })), "k");
+        });
+        assert_eq!(buy(), Err("not_signed_in".into()));
+        assert_eq!(save(), Err("not_signed_in".into()));
+        // A new player: the first look is free, nothing to buy.
+        shared.update(|s| {
+            s.account.signed_in(&json!({ "name": "Linko", "profile": { "character": null } }));
+        });
+        assert_eq!(buy(), Err("not_needed".into()));
+        assert_eq!(save(), Ok(()));
+        assert_eq!(shared.take_account_asks(), vec![AccountAsk::SaveCharacter { id: "8".into() }]);
+        // With a character saved, a change is paid for first.
+        shared.update(|s| s.account.profile.as_mut().unwrap().character = Some(json!({ "v": 1 })));
+        assert_eq!(save(), Err("pay_first".into()));
+        assert_eq!(obey_with(Order::Buy("hat".into()), "9", &live, &shared), Err("unknown_item".into()));
+        assert_eq!(buy(), Ok(()));
+        assert_eq!(shared.take_account_asks(), vec![AccountAsk::Buy { id: "7".into(), item: "character_edit".into() }]);
+        // «Играть» answers the greeting.
+        assert!(shared.status().account.welcome_pending);
+        assert_eq!(obey(Order::WelcomeDone, &live, &shared), Ok(()));
+        assert!(!shared.status().account.welcome_pending);
+        // Signing in again dials again.
+        assert_eq!(obey(Order::Login, &live, &shared), Ok(()));
+        assert_eq!(shared.take_commands(), vec![Command::Redial]);
     }
 }
