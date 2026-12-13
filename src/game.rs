@@ -1701,7 +1701,8 @@ const MAX_REMOTE: usize = 24;
 /// How often a client's own street is swept, and the most taken at once (a
 /// deletion is not free, and a whole street at once is a hitch).
 const SWEEP_EVERY: Duration = Duration::from_millis(500);
-const SWEEP_MOST: usize = 6;
+/// LinkoArts: 3, not 6: each one is a delete the game does in the pass (a pass of 170 ms was a stutter).
+const SWEEP_MOST: usize = 3;
 /// How often the log says what the sweeps found.
 const SWEEP_NOTE: Duration = Duration::from_secs(10);
 /// How many cars the player has driven are remembered as the player's own.
@@ -1898,7 +1899,15 @@ mod create {
         slot: i32,
         token: Option<(u64, u32)>,
         vehicle_token: Option<(u64, u32)>,
+        /// LinkoArts: what this pass of the fiber has created ([`Spawner::room`]).
+        this_pass: u32,
     }
+
+    /// LinkoArts: the most copies of the host's street a pass creates. A create costs the
+    /// game a few milliseconds; a street that came in at once (16 peds in one packet) made
+    /// one pass take 170 ms, a stutter every second or so on a client (`load: ... the
+    /// longest 170 ms`). The rest come on the next passes, a frame or two later.
+    pub const STREET_SPAWNS_A_PASS: u32 = 2;
 
     impl Default for Spawner {
         fn default() -> Spawner {
@@ -1908,11 +1917,22 @@ mod create {
 
     impl Spawner {
         pub fn new() -> Spawner {
-            Spawner { image: None, slot: -1, token: None, vehicle_token: None }
+            Spawner { image: None, slot: -1, token: None, vehicle_token: None, this_pass: 0 }
+        }
+
+        /// LinkoArts: a new pass of the fiber: nothing created in it yet.
+        pub fn new_pass(&mut self) {
+            self.this_pass = 0;
+        }
+
+        /// LinkoArts: whether this pass may still create a copy of the host's street.
+        pub fn room(&self) -> bool {
+            self.this_pass < STREET_SPAWNS_A_PASS
         }
 
         /// A ped of `key` at `p`: the game's own create path, else ViceHook's.
         pub fn ped(&mut self, hook: &Hook, key: u64, p: [f32; 3], heading: f32) -> Result<Entity, String> {
+            self.this_pass += 1;
             match unsafe { self.create(hook, key, p, heading) } {
                 Ok(entity) => Ok(entity),
                 Err(why) => {
@@ -2111,6 +2131,7 @@ mod create {
 
         /// A vehicle of `key` at `p`, through the game's own async create.
         pub fn vehicle(&mut self, hook: &Hook, key: u64, p: [f32; 3], heading: f32) -> Result<Entity, String> {
+            self.this_pass += 1;
             unsafe { self.new_vehicle(hook, key, p, heading) }
         }
 
@@ -3683,7 +3704,7 @@ unsafe fn seat_driver(
     cfg: &Config,
     now: Instant,
 ) {
-    if !cfg.drivers || remote.driver.is_some() || now < remote.driver_retry {
+    if !cfg.drivers || remote.driver.is_some() || now < remote.driver_retry || !spawner.room() {
         return;
     }
     remote.driver_retry = now + Duration::from_secs(3);
@@ -4303,7 +4324,7 @@ impl Neighbourhood {
         let mut arming = 0u32;
         for remote in puppets.values_mut() {
             if !remote.entity.valid() {
-                if now < remote.retry {
+                if now < remote.retry || !spawner.room() {
                     continue;
                 }
                 remote.retry = now + Duration::from_secs(2);
@@ -4857,6 +4878,7 @@ unsafe extern "system" fn script_main() {
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f32().min(0.25);
         last = now;
+        spawner.new_pass();
         unsafe {
             tick(
                 hook,
