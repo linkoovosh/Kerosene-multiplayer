@@ -40,6 +40,7 @@ pub mod fight;
 pub mod proto;
 pub mod share;
 pub mod pack;
+pub mod rp;
 pub mod perks;
 pub mod progress;
 pub mod sync;

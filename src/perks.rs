@@ -266,6 +266,13 @@ pub fn list() -> Perks {
 /// * `not_in_world`: dead, or still loading;
 /// * `busy`: an earlier purchase is still being carried out.
 pub fn check(item: &str, arg: &str) -> Result<(), String> {
+    // LinkoArts: on an RP server nothing bought takes a player out of a knockout or the jail.
+    if crate::rp::is_down() {
+        return Err("downed".to_string());
+    }
+    if crate::rp::jail_now(std::time::Instant::now()).is_some() {
+        return Err("jailed".to_string());
+    }
     let perks = list();
     state(|s| {
         if s.off {

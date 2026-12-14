@@ -425,6 +425,9 @@ pub struct State {
     /// LinkoArts: the seat this player has in another player's car, when they ride in one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ps: Option<Seat>,
+    /// LinkoArts: knocked out on an RP server (`crate::rp`): the others draw them lying.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dn: bool,
 }
 
 fn is_zero(v: &u64) -> bool {

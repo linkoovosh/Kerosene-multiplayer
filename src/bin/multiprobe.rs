@@ -101,6 +101,12 @@ fn main() {
     // LinkoArts: the game's money follows the server's (`crate::money`): the probe holds what it is
     // set to and spends this much 3 s later (`--spend N`, with --progress).
     let mut spend: i64 = 0;
+    // LinkoArts: an RP server (`crate::rp`): `[rp]` of status.ini, the names over heads and the
+    // jail are printed as they change; `--down` stands in for the game's death 4 s after joining
+    // (the server is told `downed {}`), and a revive or a hospital is taken as done.
+    let mut down = false;
+    let mut rp_last = String::new();
+    let mut tags_last = String::new();
     // LinkoArts: purchases of the Home menu, in turn once signed in (`--buy ITEM[:ARG]`, again
     // for more), checked as F10's order is; the probe stands in for the game: each grant is taken
     // once and said done. Lines: `probe: buy ok item=… arg=… grant=…`, `probe: buy error <code>`.
@@ -167,6 +173,7 @@ fn main() {
             // Home's «Точка появления», asked once 4 s after joining (with --progress).
             "--spawn-point" => home_spawn = true,
             "--spend" => spend = value().parse().unwrap_or(0),
+            "--down" => down = true,
             "--admin" => admin = true,
             "--admin-do" => {
                 admin = true;
@@ -507,6 +514,37 @@ fn main() {
                 println!("probe: chat {line}");
             }
             chat_last = chat;
+        }
+        // LinkoArts: an RP server.
+        {
+            use kerosene_multi::rp;
+            if status.connected && joined_at.is_none() {
+                joined_at = Some(Instant::now());
+            }
+            if down && joined_at.is_some_and(|at| at.elapsed() > Duration::from_secs(4)) {
+                down = false;
+                println!("probe: rp: health 0: knockout {}", rp::fell(Instant::now()));
+            }
+            if rp::take_raise() {
+                println!("probe: rp: raised");
+            }
+            if let Some(p) = rp::take_hospital() {
+                println!("probe: rp: hospital at x={:.1} y={:.1} z={:.1}", p[0], p[1], p[2]);
+            }
+            let text = rp::status_text(Instant::now());
+            // The seconds left tick every second: a line when anything else changes.
+            let shape: String = text.lines().map(|l| if l.ends_with("_left=") || !l.contains("_left=") { l.to_string() } else { l.split('=').next().unwrap_or_default().to_string() }).collect::<Vec<_>>().join(";");
+            if shape != rp_last {
+                for line in text.lines() {
+                    println!("probe: rp {line}");
+                }
+                rp_last = shape;
+            }
+            let tags = shared.peers().iter().filter_map(|(uid, _)| rp::tag_of(uid).map(|t| format!("{} -> {t}", &uid[..uid.len().min(8)]))).collect::<Vec<_>>().join(", ");
+            if tags != tags_last {
+                println!("probe: rp tags: {tags}");
+                tags_last = tags;
+            }
         }
         let peers = shared.peers();
         let account = kerosene_multi::account::status_text(&status.account);

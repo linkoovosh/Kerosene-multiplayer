@@ -716,6 +716,8 @@ fn relay(
                 // one from across the street, not as a man with empty hands.
                 packet = packet.with_gun(local.gun);
                 packet = packet.with_model(local.model);
+                // LinkoArts: knocked out on an RP server: the others draw this player lying.
+                packet.dn = crate::rp::is_down();
                 // The host's game owns the clock, the weather and the police;
                 // the other clients copy them (see `game::follow`).
                 if role == HOST
@@ -754,6 +756,11 @@ fn relay(
         // LinkoArts: F10's welcome page: a purchase, or the look saved as the character.
         for ask in shared.take_account_asks() {
             send_account_ask(ws, shared, ask, log)?;
+        }
+        // LinkoArts: knocked out on an RP server (`crate::rp`).
+        if crate::rp::take_downed() {
+            (log)("multi: knocked out: the server is told");
+            ws.send_text(&proto::envelope("downed", json!({})))?;
         }
         if crate::progress::take_spawn_ask() {
             (log)("multi: asking the server for its spawn point");
@@ -1214,6 +1221,7 @@ fn handle(
                 shared.set_world(Some(world));
             }
             let name = if state.n.is_empty() { short(&from) } else { state.n.clone() };
+            crate::rp::peer_down(&from, state.dn);
             shared.upsert_peer(
                 &from,
                 Peer {
@@ -1272,6 +1280,7 @@ fn handle(
             let welcome = Welcome::parse(&message.payload);
             crate::progress::set_spawn(message.payload.get("spawn"));
             crate::pack::wanted(message.payload.get("pack"));
+            crate::rp::welcome(Some(&message.payload));
             (log)(&format!("multi: the server greets: {}", welcome.server));
             shared.update(|s| {
                 let key = s.account.key.clone();
@@ -1364,6 +1373,35 @@ fn handle(
             }
             Ok(true)
         }
+        // LinkoArts: an RP server (`crate::rp`): the names over heads, this player's character,
+        // knockout and jail.
+        "char_tags" => {
+            crate::rp::tags(&message.payload);
+            Ok(false)
+        }
+        "char" => {
+            rp_char(&message.payload);
+            Ok(false)
+        }
+        "life" => {
+            let p = &message.payload;
+            let word = p.get("state").and_then(Value::as_str).unwrap_or_default();
+            (log)(&format!("multi: life {word}"));
+            crate::rp::life(word, p.get("left_s").and_then(Value::as_u64), p.get("can_hospital").and_then(Value::as_bool) == Some(true), Instant::now());
+            Ok(false)
+        }
+        "effect" => {
+            if message.payload.get("kind").and_then(Value::as_str) == Some("revive") {
+                (log)("multi: revived by the server");
+                crate::rp::revive();
+            }
+            Ok(false)
+        }
+        "jail" => {
+            (log)(&format!("multi: jail {}", message.payload.get("left_s").and_then(Value::as_u64).unwrap_or(0)));
+            crate::rp::jail(&message.payload, Instant::now());
+            Ok(false)
+        }
         // LinkoArts: the server's RP pack changed (`pack {}`: none any more).
         "pack" => {
             (log)("multi: the server's RP pack changed");
@@ -1429,6 +1467,26 @@ fn send_progress(ws: &mut Ws, shared: &Shared, log: &Log, say: bool) {
 }
 
 /// LinkoArts: the server's `money` (a profile), which the game follows on a server with accounts.
+/// LinkoArts: an RP server's `char` (`character_select`'s answer, and any change): the cash in
+/// the game's pocket, a knockout and the jail it is in.
+fn rp_char(c: &Value) {
+    if !crate::rp::is_rp() {
+        return;
+    }
+    if let Some(cash) = c.get("cash").and_then(Value::as_i64) {
+        crate::money::server(cash, Instant::now());
+    }
+    let now = Instant::now();
+    match c.get("life").and_then(Value::as_str) {
+        Some(word @ ("downed" | "down")) => crate::rp::life(word, c.get("life_left_s").and_then(Value::as_u64), c.get("can_hospital").and_then(Value::as_bool) == Some(true), now),
+        Some("alive") => crate::rp::life("alive", None, false, now),
+        _ => {}
+    }
+    if let Some(jail) = c.get("jail") {
+        crate::rp::jail(jail, now);
+    }
+}
+
 fn money_of(profile: Option<&Value>) {
     if let Some(money) = profile.and_then(|p| p.get("money")).and_then(Value::as_i64) {
         crate::money::server(money, Instant::now());
@@ -1460,6 +1518,7 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
     };
     let Some(welcome) = welcome else {
         crate::pack::wanted(None);
+        crate::rp::welcome(None);
         shared.update(|s| s.account.offline());
         crate::progress::signed_out();
         crate::money::reset();
@@ -1550,6 +1609,7 @@ fn wait_welcome(ws: &mut Ws, within: Duration) -> Result<Option<Welcome>, String
                     // RP pack it wants (`crate::pack`).
                     crate::progress::set_spawn(message.payload.get("spawn"));
                     crate::pack::wanted(message.payload.get("pack"));
+                    crate::rp::welcome(Some(&message.payload));
                     return Ok(Some(Welcome::parse(&message.payload)));
                 }
                 if let Some((code, why)) = message.error() {

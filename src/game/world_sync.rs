@@ -469,6 +469,8 @@ pub(super) struct PuppetSync {
     pub(super) look: CarLook,
     /// Whether the double has been made to reload for the reload going on.
     reloading: bool,
+    /// LinkoArts: the double lies knocked out (`crate::rp`); when it is next checked.
+    pub(super) lying: Option<Instant>,
 }
 
 /// The player is reloading (`rl`): the double reloads once for it.

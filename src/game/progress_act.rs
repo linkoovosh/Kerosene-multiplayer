@@ -525,7 +525,9 @@ impl ProgressAct {
             return;
         }
         let Some(b) = (unsafe { self.wallet.balances() }) else { return };
-        match crate::money::observe(b.cash + b.bank) {
+        // LinkoArts: an RP server's bank is its own account: the game's is not counted there.
+        let bank = if crate::rp::is_rp() { 0 } else { b.bank };
+        match crate::money::observe(b.cash + bank) {
             crate::money::Seen::Same | crate::money::Seen::Spent(_) => {}
             crate::money::Seen::Over(back) => unsafe { self.set_money(hook, back, "more than the server's, put back to") },
         }
@@ -534,6 +536,21 @@ impl ProgressAct {
     /// The game's money made `target`: pocket cash up to [`crate::money::POCKET`], the rest in the
     /// bank (no amount is cut).
     unsafe fn set_money(&mut self, hook: &Hook, target: i64, why: &str) {
+        // LinkoArts: on an RP server the server's `cash` is the pocket (up to its limit, topped up
+        // after each spend); its bank is the server's own, the game's is left alone.
+        if crate::rp::is_rp() {
+            let cash = match unsafe { self.wallet.set_cash(target.clamp(1, wallet::WALLET_CAP)) } {
+                Ok(cash) => cash,
+                Err(e) => {
+                    log_line(hook, &format!("money: pocket cash not set ({e})"));
+                    unsafe { self.wallet.balances() }.map_or(0, |b| b.cash)
+                }
+            };
+            crate::money::applied(cash);
+            let kept = (target - cash).max(0);
+            log_line(hook, &format!("money: {why} ${target} (RP cash): pocket ${cash}{}", if kept > 0 { format!(", ${kept} tops the pocket up") } else { String::new() }));
+            return;
+        }
         let (pocket, _) = crate::money::split(target);
         let cash = match unsafe { self.wallet.set_cash(pocket) } {
             Ok(cash) => cash,

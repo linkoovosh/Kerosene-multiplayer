@@ -29,6 +29,7 @@ mod perks_act;
 mod progress_act;
 mod wallet;
 mod story_debug;
+mod rp_act;
 
 // ---- Win32 -----------------------------------------------------------------
 
@@ -5185,6 +5186,7 @@ unsafe extern "system" fn script_main() {
     let mut sync = world_sync::WorldSync::new(Instant::now());
     let mut perks = perks_act::PerksAct::new(Instant::now());
     let mut progress = progress_act::ProgressAct::new(Instant::now());
+    let mut rp = rp_act::RpAct::default();
     let mut last = Instant::now();
     loop {
         let now = Instant::now();
@@ -5208,6 +5210,7 @@ unsafe extern "system" fn script_main() {
                 &mut sync,
                 &mut perks,
                 &mut progress,
+                &mut rp,
                 dt,
                 now,
             )
@@ -5239,6 +5242,7 @@ unsafe fn tick(
     sync: &mut world_sync::WorldSync,
     perks: &mut perks_act::PerksAct,
     progress: &mut progress_act::ProgressAct,
+    rp: &mut rp_act::RpAct,
     dt: f32,
     now: Instant,
 ) {
@@ -5346,6 +5350,8 @@ unsafe fn tick(
     part_done(18, &mut part_at);
     // LinkoArts: the progress kept on the server, and the player put back where they left.
     unsafe { progress.tick(hook, shared, spawner, perks, ped, now) };
+    // LinkoArts: an RP server's knockout, hospital and jail (`crate::rp`).
+    unsafe { rp.tick(hook, perks, ped, now) };
     part_done(19, &mut part_at);
     // The world's peds and vehicles: ours out when we are the host, the host's
     // in when we are a client.
@@ -5559,6 +5565,27 @@ unsafe fn tick(
         }
         // LinkoArts: the player reloads: so does the double.
         unsafe { world_sync::reload(hook, cfg, &mut puppet.sync, puppet.entity, peer.gun.rl) };
+        // LinkoArts: an RP player knocked out lies where they fell (`crate::rp`), checked again
+        // now and then (a double made anew stands).
+        if crate::rp::is_peer_down(uid) {
+            if puppet.sync.lying.is_none_or(|at| now >= at) {
+                if puppet.sync.lying.is_none() {
+                    puppet.stride = None;
+                    unsafe { drop_guide(hook, puppet.entity, puppet.guide.take()) };
+                    unsafe { place(hook, puppet.entity, peer.p) };
+                    log_line(hook, &format!("rp: {} lies knocked out", peer.name));
+                }
+                if puppet.sync.lying.is_none() || !unsafe { rp_act::lying(hook, puppet.entity) } {
+                    unsafe { rp_act::lie_down(hook, puppet.entity) };
+                }
+                puppet.sync.lying = Some(now + Duration::from_secs(2));
+            }
+            continue;
+        }
+        if puppet.sync.lying.take().is_some() {
+            unsafe { rp_act::get_up(hook, puppet.entity) };
+            puppet.glide = Glide::new(peer.p, peer.h, now);
+        }
         if puppet.name != peer.name {
             puppet.name = peer.name.clone();
         }
@@ -7577,7 +7604,8 @@ unsafe fn name_tags(hook: &Hook, peers: &[(String, crate::share::Peer)], puppets
         if !puppet.entity.valid() {
             continue;
         }
-        let label = tag_label(&peer.name);
+        // LinkoArts: on an RP server, the RP name and passport number the server gives.
+        let label = crate::rp::tag_of(uid).unwrap_or_else(|| tag_label(&peer.name));
         if label.is_empty() {
             continue;
         }
