@@ -10,6 +10,13 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.14: signing in to the RP server
+
+- MurCHAT's pass for the RP server (`mur_token_server=rp`, LinkoArts Launcher 0.8.10) goes to the RP server's
+  address (`https://linkoarst-murchat.ru/linkoarts/rp`), as `official` goes to the official one's. Before, it
+  went only to a server greeting as `rp`, which the RP server does not, so it was never sent and the server
+  turned the player away (`auth_required`) every 30 s. A host's own server calling itself `rp` is not given it.
+
 ### linkoarts.13: the RP server, no cheat menus, Jason and Lucia
 
 - **RP servers** (`welcome.mode = "rp"`): a character (name, birth date, sex, passport) is made or chosen

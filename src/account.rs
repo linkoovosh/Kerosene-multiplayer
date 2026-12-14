@@ -437,17 +437,17 @@ pub struct Server<'a> {
 }
 
 /// Whether MurCHAT's one-time token, issued for `issued_for`, may go to `server`.  Never when
-/// the launcher named no server.  `official` (MurCHAT issues it for the official server only)
-/// goes by the address alone: a server's `welcome.server` is what that server says of itself,
-/// and a host's own one could call itself `official`.  Another name goes to the server whose
-/// `welcome.server` or node id it is, or whose address it is.
+/// the launcher named no server.  `official` and `rp` (MurCHAT issues them for LinkoArts' own
+/// servers only) go by the address alone: a server's `welcome.server` is what that server says
+/// of itself, and a host's own one could call itself `official` or `rp`.  Another name goes to
+/// the server whose `welcome.server` or node id it is, or whose address it is.
 pub fn mur_token_is_for(issued_for: &str, server: &Server) -> bool {
     let issued_for = issued_for.trim();
     if issued_for.is_empty() {
         return false;
     }
-    if issued_for.eq_ignore_ascii_case("official") {
-        return token_is_for(OFFICIAL, server.nodes_url);
+    if let Some(address) = named_address(issued_for) {
+        return token_is_for(address, server.nodes_url);
     }
     issued_for.eq_ignore_ascii_case(server.name.trim())
         || (!server.node_id.is_empty() && issued_for.eq_ignore_ascii_case(server.node_id))
@@ -456,6 +456,20 @@ pub fn mur_token_is_for(issued_for: &str, server: &Server) -> bool {
 
 /// The official server, as `mur_token_server=official` names it (LinkoArts Launcher).
 pub const OFFICIAL: &str = "https://linkoarst-murchat.ru/linkoarts/online";
+/// The RP server, as `mur_token_server=rp` names it (LinkoArts Launcher 0.8.10, MurCHAT's
+/// `linkoarts.game_token {server: "rp"}`).
+pub const RP: &str = "https://linkoarst-murchat.ru/linkoarts/rp";
+
+/// The address of a server LinkoArts Launcher names by a word: `official`, `rp`.
+fn named_address(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("official") {
+        Some(OFFICIAL)
+    } else if name.eq_ignore_ascii_case("rp") {
+        Some(RP)
+    } else {
+        None
+    }
+}
 
 /// Whether the server at `nodes_url` is the one `server` names (empty: any).  `server` is
 /// `official`, a server's address as `servers.ini` has it (`https://host/path` or `host:port`),
@@ -465,7 +479,7 @@ pub fn token_is_for(server: &str, nodes_url: &str) -> bool {
     if server.is_empty() {
         return true;
     }
-    let server = if server.eq_ignore_ascii_case("official") { OFFICIAL } else { server };
+    let server = named_address(server).unwrap_or(server);
     let (want, have) = (base_of(server), base_of(nodes_url));
     if want.eq_ignore_ascii_case(&have) {
         return true;
@@ -748,6 +762,27 @@ mod tests {
         assert_eq!(server_address(url.nodes_url), "https://linkoarst-murchat.ru/linkoarts/online");
         assert_eq!(server_address(home.nodes_url), "95.1.2.3:7790");
         assert!(token_is_for(&server_address(home.nodes_url), home.nodes_url));
+    }
+
+    #[test]
+    fn a_pass_issued_for_rp_goes_to_the_rp_server_alone() {
+        // The live RP server greets as it was named (`--name`, «LinkoArts» by default) with the node
+        // id `linkoarts-host`: the launcher's `mur_token_server=rp` is matched by its address.
+        let rp = at("https://linkoarst-murchat.ru/linkoarts/rp/nodes.json");
+        let official = at("https://linkoarst-murchat.ru/linkoarts/online/nodes.json");
+        assert!(mur_token_is_for("rp", &rp));
+        assert!(mur_token_is_for("RP", &rp));
+        assert_eq!(logins(Accounts::Required, tokens("pass", "rp", "", ""), &rp), vec![(Kind::Mur, json!({ "mur_token": "pass" }))]);
+        // Not to the official server, nor the official one's to the RP server.
+        assert!(!mur_token_is_for("rp", &official));
+        assert!(!mur_token_is_for("official", &rp));
+        // A host's server calling itself `rp` is not the RP server.
+        let liar = Server { nodes_url: "http://95.1.2.3:7790/nodes.json", name: "rp", node_id: "rp" };
+        assert!(!mur_token_is_for("rp", &liar));
+        assert!(logins(Accounts::Required, tokens("pass", "rp", "", ""), &liar).is_empty());
+        // The 30-day token kept for it goes back to it.
+        assert!(token_is_for(&server_address(rp.nodes_url), rp.nodes_url));
+        assert_eq!(server_address(rp.nodes_url), RP);
     }
 
     #[test]
