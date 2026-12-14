@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::entities::Seen;
 use crate::proto::{Gun, Ride, Shot, World};
+pub use crate::shop::Grant;
 
 /// How long the host's neighbourhood stays usable without a new packet.
 const REMOTES_ALIVE: Duration = Duration::from_secs(2);
@@ -84,6 +85,8 @@ pub struct Status {
     pub command: String,
     /// LinkoArts: a LinkoArts server's greeting, the sign-in and the profile (`crate::account`).
     pub account: crate::account::AccountState,
+    /// LinkoArts: the player is in the world, past the loading screen (`game::settled`).
+    pub in_world: bool,
 }
 
 /// A public lobby the service lists (LinkoArts: `Multi/lobbies.ini` for F10).
@@ -215,6 +218,12 @@ pub struct Shared {
     previewing: AtomicBool,
     /// LinkoArts: where the server moved this player (`teleport`), for the fiber.
     teleport: Mutex<Option<[f32; 3]>>,
+    /// LinkoArts: purchases to do in the world (`crate::shop::Grant`), for the fiber.
+    grants: Mutex<Vec<Grant>>,
+    /// LinkoArts: a mark stands on the map (the fiber says so each frame).
+    waypoint: AtomicBool,
+    /// LinkoArts: the player is in the world, past the loading screen (`game::settled`).
+    in_world: AtomicBool,
     look_out: Mutex<(Option<serde_json::Value>, Option<crate::account::Look>)>,
 }
 
@@ -222,7 +231,9 @@ pub struct Shared {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountAsk {
     /// Buy a shop item (`buy { item }`); `save`: the look is saved once it is bought.
-    Buy { id: String, item: String, save: bool },
+    Buy { id: String, item: String, arg: String, save: bool },
+    /// An admin's «режим админа» on or off (`admin { cmd: "admin_mode", args: ["on"|"off"] }`).
+    AdminMode { on: bool },
     /// Save this player's look as their character (`character_save`).
     SaveCharacter { id: String },
     /// Report a player of the lobby, by the name it lists them under (`report`).
@@ -271,6 +282,9 @@ impl Shared {
             restore_shape: Mutex::new(None),
             previewing: AtomicBool::new(false),
             teleport: Mutex::new(None),
+            grants: Mutex::new(Vec::new()),
+            waypoint: AtomicBool::new(false),
+            in_world: AtomicBool::new(false),
             look_out: Mutex::new((None, None)),
             peers: Mutex::new(HashMap::new()),
             status: Mutex::new(Status::default()),
@@ -775,6 +789,44 @@ impl Shared {
 
     pub fn take_teleport(&self) -> Option<[f32; 3]> {
         self.teleport.lock().ok().and_then(|mut t| t.take())
+    }
+
+    /// LinkoArts: a purchase the server let through, to be done in the world (the net thread).
+    pub fn push_grant(&self, grant: Grant) {
+        if let Ok(mut grants) = self.grants.lock() {
+            grants.push(grant);
+        }
+    }
+
+    /// The purchases to do now, each once (the game fiber; world-sync does them).
+    pub fn take_grants(&self) -> Vec<Grant> {
+        self.grants.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+    }
+
+    /// The fiber did grant `id`, or could not (`no_waypoint`, `no_model`, `no_place`,
+    /// `in_vehicle`, `failed`): the Home menu shows it from `status.ini`.
+    pub fn grant_done(&self, id: &str, outcome: Result<(), &str>) {
+        self.update(|s| crate::shop::grant_done(&mut s.account, id, outcome));
+    }
+
+    /// The fiber says whether a mark stands on the map; a trip to it is paid only then.
+    pub fn set_waypoint(&self, on: bool) {
+        // The status (`waypoint=` for the Home menu) only when it changes: this runs each frame.
+        if self.waypoint.swap(on, Ordering::Relaxed) != on {
+            self.update(|s| s.account.waypoint = on);
+        }
+    }
+
+    pub fn waypoint(&self) -> bool {
+        self.waypoint.load(Ordering::Relaxed)
+    }
+
+    /// LinkoArts: the fiber says whether the player is in the world yet (`status.ini`'s
+    /// `in_world=`, which the welcome window waits for).
+    pub fn set_in_world(&self, on: bool) {
+        if self.in_world.swap(on, Ordering::Relaxed) != on {
+            self.update(|s| s.in_world = on);
+        }
     }
 
     /// The saved look the lobby is sent instead of the player's own (after «Отмена»).

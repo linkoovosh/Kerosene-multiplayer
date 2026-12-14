@@ -7,6 +7,11 @@
 //! after the player has seen it (`crate::preview`): «Купить смену внешности — N токенов» sends
 //! `buy { item }` and, once the server says `ok`, saves the character (`character_save`).  Only
 //! MurCHAT's server takes the tokens, when the game server asks it to; this mod only asks.
+//!
+//! Stage 2 (`LinkoArts-Online-план.md`, «Этап 2»): the Home menu also buys things done in the
+//! world — a car, an aircraft, a trip to a place or to the map's mark (`buy { item, arg }`).  The
+//! order is: check here, buy, and only on the server's `ok` with a `grant` hand the grant to the
+//! game fiber ([`Grant`], world-sync does it), once per grant.
 
 use serde_json::{Value, json};
 
@@ -15,8 +20,56 @@ use crate::account::AccountState;
 /// The shop item a repeat change of look is.
 pub const CHARACTER_EDIT: &str = "character_edit";
 
+/// Stage 2's items, done in the world once bought: a car, motorbike or boat (`arg` = model), a
+/// helicopter or plane (`arg` = model), a trip to a place (`arg` = the place's id in `perks.ini`),
+/// a trip to the map's mark (no `arg`).
+pub const SPAWN_CAR: &str = "spawn_car";
+pub const SPAWN_AIR: &str = "spawn_air";
+pub const TELEPORT_PLACE: &str = "teleport_place";
+pub const TELEPORT_WAYPOINT: &str = "teleport_waypoint";
+
 /// The most items kept: what a server sends beyond it is not shown.
 const MOST: usize = 40;
+
+/// The most grant ids remembered, so a grant said twice is done once.
+const SEEN: usize = 64;
+
+/// Whether `item` is done in the world once bought (it comes with a `grant`).
+pub fn in_world(item: &str) -> bool {
+    matches!(item, SPAWN_CAR | SPAWN_AIR | TELEPORT_PLACE | TELEPORT_WAYPOINT)
+}
+
+/// Whether `item` is bought with an `arg` (which model, which place).
+pub fn needs_arg(item: &str) -> bool {
+    matches!(item, SPAWN_CAR | SPAWN_AIR | TELEPORT_PLACE)
+}
+
+/// What an `arg` may be: a model's or a place's id (letters, digits, `_-.`), at most 64 long.
+pub fn good_arg(arg: &str) -> bool {
+    arg.len() <= 64 && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+/// A purchase the server let through, to be done in the world once: `ok { op: "buy", item, arg,
+/// grant }`.  The game fiber takes it (`Shared::take_grants`) and says how it went
+/// (`Shared::grant_done`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Grant {
+    pub id: String,
+    /// `spawn_car`, `spawn_air`, `teleport_place`, `teleport_waypoint`.
+    pub item: String,
+    /// The model, the place's id, or nothing (the map's mark).
+    pub arg: String,
+}
+
+/// How the last grant went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantState {
+    /// Handed to the game, not done yet.
+    Pending,
+    Done,
+    /// Could not be done (the code: `no_waypoint`, `no_model`, `no_place`, `failed`…).
+    Failed(String),
+}
 
 /// One thing the server's shop sells (`welcome.shop`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -83,6 +136,12 @@ pub struct Shop {
     pub bought: bool,
     /// The order (its id) whose look is saved once the purchase is through.
     pub save_after: Option<String>,
+    /// Grants not yet handed to the game fiber (the net thread moves them to `Shared`).
+    pub grants: Vec<Grant>,
+    /// The grant ids handed already, newest last.
+    pub seen: Vec<String>,
+    /// The last grant and how it went, for the Home menu.
+    pub last: Option<(Grant, GrantState)>,
 }
 
 /// What saving a look costs on this server for this player.
@@ -96,8 +155,9 @@ pub fn edit(state: &AccountState) -> Edit {
     if profile.character.is_none() || !priced { Edit::Free } else { Edit::Paid }
 }
 
-/// Whether `item` can be bought now (F10's `buy`): why not, else `Ok`.
-pub fn check_buy(state: &AccountState, connected: bool, item: &str) -> Result<(), String> {
+/// Whether `item` (with `arg`) can be bought now (F10's and Home's `buy`): why not, else `Ok`.
+/// `waypoint`: a mark stands on the map (the fiber says so), checked before a trip to it is paid.
+pub fn check_buy(state: &AccountState, connected: bool, item: &str, arg: &str, waypoint: bool) -> Result<(), String> {
     if !connected {
         return Err("not_connected".into());
     }
@@ -106,6 +166,16 @@ pub fn check_buy(state: &AccountState, connected: bool, item: &str) -> Result<()
     }
     if state.welcome.as_ref().and_then(|w| price(&w.shop, item)).is_none() {
         return Err("unknown_item".into());
+    }
+    if !good_arg(arg) || (needs_arg(item) && arg.is_empty()) || (!needs_arg(item) && !arg.is_empty()) {
+        return Err("bad_arg".into());
+    }
+    if item == TELEPORT_WAYPOINT && !waypoint {
+        return Err("no_waypoint".into());
+    }
+    // Nothing is made or moved while a new look is being seen (the player stands frozen).
+    if in_world(item) && state.preview.active {
+        return Err("previewing".into());
     }
     // A change of look that costs nothing now is not bought.
     if item == CHARACTER_EDIT && edit(state) != Edit::Paid {
@@ -117,9 +187,9 @@ pub fn check_buy(state: &AccountState, connected: bool, item: &str) -> Result<()
     Ok(())
 }
 
-/// The `buy` message for `item`.
-pub fn buy_payload(item: &str) -> Value {
-    json!({ "item": item })
+/// The `buy` message for `item`; `arg` only when there is one.
+pub fn buy_payload(item: &str, arg: &str) -> Value {
+    if arg.is_empty() { json!({ "item": item }) } else { json!({ "item": item, "arg": arg }) }
 }
 
 /// `ok { op: "buy", item }`: the purchase went through.  The id of the order whose look is to be
@@ -131,6 +201,21 @@ pub fn bought(state: &mut AccountState, payload: &Value) -> Option<String> {
     }
     if let (Some(tokens), Some(p)) = (payload.get("mur_tokens").and_then(Value::as_i64), state.profile.as_mut()) {
         p.mur_tokens = Some(tokens);
+    }
+    let grant = match payload.get("grant") {
+        Some(Value::String(g)) => g.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    if in_world(item) && !grant.is_empty() && !state.shop.seen.contains(&grant) {
+        let arg = payload.get("arg").and_then(Value::as_str).unwrap_or_default();
+        let grant = Grant { id: grant.chars().take(64).collect(), item: item.to_string(), arg: arg.chars().take(64).collect() };
+        state.shop.seen.push(grant.id.clone());
+        if state.shop.seen.len() > SEEN {
+            state.shop.seen.remove(0);
+        }
+        state.shop.last = Some((grant.clone(), GrantState::Pending));
+        state.shop.grants.push(grant);
     }
     state.answered("buy", Ok(()));
     if item == CHARACTER_EDIT { state.shop.save_after.take() } else { None }
@@ -145,14 +230,40 @@ pub fn refused(state: &mut AccountState, payload: &Value) {
     state.shop.save_after = None;
 }
 
-/// The shop's lines of `status.ini`'s `[account]`: `edit`, `edit_price`.
+/// The game fiber did grant `id` (or could not).
+pub fn grant_done(state: &mut AccountState, id: &str, outcome: Result<(), &str>) {
+    if let Some((grant, how)) = state.shop.last.as_mut()
+        && grant.id == id
+    {
+        *how = match outcome {
+            Ok(()) => GrantState::Done,
+            Err(code) => GrantState::Failed(code.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(40).collect()),
+        };
+    }
+}
+
+/// The shop's lines of `status.ini`'s `[account]`: `edit`, `edit_price`, and the last grant:
+/// `grant` (its id), `grant_item`, `grant_arg`, `grant_state` (`pending`, `done`, `failed`),
+/// `grant_reason`.
 pub fn status_keys(state: &AccountState) -> Vec<(&'static str, String)> {
+    let last = state.shop.last.as_ref();
+    let (how, why) = match last.map(|(_, how)| how) {
+        None => ("", ""),
+        Some(GrantState::Pending) => ("pending", ""),
+        Some(GrantState::Done) => ("done", ""),
+        Some(GrantState::Failed(code)) => ("failed", code.as_str()),
+    };
     vec![
         ("edit", edit(state).word().to_string()),
         (
             "edit_price",
             state.welcome.as_ref().and_then(|w| price(&w.shop, CHARACTER_EDIT)).map_or(String::new(), |p| p.to_string()),
         ),
+        ("grant", last.map_or(String::new(), |(g, _)| g.id.clone())),
+        ("grant_item", last.map_or(String::new(), |(g, _)| g.item.clone())),
+        ("grant_arg", last.map_or(String::new(), |(g, _)| g.arg.clone())),
+        ("grant_state", how.to_string()),
+        ("grant_reason", why.to_string()),
     ]
 }
 
@@ -198,10 +309,10 @@ mod tests {
         let mut paid_before = state(Some(50), true);
         paid_before.profile.as_mut().unwrap().character_edits = 1;
         assert_eq!(edit(&paid_before), Edit::Bought, "a change bought before and not used yet");
-        assert_eq!(check_buy(&state(Some(50), false), true, CHARACTER_EDIT), Err("not_needed".into()));
-        assert_eq!(check_buy(&state(Some(50), true), false, CHARACTER_EDIT), Err("not_connected".into()));
-        assert_eq!(check_buy(&state(Some(50), true), true, "hat"), Err("unknown_item".into()));
-        assert_eq!(check_buy(&state(Some(50), true), true, CHARACTER_EDIT), Ok(()));
+        assert_eq!(check_buy(&state(Some(50), false), true, CHARACTER_EDIT, "", false), Err("not_needed".into()));
+        assert_eq!(check_buy(&state(Some(50), true), false, CHARACTER_EDIT, "", false), Err("not_connected".into()));
+        assert_eq!(check_buy(&state(Some(50), true), true, "hat", "", false), Err("unknown_item".into()));
+        assert_eq!(check_buy(&state(Some(50), true), true, CHARACTER_EDIT, "", false), Ok(()));
     }
 
     #[test]
@@ -221,5 +332,62 @@ mod tests {
         assert_eq!(s.profile.as_ref().unwrap().mur_tokens, Some(20));
         assert!(s.shop.save_after.is_none());
         assert_eq!(status_sections(&s.welcome.unwrap().shop), "[shop]\nid=character_edit\ntitle=Смена внешности\nprice=50\n");
+    }
+
+    fn perks() -> AccountState {
+        let mut s = AccountState::default();
+        s.greet(
+            Welcome::parse(&json!({ "server": "S", "accounts": "required", "shop": [
+                { "id": "spawn_car", "price": 5 }, { "id": "spawn_air", "price": 10 },
+                { "id": "teleport_place", "price": 5 }, { "id": "teleport_waypoint", "price": 15 }
+            ] })),
+            "k",
+        );
+        s.signed = Some(Signed { name: "Linko".into(), ..Signed::default() });
+        s.profile = Some(Profile { mur_tokens: Some(100), ..Profile::default() });
+        s
+    }
+
+    #[test]
+    fn things_done_in_the_world_are_checked_before_they_are_bought() {
+        let s = perks();
+        assert_eq!(check_buy(&s, true, SPAWN_CAR, "banshee", false), Ok(()));
+        assert_eq!(check_buy(&s, true, SPAWN_CAR, "", false), Err("bad_arg".into()), "which car");
+        assert_eq!(check_buy(&s, true, SPAWN_CAR, "a b", false), Err("bad_arg".into()));
+        assert_eq!(check_buy(&s, true, TELEPORT_WAYPOINT, "x", true), Err("bad_arg".into()), "a mark has no id");
+        assert_eq!(check_buy(&s, true, TELEPORT_WAYPOINT, "", false), Err("no_waypoint".into()), "no mark: not paid for");
+        assert_eq!(check_buy(&s, true, TELEPORT_WAYPOINT, "", true), Ok(()));
+        let mut previewing = perks();
+        previewing.preview.active = true;
+        assert_eq!(check_buy(&previewing, true, TELEPORT_PLACE, "airport", false), Err("previewing".into()));
+        assert_eq!(buy_payload(SPAWN_AIR, "buzzard"), json!({ "item": "spawn_air", "arg": "buzzard" }));
+        assert_eq!(buy_payload(TELEPORT_WAYPOINT, ""), json!({ "item": "teleport_waypoint" }));
+    }
+
+    #[test]
+    fn a_grant_is_handed_on_once_and_its_outcome_is_shown() {
+        let mut s = perks();
+        s.waiting.push(("9".into(), "buy".into()));
+        let ok = json!({ "op": "buy", "item": "spawn_car", "arg": "banshee", "mur_tokens": 95, "grant": "g1" });
+        assert_eq!(bought(&mut s, &ok), None);
+        assert_eq!(s.shop.grants, vec![Grant { id: "g1".into(), item: "spawn_car".into(), arg: "banshee".into() }]);
+        assert_eq!(s.answer, "9:buy:ok");
+        // Said again: not done again.
+        bought(&mut s, &ok);
+        assert_eq!(s.shop.grants.len(), 1);
+        let keys = |s: &AccountState| status_keys(s).into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(";");
+        assert!(keys(&s).contains("grant=g1;grant_item=spawn_car;grant_arg=banshee;grant_state=pending;grant_reason="));
+        grant_done(&mut s, "other", Ok(()));
+        assert!(keys(&s).contains("grant_state=pending"), "another grant's outcome changes nothing");
+        grant_done(&mut s, "g1", Err("no model!"));
+        assert!(keys(&s).contains("grant_state=failed;grant_reason=nomodel"));
+        // No grant (an old server), or a change of look: nothing to do in the world.
+        let mut s = perks();
+        bought(&mut s, &json!({ "op": "buy", "item": "spawn_car", "arg": "banshee" }));
+        bought(&mut s, &json!({ "op": "buy", "item": "character_edit", "grant": 7 }));
+        assert!(s.shop.grants.is_empty());
+        // A number is an id too.
+        bought(&mut s, &json!({ "op": "buy", "item": "teleport_waypoint", "grant": 12 }));
+        assert_eq!(s.shop.grants[0].id, "12");
     }
 }

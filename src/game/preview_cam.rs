@@ -59,6 +59,12 @@ impl PreviewCam {
         let wanted = shared.previewing() && me.valid();
         if wanted != self.on {
             self.on = wanted;
+            // A character editor does not open on a player in a car (Modmee's waits for one on
+            // foot): out of it first, beside it, before the player is held still.
+            if wanted && me.valid() && unsafe { super::riding(hook, me) } {
+                log_line(hook, "preview: out of the car for the editor");
+                unsafe { super::clear_now(hook, me) };
+            }
             if me.valid() {
                 let [a, b] = me.cells();
                 unsafe { call(hook, id::FREEZE_ENTITY_POSITION, &[a, b, u64::from(wanted)]) };

@@ -145,13 +145,15 @@ impl Live {
              players={players}\n\
              ping={}\n\
              note={}\n\
-             command={}\n",
+             command={}\n\
+             in_world={}\n",
             one_line(&status.role),
             one_line(&status.node),
             one_line(&status.code),
             status.ping_ms,
             one_line(&status.note),
             one_line(&status.command),
+            u8::from(status.in_world),
         );
         let mut text = text;
         // LinkoArts: a public lobby has no code; its room and node let LinkoArts Launcher
