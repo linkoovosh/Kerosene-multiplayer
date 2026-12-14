@@ -5780,6 +5780,7 @@ unsafe fn tick(
     part_done(11, &mut part_at);
     // LinkoArts: while a new look is previewed the player stands still and the mod draws nothing.
     unsafe { dresser.preview.tick(hook, shared, cfg, ped, now) };
+    unsafe { dresser.settled.tick(hook, shared, ped, now) };
     // LinkoArts: the server moved this player (an admin's `tp`).
     if let Some(p) = shared.take_teleport()
         && ped.valid()
@@ -7207,10 +7208,15 @@ struct Dresser {
     shaper: Shaper,
     /// LinkoArts: a new look seen before it is kept (`crate::preview`, `preview_cam`).
     preview: preview_cam::PreviewCam,
+    /// LinkoArts: whether the player is in the world yet (the welcome window waits for it).
+    settled: settled::Settled,
 }
 
 /// LinkoArts: the preview of a new look: the player held still, and a camera at the front.
 mod preview_cam;
+
+/// LinkoArts: whether the player is in the world yet, past the loading screen.
+mod settled;
 
 /// LinkoArts: the key the local player is kept under among the dressed copies, when the
 /// character saved on the server is put on them.

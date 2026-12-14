@@ -85,6 +85,8 @@ pub struct Status {
     pub command: String,
     /// LinkoArts: a LinkoArts server's greeting, the sign-in and the profile (`crate::account`).
     pub account: crate::account::AccountState,
+    /// LinkoArts: the player is in the world, past the loading screen (`game::settled`).
+    pub in_world: bool,
 }
 
 /// A public lobby the service lists (LinkoArts: `Multi/lobbies.ini` for F10).
@@ -220,6 +222,8 @@ pub struct Shared {
     grants: Mutex<Vec<Grant>>,
     /// LinkoArts: a mark stands on the map (the fiber says so each frame).
     waypoint: AtomicBool,
+    /// LinkoArts: the player is in the world, past the loading screen (`game::settled`).
+    in_world: AtomicBool,
     look_out: Mutex<(Option<serde_json::Value>, Option<crate::account::Look>)>,
 }
 
@@ -280,6 +284,7 @@ impl Shared {
             teleport: Mutex::new(None),
             grants: Mutex::new(Vec::new()),
             waypoint: AtomicBool::new(false),
+            in_world: AtomicBool::new(false),
             look_out: Mutex::new((None, None)),
             peers: Mutex::new(HashMap::new()),
             status: Mutex::new(Status::default()),
@@ -814,6 +819,14 @@ impl Shared {
 
     pub fn waypoint(&self) -> bool {
         self.waypoint.load(Ordering::Relaxed)
+    }
+
+    /// LinkoArts: the fiber says whether the player is in the world yet (`status.ini`'s
+    /// `in_world=`, which the welcome window waits for).
+    pub fn set_in_world(&self, on: bool) {
+        if self.in_world.swap(on, Ordering::Relaxed) != on {
+            self.update(|s| s.in_world = on);
+        }
     }
 
     /// The saved look the lobby is sent instead of the player's own (after «Отмена»).
