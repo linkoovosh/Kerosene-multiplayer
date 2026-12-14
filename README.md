@@ -10,6 +10,11 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.12: wanted stars shared again
+
+- Each player's wanted stars were read with the ped instead of the player's index, so every game sent 0 stars
+  and the police near a wanted player never came to the others. Now read by the player's index, as Kerosene does.
+
 ### linkoarts.11: no shapes stutter, money without a bank item
 
 - The body of one's own character was read with one memory check per body control (171 system calls a
