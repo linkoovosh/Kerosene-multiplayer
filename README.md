@@ -10,6 +10,27 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.10: no crash when the plugins are reloaded
+
+- Reloading the plugins (ViceHook's reload key, Insert by default, or Kerosene after a language change)
+  crashed the game a moment later: a thread of the old `Multi.asi` woke up in the unloaded image. Now
+  `Multi.asi` stays pinned in memory; the old copy leaves the lobby, lets the connection go and goes quiet,
+  and the new copy takes over (one connection at any moment). The log says «hot reload: copy N …».
+
+### linkoarts.9: LinkoArts Online stage 2 - purchases, chat, progress, admin panel
+
+- **Purchases for Mur tokens** from the build's Home menu: a car, bike or boat (`spawn_car`), a helicopter
+  or plane (`spawn_air`), a teleport to a place or the map waypoint, game $ (`money_s/m/l`). The lists are in
+  `mods\Multi\perks.ini` (written from the mod's own copy when missing). A bought thing is carried out once per
+  the server's `grant`; the waypoint is checked before anything is charged.
+- **Progress kept by the server** on a server with accounts: place, heading, health, armor, weapons and $,
+  sent every 30 s and on leaving, put back once per entry. The game's $ is the server's (cash up to $10 000,
+  the rest in the bank, so the story's $20 000 wallet limit cuts nothing); a first entry starts with
+  $1000 and nothing from single player, at the server's spawn point, with the whole map revealed.
+- **Lobby chat and notices** (`chat`, `notice`, players joining and leaving), the **admin panel's** side
+  (players, reports, warn, mute, kick, ban, go to), `daily_left`, the free spawn point.
+- `multiprobe`: `--buy`, `--progress`, `--admin`, `--admin-do`, `--say`, `--near`.
+
 ### linkoarts.8: LinkoArts Online servers, passengers, world sync
 
 - **A LinkoArts Online server** greets the player (`welcome`: name, text, rules), signs in by nick and
