@@ -45,7 +45,23 @@ impl Modules {
 }
 
 fn file_name(p: &Path) -> String {
-    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    live_copy_of(p, &name).unwrap_or(name)
+}
+
+/// Modmee's loader runs its core from a copy, `modmee_core\live_<number>.dll` (so that the core
+/// can be rebuilt while the game runs): such a copy, byte for byte the `modmee_core.dll` beside
+/// it, is told as that. Anything else of that name stays as it is (a menu put there is seen).
+fn live_copy_of(p: &Path, name: &str) -> Option<String> {
+    let lower = name.to_lowercase();
+    let number = lower.strip_prefix("live_")?.strip_suffix(".dll")?;
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let dir = p.parent()?;
+    let original = dir.join("modmee_core.dll");
+    let (copy, core) = (std::fs::read(p).ok()?, std::fs::read(&original).ok()?);
+    (copy == core).then(|| "modmee_core.dll".to_owned())
 }
 
 /// In a `mods` or `plugins` folder, at any depth.
@@ -228,6 +244,18 @@ mod tests {
         assert!(sent.starts_with(r#"{"flagged":["CptnTrainer.dll","MenyooDX12.dll","vise-menu.asi"],"other":["#), "{sent}");
         assert!(!sent.contains("Someone") && !sent.contains("Windows"), "no folder");
         assert!(is_trainer("Menyoo.asi") && is_trainer("my_cheat_menu.dll") && !is_trainer("modmee.asi") && !is_trainer("vicemon.asi"));
+    }
+
+    #[test]
+    fn modmees_live_copy_of_its_core_is_its_core() {
+        let dir = std::env::temp_dir().join(format!("modmee-live-{}", std::process::id())).join("plugins").join("modmee_core");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("modmee_core.dll"), b"core").unwrap();
+        std::fs::write(dir.join("live_161291203.dll"), b"core").unwrap();
+        std::fs::write(dir.join("live_42.dll"), b"a menu").unwrap();
+        let m = classify(&[dir.join("live_161291203.dll"), dir.join("live_42.dll")], None, None);
+        assert_eq!(m.plugins, vec!["live_42.dll", "modmee_core.dll"], "the copy is the core, another file of that name is itself");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
     }
 
     #[test]
