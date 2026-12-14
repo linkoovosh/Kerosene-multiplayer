@@ -134,6 +134,9 @@ pub struct Config {
     pub perks: bool,
     /// LinkoArts: on a server with accounts the game's money is the server's $ (`crate::money`).
     pub money_sync: bool,
+    /// LinkoArts: research only: the game's script threads logged and `Multi\debug.txt` obeyed
+    /// (`game::story_debug`). Off for players.
+    pub story_debug: bool,
     /// LinkoArts: MurCHAT's one-time token for a LinkoArts server's sign-in (10 minutes), written
     /// by LinkoArts Launcher; spent by the sign-in, which then clears it (`crate::account`).
     pub mur_token: String,
@@ -198,6 +201,7 @@ impl Default for Config {
             explosion_type: 0,
             perks: true,
             money_sync: true,
+            story_debug: false,
             mur_token: String::new(),
             mur_token_server: String::new(),
             token: String::new(),
@@ -328,6 +332,7 @@ impl Config {
                 "explosions" => cfg.explosions = on(value),
                 "perks" => cfg.perks = on(value),
                 "money_sync" => cfg.money_sync = on(value),
+                "story_debug" => cfg.story_debug = on(value),
                 "explosion_type" => {
                     if let Ok(n) = value.parse::<i32>() {
                         cfg.explosion_type = n.clamp(-1, 200);

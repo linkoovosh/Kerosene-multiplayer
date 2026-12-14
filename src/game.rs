@@ -28,6 +28,7 @@ mod world_sync;
 mod perks_act;
 mod progress_act;
 mod wallet;
+mod story_debug;
 
 // ---- Win32 -----------------------------------------------------------------
 
@@ -4923,6 +4924,7 @@ unsafe fn boot(module: Module) {
     if let Some((settings, _)) = config_files(module)
         && let Some(folder) = settings.parent()
     {
+        let _ = story_debug::DIR.set(folder.to_path_buf());
         let (car, air, place) = crate::perks::load(folder);
         log_line(hook, &format!("perks: {car} vehicles, {air} aircraft, {place} places (perks.ini)"));
     }
