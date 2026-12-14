@@ -176,6 +176,9 @@ impl Live {
         text.push_str(&crate::account::status_text(&status.account));
         // LinkoArts: the lobby chat and the notices (`crate::chat`), last.
         text.push_str(&crate::chat::status_text(status.connected));
+        // LinkoArts: an admin's panel (`crate::admin`), for an admin only.
+        let admin = status.connected && status.account.signed.as_ref().is_some_and(|s| s.role == "admin");
+        text.push_str(&crate::admin::status_text(admin));
         let _ = std::fs::write(&self.status, text);
     }
 

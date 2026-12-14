@@ -51,6 +51,10 @@ pub enum Order {
     Buy { item: String, arg: String, save: bool },
     /// LinkoArts: an admin's «режим админа» (`value=on|off`): F5's locks lifted for them.
     AdminMode(bool),
+    /// LinkoArts: an admin's panel: its lists asked for again (`crate::admin`).
+    AdminRefresh,
+    /// LinkoArts: an admin's panel: an action (`cmd=`, `uid=`, `arg=`, `text=`).
+    AdminDo { cmd: String, uid: String, arg: String, text: String },
     /// LinkoArts: the character editor opens: a preview of the new look starts (`crate::preview`).
     EditorOpen,
     /// LinkoArts: «Отмена»: the saved look goes back on.
@@ -93,6 +97,8 @@ pub fn parse(text: &str) -> Option<Request> {
     // LinkoArts: a chat line as typed: a `;` in it is part of it, not a note.
     let mut said = String::new();
     let mut ch = String::new();
+    let mut cmd = String::new();
+    let mut uid = String::new();
     for line in text.lines() {
         let line = line.trim().trim_start_matches('\u{feff}');
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
@@ -122,6 +128,8 @@ pub fn parse(text: &str) -> Option<Request> {
             "player" => player = val,
             "text" => why = val,
             "ch" => ch = val,
+            "cmd" => cmd = val,
+            "uid" => uid = val,
             _ => {}
         }
     }
@@ -193,6 +201,8 @@ pub fn parse(text: &str) -> Option<Request> {
             "0" | "off" | "false" | "no" => Ok(Order::AdminMode(false)),
             _ => Err("bad value".to_string()),
         },
+        "admin_refresh" => Ok(Order::AdminRefresh),
+        "admin_do" => crate::admin::payload(&cmd, &uid, &arg, &said).map(|_| Order::AdminDo { cmd, uid, arg, text: said }),
         "character_save" | "save_character" => Ok(Order::SaveCharacter),
         "report" => {
             if player.is_empty() || player.chars().count() > 40 {
@@ -283,6 +293,18 @@ pub fn obey(order: Order, live: &Live, shared: &Shared) -> Result<(), String> {
 
 /// [`obey`] for the order with id `id`: what the server answers to a purchase or a save shows
 /// as `shop_answer=<id>:<op>:…` in the status file (`crate::account`).
+/// LinkoArts: an admin's order: connected and signed in as an admin, else why not.
+fn admin_only(shared: &Shared) -> Result<(), String> {
+    let status = shared.status();
+    if !status.connected {
+        return Err("not_connected".into());
+    }
+    if status.account.signed.as_ref().is_none_or(|s| s.role != "admin") {
+        return Err("not_admin".into());
+    }
+    Ok(())
+}
+
 pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result<(), String> {
     // Creating or joining a lobby is what switching on is for: an order to do
     // either while the mod is off switches it on first.
@@ -345,14 +367,17 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
             shared.ask_account(AccountAsk::Buy { id: id.to_string(), item, arg, save });
         }
         Order::AdminMode(on) => {
-            let status = shared.status();
-            if !status.connected {
-                return Err("not_connected".into());
-            }
-            if status.account.signed.as_ref().is_none_or(|s| s.role != "admin") {
-                return Err("not_admin".into());
-            }
+            admin_only(shared)?;
             shared.ask_account(AccountAsk::AdminMode { on });
+        }
+        Order::AdminRefresh => {
+            admin_only(shared)?;
+            shared.ask_account(AccountAsk::AdminRefresh);
+        }
+        Order::AdminDo { cmd, uid, arg, text } => {
+            admin_only(shared)?;
+            let payload = crate::admin::payload(&cmd, &uid, &arg, &text)?;
+            shared.ask_account(AccountAsk::AdminDo { id: id.to_string(), payload });
         }
         Order::Report { player, text } => {
             let status = shared.status();
@@ -609,6 +634,12 @@ mod tests {
         assert_eq!(order("id=1\ncommand=buy\nitem=spawn_car\narg=a;b\n"), Err("bad arg".into()));
         assert_eq!(order("id=1\ncommand=admin_mode\nvalue=on\n"), Ok(Order::AdminMode(true)));
         assert_eq!(order("id=1\ncommand=admin_mode\nvalue=off\n"), Ok(Order::AdminMode(false)));
+        assert_eq!(order("id=1\ncommand=admin_refresh\n"), Ok(Order::AdminRefresh));
+        assert_eq!(
+            order("id=1\ncommand=admin_do\ncmd=ban\nuid=u1\narg=7d\ntext=читы ;)\n"),
+            Ok(Order::AdminDo { cmd: "ban".into(), uid: "u1".into(), arg: "7d".into(), text: "читы ;)".into() })
+        );
+        assert_eq!(order("id=1\ncommand=admin_do\ncmd=ban\nuid=u1\n"), Err("bad_arg".into()));
         assert_eq!(order("id=1\ncommand=editor_open\n"), Ok(Order::EditorOpen));
         assert_eq!(order("id=1\ncommand=report\nplayer=Ann\ntext=cheats\n"), Ok(Order::Report { player: "Ann".into(), text: "cheats".into() }));
         assert_eq!(order("id=1\ncommand=report\n"), Err("bad player".into()));

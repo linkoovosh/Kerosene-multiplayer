@@ -19,6 +19,7 @@
 //! replicates, and [`model`] the game's model keys.
 
 pub mod account;
+pub mod admin;
 pub mod chat;
 pub mod config;
 pub mod control;

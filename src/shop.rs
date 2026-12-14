@@ -174,6 +174,8 @@ pub fn bought(state: &mut AccountState, payload: &Value) -> Option<String> {
     if let (Some(tokens), Some(p)) = (payload.get("mur_tokens").and_then(Value::as_i64), state.profile.as_mut()) {
         p.mur_tokens = Some(tokens);
     }
+    // What MurCHAT lets be spent today still, when it says.
+    state.daily_left = payload.get("daily_left").and_then(Value::as_i64);
     state.answered("buy", Ok(()));
     if item == CHARACTER_EDIT { state.shop.save_after.take() } else { None }
 }

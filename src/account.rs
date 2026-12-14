@@ -196,6 +196,8 @@ pub struct AccountState {
     pub kicked: String,
     /// An admin asked for «режим админа» (F5's locks lifted); the server's `locks` says if it is.
     pub admin_mode: bool,
+    /// What may still be spent today (`ok` on `buy`: `daily_left`), when the server says.
+    pub daily_left: Option<i64>,
 }
 
 impl AccountState {
@@ -220,6 +222,7 @@ impl AccountState {
         self.waiting.clear();
         self.saving = None;
         self.admin_mode = false;
+        self.daily_left = None;
         self.need_login = false;
         self.auth_error.clear();
         self.auth_message.clear();
@@ -585,6 +588,7 @@ pub fn status_text(state: &AccountState) -> String {
     line(&mut text, "kicked", &state.kicked);
     line(&mut text, "locks", &w.map_or(String::new(), |w| w.locks.join(",")));
     line(&mut text, "admin_mode", if state.admin_mode { "1" } else { "0" });
+    line(&mut text, "daily_left", &state.daily_left.map_or(String::new(), |n| n.to_string()));
     // World-sync's: the newest purchase done in the world, the map's mark, where the list is.
     for (k, v) in crate::perks::status_keys() {
         line(&mut text, k, &v);

@@ -477,6 +477,7 @@ fn session(
                 want.rejoin = false;
                 // LinkoArts: a new lobby: the chat and notices of the last one are not shown.
                 crate::chat::clear();
+                crate::admin::clear();
                 if creates && let Some(again) = back_to(&joined) {
                     want.made = Some((again, lobby_key(&live.config())));
                 }
@@ -1087,6 +1088,12 @@ fn handle(
             (log)(&format!("multi: the server did not keep the progress: {code} {why}"));
             return Ok(false);
         }
+        // LinkoArts: an admin's panel refused (`crate::admin`): its answer, not the shop's.
+        if crate::admin::takes(code) {
+            (log)(&format!("multi: the admin panel's order refused: {code}"));
+            crate::admin::refused(code, &message.payload);
+            return Ok(false);
+        }
         // LinkoArts: a chat line refused (`crate::chat`): shown in the chat, the session goes on.
         if crate::chat::is_refusal(&message.payload) {
             crate::chat::refused(code, &message.payload);
@@ -1285,6 +1292,15 @@ fn handle(
             }
             Ok(false)
         }
+        // LinkoArts: an admin's panel: the players and the reports (`crate::admin`).
+        "admin_players" => {
+            crate::admin::players(&message.payload);
+            Ok(false)
+        }
+        "admin_reports" => {
+            crate::admin::reports(&message.payload);
+            Ok(false)
+        }
         "profile" => {
             money_of(Some(&message.payload));
             shared.update(|s| {
@@ -1299,6 +1315,10 @@ fn handle(
             // A change of look bought to be saved: saved now.
             if let Some(id) = shared.update_with(|s| s.account.done(&message.payload)).flatten() {
                 shared.ask_account(AccountAsk::SaveCharacter { id });
+            }
+            // An admin's panel: its order done.
+            if message.text("op") == "admin" {
+                crate::admin::done(&message.payload);
             }
             // A purchase to do in the world: world-sync's `perks` has the fiber do it, once.
             if message.text("op") == "buy" && crate::perks::granted(&message.payload) {
@@ -1593,6 +1613,16 @@ fn send_account_ask(ws: &mut Ws, shared: &Shared, ask: AccountAsk, log: &Log) ->
                 s.account.shop.save_after = save.then_some(id);
             });
             ws.send_text(&proto::envelope("buy", crate::shop::buy_payload(&item, &arg)))?;
+        }
+        AccountAsk::AdminRefresh => {
+            ws.send_text(&proto::envelope("admin_players", json!({})))?;
+            ws.send_text(&proto::envelope("admin_reports", json!({ "limit": 50 })))?;
+        }
+        AccountAsk::AdminDo { id, payload } => {
+            let cmd = payload.get("cmd").and_then(Value::as_str).unwrap_or_default().to_string();
+            (log)(&format!("multi: the admin panel: {cmd}"));
+            crate::admin::sent(&id, &cmd);
+            ws.send_text(&proto::envelope("admin", payload))?;
         }
         AccountAsk::AdminMode { on } => {
             (log)(&format!("multi: asking for the admin mode {}", if on { "on" } else { "off" }));
@@ -2327,6 +2357,30 @@ mod tests {
         handle(&shared, r#"{"v":1,"op":"locks","payload":{"locks":["god"]}}"#, &mut players, &mut ping, &log).unwrap();
         assert!(account::status_text(&shared.status().account).contains("locks=god\n"));
         crate::perks::reset();
+    }
+
+    #[test]
+    fn the_admin_panels_answers_are_its_own_and_daily_left_is_kept() {
+        let _one = crate::admin::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::admin::clear();
+        let shared = Shared::new();
+        let log: Log = Arc::new(|_| {});
+        let (mut players, mut ping) = (Vec::new(), 0);
+        shared.update(|s| {
+            s.account.greet(account::Welcome::parse(&json!({ "server": "S", "accounts": "required" })), "k");
+            s.account.signed_in(&json!({ "name": "Linko", "role": "admin", "profile": { "mur_tokens": 100 } }));
+            s.account.waiting.push(("3".into(), "buy".into()));
+        });
+        handle(&shared, r#"{"v":1,"op":"admin_players","payload":{"at":5,"players":[{"uid":"u1","name":"Оля"}]}}"#, &mut players, &mut ping, &log).unwrap();
+        crate::admin::sent("9", "kick");
+        // The panel's refusal: not the purchase's.
+        handle(&shared, r#"{"v":1,"op":"error","payload":{"code":"admin_failed","message":"нет такого"}}"#, &mut players, &mut ping, &log).unwrap();
+        assert_eq!(shared.status().account.waiting.len(), 1, "the purchase still waits");
+        let text = crate::admin::status_text(true);
+        assert!(text.contains("answer=9:kick:error:admin_failed\nanswer_text=нет такого\n") && text.contains("players_at=5\n"), "{text}");
+        handle(&shared, r#"{"v":1,"op":"ok","payload":{"op":"buy","item":"money_m","mur_tokens":50,"daily_left":100}}"#, &mut players, &mut ping, &log).unwrap();
+        assert!(account::status_text(&shared.status().account).contains("daily_left=100\n"));
+        crate::admin::clear();
     }
 
     #[test]
