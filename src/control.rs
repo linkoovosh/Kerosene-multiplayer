@@ -47,7 +47,10 @@ pub enum Order {
     WelcomeDone,
     /// LinkoArts: buy an item of the server's shop (`buy`), paid in Mur tokens (`crate::shop`);
     /// `save=1`: the look is saved once it is bought.
-    Buy { item: String, save: bool },
+    /// `arg=`: which car, aircraft or place (stage 2's things done in the world).
+    Buy { item: String, arg: String, save: bool },
+    /// LinkoArts: an admin's «режим админа» (`value=on|off`): F5's locks lifted for them.
+    AdminMode(bool),
     /// LinkoArts: the character editor opens: a preview of the new look starts (`crate::preview`).
     EditorOpen,
     /// LinkoArts: «Отмена»: the saved look goes back on.
@@ -79,6 +82,7 @@ pub fn parse(text: &str) -> Option<Request> {
     let mut server = String::new();
     let mut value = String::new();
     let mut item = String::new();
+    let mut arg = String::new();
     let mut save = String::new();
     let mut player = String::new();
     let mut why = String::new();
@@ -103,6 +107,7 @@ pub fn parse(text: &str) -> Option<Request> {
             "server" => server = val,
             "value" => value = val,
             "item" => item = val,
+            "arg" => arg = val,
             "save" => save = val,
             "player" => player = val,
             "text" => why = val,
@@ -165,9 +170,18 @@ pub fn parse(text: &str) -> Option<Request> {
             if item.is_empty() || item.len() > 64 || !item.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) {
                 Err("bad item".to_string())
             } else {
-                Ok(Order::Buy { item, save: matches!(save.as_str(), "1" | "on" | "true" | "yes") })
+                if !crate::shop::good_arg(&arg) {
+                    Err("bad arg".to_string())
+                } else {
+                    Ok(Order::Buy { item, arg, save: matches!(save.as_str(), "1" | "on" | "true" | "yes") })
+                }
             }
         }
+        "admin_mode" => match value.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Ok(Order::AdminMode(true)),
+            "0" | "off" | "false" | "no" => Ok(Order::AdminMode(false)),
+            _ => Err("bad value".to_string()),
+        },
         "character_save" | "save_character" => Ok(Order::SaveCharacter),
         "report" => {
             if player.is_empty() || player.chars().count() > 40 {
@@ -312,10 +326,20 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
             }
         }
         Order::WelcomeDone => shared.update(|s| s.account.play()),
-        Order::Buy { item, save } => {
+        Order::Buy { item, arg, save } => {
             let status = shared.status();
-            crate::shop::check_buy(&status.account, status.connected, &item)?;
-            shared.ask_account(AccountAsk::Buy { id: id.to_string(), item, save });
+            crate::shop::check_buy(&status.account, status.connected, &item, &arg, shared.waypoint())?;
+            shared.ask_account(AccountAsk::Buy { id: id.to_string(), item, arg, save });
+        }
+        Order::AdminMode(on) => {
+            let status = shared.status();
+            if !status.connected {
+                return Err("not_connected".into());
+            }
+            if status.account.signed.as_ref().is_none_or(|s| s.role != "admin") {
+                return Err("not_admin".into());
+            }
+            shared.ask_account(AccountAsk::AdminMode { on });
         }
         Order::Report { player, text } => {
             let status = shared.status();
@@ -550,8 +574,12 @@ mod tests {
     fn the_welcome_pages_orders_are_read() {
         assert_eq!(order("id=1\ncommand=welcome_done\n"), Ok(Order::WelcomeDone));
         assert_eq!(order("id=1\ncommand=play\n"), Ok(Order::WelcomeDone));
-        assert_eq!(order("id=1\ncommand=buy\nitem=character_edit\n"), Ok(Order::Buy { item: "character_edit".into(), save: false }));
-        assert_eq!(order("id=1\ncommand=buy\nitem=character_edit\nsave=1\n"), Ok(Order::Buy { item: "character_edit".into(), save: true }));
+        assert_eq!(order("id=1\ncommand=buy\nitem=character_edit\n"), Ok(Order::Buy { item: "character_edit".into(), arg: String::new(), save: false }));
+        assert_eq!(order("id=1\ncommand=buy\nitem=character_edit\nsave=1\n"), Ok(Order::Buy { item: "character_edit".into(), arg: String::new(), save: true }));
+        assert_eq!(order("id=1\ncommand=buy\nitem=spawn_car\narg=banshee\n"), Ok(Order::Buy { item: "spawn_car".into(), arg: "banshee".into(), save: false }));
+        assert_eq!(order("id=1\ncommand=buy\nitem=spawn_car\narg=a;b\n"), Err("bad arg".into()));
+        assert_eq!(order("id=1\ncommand=admin_mode\nvalue=on\n"), Ok(Order::AdminMode(true)));
+        assert_eq!(order("id=1\ncommand=admin_mode\nvalue=off\n"), Ok(Order::AdminMode(false)));
         assert_eq!(order("id=1\ncommand=editor_open\n"), Ok(Order::EditorOpen));
         assert_eq!(order("id=1\ncommand=report\nplayer=Ann\ntext=cheats\n"), Ok(Order::Report { player: "Ann".into(), text: "cheats".into() }));
         assert_eq!(order("id=1\ncommand=report\n"), Err("bad player".into()));
@@ -569,7 +597,7 @@ mod tests {
         use serde_json::json;
         let live = Live::new(PathBuf::new(), PathBuf::new(), Config { enabled: true, ..Config::default() });
         let shared = Shared::new();
-        let buy = || obey_with(Order::Buy { item: "character_edit".into(), save: true }, "7", &live, &shared);
+        let buy = || obey_with(Order::Buy { item: "character_edit".into(), arg: String::new(), save: true }, "7", &live, &shared);
         let save = || obey_with(Order::SaveCharacter, "8", &live, &shared);
         assert_eq!(buy(), Err("not_connected".into()));
         shared.update(|s| {
@@ -588,9 +616,17 @@ mod tests {
         // With a character saved, a change is paid for first.
         shared.update(|s| s.account.profile.as_mut().unwrap().character = Some(json!({ "v": 1 })));
         assert_eq!(save(), Err("pay_first".into()));
-        assert_eq!(obey_with(Order::Buy { item: "hat".into(), save: false }, "9", &live, &shared), Err("unknown_item".into()));
+        assert_eq!(obey_with(Order::Buy { item: "hat".into(), arg: String::new(), save: false }, "9", &live, &shared), Err("unknown_item".into()));
         assert_eq!(buy(), Ok(()));
-        assert_eq!(shared.take_account_asks(), vec![AccountAsk::Buy { id: "7".into(), item: "character_edit".into(), save: true }]);
+        assert_eq!(
+            shared.take_account_asks(),
+            vec![AccountAsk::Buy { id: "7".into(), item: "character_edit".into(), arg: String::new(), save: true }]
+        );
+        // The admin mode is an admin's.
+        assert_eq!(obey(Order::AdminMode(true), &live, &shared), Err("not_admin".into()));
+        shared.update(|s| s.account.signed.as_mut().unwrap().role = "admin".into());
+        assert_eq!(obey(Order::AdminMode(true), &live, &shared), Ok(()));
+        assert_eq!(shared.take_account_asks(), vec![AccountAsk::AdminMode { on: true }]);
         // The editor: a preview of the look, and «Отмена» puts the saved one back on.
         shared.set_local_outfit(vec![9]);
         shared.update(|s| s.account.profile.as_mut().unwrap().character = Some(json!({ "v": 1, "w": ["1"] })));

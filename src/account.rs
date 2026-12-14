@@ -87,18 +87,7 @@ impl Welcome {
             })
             .unwrap_or_default();
         let shop = crate::shop::parse_items(payload.get("shop"));
-        let locks = payload
-            .get("locks")
-            .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(Value::as_str)
-                    .map(|l| l.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(32).collect::<String>().to_ascii_lowercase())
-                    .filter(|l| !l.is_empty())
-                    .take(MOST)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let locks = parse_locks(payload.get("locks"));
         Welcome {
             server: text("server", 80),
             motd: text("motd", 2000),
@@ -205,6 +194,10 @@ pub struct AccountState {
     pub saving: Option<Value>,
     /// Why the server sent this player away (`kicked`, `banned`), shown until the next greeting.
     pub kicked: String,
+    /// An admin asked for «режим админа» (F5's locks lifted); the server's `locks` says if it is.
+    pub admin_mode: bool,
+    /// A mark stands on the map (the fiber says so): a trip to it can be bought.
+    pub waypoint: bool,
 }
 
 impl AccountState {
@@ -225,9 +218,11 @@ impl AccountState {
     pub fn sign_out(&mut self) {
         self.signed = None;
         self.profile = None;
-        self.shop = crate::shop::Shop::default();
+        // The grants done already stay remembered: one said again after a new sign-in is not done twice.
+        self.shop = crate::shop::Shop { seen: std::mem::take(&mut self.shop.seen), ..Default::default() };
         self.waiting.clear();
         self.saving = None;
+        self.admin_mode = false;
         self.need_login = false;
         self.auth_error.clear();
         self.auth_message.clear();
@@ -243,8 +238,17 @@ impl AccountState {
             preview: crate::preview::Preview { shown: self.preview.shown.take(), ..Default::default() },
             kicked: std::mem::take(&mut self.kicked),
             answer: std::mem::take(&mut self.answer),
+            waypoint: self.waypoint,
             ..AccountState::default()
         };
+    }
+
+    /// `locks`: the server's new list of F5's parts turned off (an admin turned «режим админа» on
+    /// or off).  `status.ini`'s `locks=` follows it.
+    pub fn set_locks(&mut self, locks: Vec<String>) {
+        if let Some(w) = self.welcome.as_mut() {
+            w.locks = locks;
+        }
     }
 
     /// «Играть»: the greeting answered, the page stays shut on this server from now on.
@@ -325,6 +329,21 @@ impl AccountState {
     }
 }
 
+/// A list of locks (`welcome.locks`, or the `locks` message): ids of F5's parts the server turns
+/// off, in lower case, letters, digits and `_` only.
+pub fn parse_locks(list: Option<&Value>) -> Vec<String> {
+    list.and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(|l| l.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(32).collect::<String>().to_ascii_lowercase())
+                .filter(|l| !l.is_empty())
+                .take(MOST)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The key a server's greeting is remembered by: its name and where it is.
 pub fn welcome_key(welcome: &Welcome, nodes_url: &str) -> String {
     format!("{}|{}", welcome.server, nodes_url)
@@ -346,6 +365,8 @@ pub const ANSWERS: &[&str] = &[
     "not_signed_in",
     "limit",
     "rate_limited",
+    "bad_arg",
+    "daily_limit",
 ];
 
 /// Whether an `error` code answers an order rather than ends the session.
@@ -567,6 +588,8 @@ pub fn status_text(state: &AccountState) -> String {
     line(&mut text, "shop_message", &state.answer_message);
     line(&mut text, "kicked", &state.kicked);
     line(&mut text, "locks", &w.map_or(String::new(), |w| w.locks.join(",")));
+    line(&mut text, "admin_mode", if state.admin_mode { "1" } else { "0" });
+    line(&mut text, "waypoint", if state.waypoint { "1" } else { "0" });
     if let Some(w) = w {
         for rule in &w.rules {
             text.push_str("[rule]\n");

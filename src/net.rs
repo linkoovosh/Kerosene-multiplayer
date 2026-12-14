@@ -1243,9 +1243,24 @@ fn handle(
         "ok" => {
             (log)(&format!("multi: the server did {}", message.text("op")));
             // A change of look bought to be saved: saved now.
-            if let Some(id) = shared.update_with(|s| s.account.done(&message.payload)).flatten() {
+            let (save, grants) = shared
+                .update_with(|s| (s.account.done(&message.payload), std::mem::take(&mut s.account.shop.grants)))
+                .unwrap_or_default();
+            if let Some(id) = save {
                 shared.ask_account(AccountAsk::SaveCharacter { id });
             }
+            // A purchase to do in the world: the fiber does it, once.
+            for grant in grants {
+                (log)(&format!("multi: bought {}: the game does it now", grant.item));
+                shared.push_grant(grant);
+            }
+            Ok(false)
+        }
+        // LinkoArts: the server's new list of F5's parts turned off (an admin's «режим админа»).
+        "locks" => {
+            let locks = account::parse_locks(message.payload.get("locks"));
+            (log)(&format!("multi: the server locks {} of F5's parts", locks.len()));
+            shared.update(|s| s.account.set_locks(locks));
             Ok(false)
         }
         // LinkoArts' own server: the world's owner left and this player owns it now.
@@ -1458,13 +1473,19 @@ fn restore_character(shared: &Shared, character: &Value, log: &Log) {
 /// One order of F10's welcome page, sent to the server.
 fn send_account_ask(ws: &mut Ws, shared: &Shared, ask: AccountAsk, log: &Log) -> Result<(), String> {
     match ask {
-        AccountAsk::Buy { id, item, save } => {
+        AccountAsk::Buy { id, item, arg, save } => {
             (log)(&format!("multi: buying {item}{}", if save { ", then saving the look" } else { "" }));
             shared.update(|s| {
                 s.account.waiting.push((id.clone(), "buy".into()));
                 s.account.shop.save_after = save.then_some(id);
             });
-            ws.send_text(&proto::envelope("buy", crate::shop::buy_payload(&item)))?;
+            ws.send_text(&proto::envelope("buy", crate::shop::buy_payload(&item, &arg)))?;
+        }
+        AccountAsk::AdminMode { on } => {
+            (log)(&format!("multi: asking for the admin mode {}", if on { "on" } else { "off" }));
+            let args = [if on { "on" } else { "off" }];
+            shared.update(|s| s.account.admin_mode = on);
+            ws.send_text(&proto::envelope("admin", json!({ "cmd": "admin_mode", "args": args })))?;
         }
         AccountAsk::Report { player, text } => {
             // The server is told who by their id in the lobby; the name when the id is not known.
@@ -1529,6 +1550,7 @@ fn short(uid: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::share::Grant;
 
     fn want_for(cfg: Config) -> (Shared, Live, Log) {
         let shared = Shared::new();
@@ -2131,7 +2153,7 @@ mod tests {
                 assert_eq!(save["payload"]["character"]["b"], wire);
             },
             |ws, _| {
-                send_account_ask(ws, &shared, AccountAsk::Buy { id: "41".into(), item: "character_edit".into(), save: false }, &log).unwrap();
+                send_account_ask(ws, &shared, AccountAsk::Buy { id: "41".into(), item: "character_edit".into(), arg: String::new(), save: false }, &log).unwrap();
                 send_account_ask(ws, &shared, AccountAsk::SaveCharacter { id: "42".into() }, &log).unwrap();
             },
         );
@@ -2159,6 +2181,38 @@ mod tests {
         let kicked = handle(&shared, r#"{"v":1,"op":"kicked","payload":{"reason":"AFK"}}"#, &mut players, &mut ping, &log);
         assert!(sent_away(&kicked.unwrap_err()));
         assert_eq!(shared.status().account.kicked, "AFK");
+    }
+
+    #[test]
+    fn a_purchase_done_in_the_world_goes_to_the_game_once_and_locks_follow_the_server() {
+        let shared = Shared::new();
+        let log: Log = Arc::new(|_| {});
+        let (mut players, mut ping) = (Vec::new(), 0);
+        shared.update(|s| {
+            s.account.greet(account::Welcome::parse(&json!({ "server": "S", "accounts": "required", "locks": ["god", "teleport"] })), "k");
+            s.account.signed_in(&json!({ "name": "Linko", "role": "admin", "profile": { "mur_tokens": 100 } }));
+            s.account.waiting.push(("5".into(), "buy".into()));
+        });
+        let ok = r#"{"v":1,"op":"ok","payload":{"op":"buy","item":"teleport_place","arg":"airport","mur_tokens":95,"grant":"g7"}}"#;
+        handle(&shared, ok, &mut players, &mut ping, &log).unwrap();
+        handle(&shared, ok, &mut players, &mut ping, &log).unwrap();
+        assert_eq!(shared.take_grants(), vec![Grant { id: "g7".into(), item: "teleport_place".into(), arg: "airport".into() }]);
+        assert!(shared.take_grants().is_empty());
+        shared.grant_done("g7", Ok(()));
+        let text = account::status_text(&shared.status().account);
+        assert!(text.contains("grant=g7\n") && text.contains("grant_state=done\n"), "{text}");
+        assert!(text.contains("mur_tokens=95\n"));
+        // A refusal of the server's for a bad choice leaves the session as it is.
+        assert!(account::is_answer("bad_arg"));
+        // «Режим админа»: the server sends an empty list, then the usual one.
+        assert!(text.contains("locks=god,teleport\n"));
+        handle(&shared, r#"{"v":1,"op":"locks","payload":{"locks":[]}}"#, &mut players, &mut ping, &log).unwrap();
+        assert!(account::status_text(&shared.status().account).contains("locks=\n"));
+        handle(&shared, r#"{"v":1,"op":"locks","payload":{"locks":["god"]}}"#, &mut players, &mut ping, &log).unwrap();
+        assert!(account::status_text(&shared.status().account).contains("locks=god\n"));
+        // The map's mark, as the fiber sees it.
+        shared.set_waypoint(true);
+        assert!(shared.waypoint() && shared.status().account.waypoint);
     }
 
     #[test]
