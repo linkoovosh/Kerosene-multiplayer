@@ -113,6 +113,9 @@ fn main() {
     let mut rp_next: Option<Instant> = None;
     let mut rp_n = 0u32;
     let mut rp_since: Option<Instant> = None;
+    // What was printed last: the character, the life, the jail, the offer, the knockout's end.
+    let mut rp_said: (String, String, Option<bool>, String, String) = Default::default();
+    let mut chat_seen = 0u64;
     let mut rp_last = String::new();
     let mut tags_last = String::new();
     // LinkoArts: purchases of the Home menu, in turn once signed in (`--buy ITEM[:ARG]`, again
@@ -126,6 +129,16 @@ fn main() {
     let mut admin_do: Option<(String, String, String)> = None;
     let mut say: Option<String> = None;
     let mut near = false;
+    // LinkoArts: `--say-ch CH`: the channel of `--say` (an RP server's say, shout, whisper, me, do,
+    // try, ooc); lines heard are printed `probe: chat ch=… name=… line=… ok=…`.
+    let mut say_ch: Option<String> = None;
+    // LinkoArts: an RP server's steps by name (server-scale's prerelease -Rp): `--rp-char
+    // First:Last:YYYY-MM-DD:m|f` (made when the account has none), `--give-cash UID:N`,
+    // `--transfer PASSPORT:N`, `--revive UID`, `--hospital`, `--medic-call` (as `--rp` steps;
+    // UID may be `@peer`), `--accept-offers`. Lines: `probe: char …`, `probe: life …`,
+    // `probe: jail …`, `probe: offer …`.
+    let mut accept_offers = false;
+    let mut rp_char: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -198,6 +211,22 @@ fn main() {
                 buys.push((item.to_string(), arg.to_string()));
             }
             "--near" => near = true,
+            "--say-ch" => say_ch = Some(value()),
+            "--rp-char" => rp_char = Some(value()),
+            "--accept-offers" => accept_offers = true,
+            "--give-cash" => {
+                let v = value();
+                let (to, n) = v.rsplit_once(':').unwrap_or((v.as_str(), "0"));
+                rp_steps.push_back(format!("rp_give_cash:to={to},amount={n}"));
+            }
+            "--transfer" => {
+                let v = value();
+                let (to, n) = v.split_once(':').unwrap_or((v.as_str(), "0"));
+                rp_steps.push_back(format!("rp_transfer:to_passport={to},amount={n}"));
+            }
+            "--revive" => rp_steps.push_back(format!("rp_revive:uid={}", value())),
+            "--hospital" => rp_steps.push_back("rp_hospital".into()),
+            "--medic-call" => rp_steps.push_back("rp_medic".into()),
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -517,11 +546,20 @@ fn main() {
             && said.len() < 2
             && said.last().is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
         {
-            let ch = if near { "near" } else { "all" };
+            let ch = say_ch.as_deref().unwrap_or(if near { "near" } else { "all" });
             println!("probe: chat send {ch} {text:?}: {:?}", kerosene_multi::chat::send(ch, text));
             said.push(Instant::now());
         }
         let chat = kerosene_multi::chat::status_text(status.connected);
+        for block in chat.split("[chat_line]\n").skip(1) {
+            let block = block.split("\n[").next().unwrap_or_default();
+            let get = |k: &str| block.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).unwrap_or_default();
+            let n = get("n").parse::<u64>().unwrap_or(0);
+            if n > chat_seen {
+                chat_seen = n;
+                println!("probe: chat ch={} name={} line={} ok={}", get("ch"), get("name"), get("text"), get("ok"));
+            }
+        }
         if chat != chat_last {
             for line in chat.lines().filter(|l| !chat_last.lines().any(|old| old == *l) || l.starts_with('[')) {
                 println!("probe: chat {line}");
@@ -561,6 +599,48 @@ fn main() {
                         rp_n += 1;
                         let id = format!("p{rp_n}");
                         println!("probe: rp order {id} {cmd} {fields:?}: {:?}", rp::order(cmd, &fields, &id, Instant::now()));
+                    }
+                }
+            }
+            // `--rp-char`: the account's character, made when it has none.
+            if rp::needs_char()
+                && let Some(c) = rp_char.take()
+            {
+                let parts: Vec<&str> = c.split(':').collect();
+                let get = |i: usize| parts.get(i).copied().unwrap_or_default().to_string();
+                let fields = vec![("first_name".into(), get(0)), ("last_name".into(), get(1)), ("born".into(), get(2)), ("sex".into(), get(3))];
+                println!("probe: char create: {:?}", rp::order("rp_char_create", &fields, "char", Instant::now()));
+            }
+            let text = rp::status_text(Instant::now());
+            let key = |section: &str, k: &str| {
+                text.split(&format!("[{section}]\n")).nth(1).and_then(|b| b.split("\n[").next()).and_then(|b| b.lines().find_map(|l| l.strip_prefix(&format!("{k}=")))).unwrap_or_default().to_string()
+            };
+            if !text.is_empty() {
+                let char_line = format!("passport={} cash={} bank={}", key("rp", "passport"), key("rp", "cash"), key("rp", "bank"));
+                if !key("rp", "passport").is_empty() && char_line != rp_said.0 {
+                    println!("probe: char {char_line}");
+                    rp_said.0 = char_line;
+                }
+                let end = key("rp", "life_end");
+                let mut e = end.splitn(3, ':').skip(1);
+                let life_line = format!("state={} end={} charged={}", key("rp", "life"), e.next().unwrap_or_default(), e.next().unwrap_or_default());
+                if life_line != rp_said.1 || end != rp_said.4 {
+                    println!("probe: life {life_line} left_s={} can_hospital={}", key("rp", "life_left_s"), key("rp", "can_hospital"));
+                    rp_said.1 = life_line;
+                    rp_said.4 = end;
+                }
+                let active = key("rp", "jail_left_s").parse::<u64>().unwrap_or(0) > 0;
+                if Some(active) != rp_said.2 {
+                    println!("probe: jail active={} left_s={} kind={} reason={}", u8::from(active), key("rp", "jail_left_s"), key("rp", "jail_kind"), key("rp", "jail_reason"));
+                    rp_said.2 = Some(active);
+                }
+                let offer = key("rp_offer", "id");
+                if !offer.is_empty() && offer != rp_said.3 {
+                    rp_said.3 = offer.clone();
+                    println!("probe: offer id={offer} kind={} from={} amount={}", key("rp_offer", "kind"), key("rp_offer", "from"), key("rp_offer", "amount"));
+                    if accept_offers {
+                        let fields = vec![("offer".to_string(), offer.clone()), ("yes".to_string(), "1".to_string())];
+                        println!("probe: offer {offer} accepted: {:?}", rp::order("rp_offer_answer", &fields, &format!("offer{offer}"), Instant::now()));
                     }
                 }
             }
