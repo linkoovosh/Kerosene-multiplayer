@@ -563,6 +563,15 @@ fn attach(
     if let Some(pack) = crate::pack::hello() {
         hello["pack"] = pack;
     }
+    // LinkoArts: what is loaded in the game (`crate::modules`), for a LinkoArts server that lets
+    // in only our mods (`forbidden_mods`); never to anyone else's nodes.
+    if !cfg.nodes_url.contains("rocknite-studio.com") {
+        let modules = crate::modules::now();
+        if !modules.flagged.is_empty() {
+            (log)(&format!("multi: cheat menus loaded: {}", modules.flagged.join(", ")));
+        }
+        hello["modules"] = modules.to_json();
+    }
     ws.send_text(&proto::envelope("hello", hello))?;
     let ack = wait_for(&mut ws, "hello_ack", Duration::from_secs(10))?;
     let answered = ack.text("node_id");

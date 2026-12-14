@@ -66,6 +66,8 @@ fn orbit_at(centre: [f32; 3], t: f32, radius: f32, turn: f32) -> ([f32; 3], f32)
 }
 
 fn main() {
+    // LinkoArts: what `hello.modules` says of this process (`crate::modules`).
+    println!("probe: modules {}", kerosene_multi::modules::now().to_json());
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg = Config::default();
     let mut seconds = 25u64;
