@@ -337,8 +337,8 @@ fn main() {
                     heading: Some(local.h),
                     health: Some(local.hp),
                     armor: Some(25),
-                    weapons: vec![progress::Weapon { id: 0x1B06_D571, ammo: 48 }],
-                    current: 0x1B06_D571,
+                    weapons: vec![progress::Weapon { id: 0x7D03_1916, ammo: 48 }],
+                    current: 0x7D03_1916,
                 };
                 progress::set_snapshot(snapshot, Instant::now());
             }

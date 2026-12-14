@@ -656,10 +656,11 @@ fn relay(
     let mut next_face = Instant::now();
     // LinkoArts: the progress kept on the server (`crate::progress`), every 30 s and on leaving.
     let mut next_progress = Instant::now() + crate::progress::EVERY;
+    let mut progress_said = false;
     loop {
         if shared.epoch() != epoch {
             (log)("multi: an order from F10; leaving this lobby for the one asked");
-            send_progress(ws, shared, log);
+            send_progress(ws, shared, log, true);
             return Err(CHANGED.to_string());
         }
         // LinkoArts: the file changed.  Only a setting the session was dialled
@@ -668,7 +669,7 @@ fn relay(
             version = live.version();
             let now = live.config();
             if dial_key(&now) != key {
-                send_progress(ws, shared, log);
+                send_progress(ws, shared, log, true);
                 (log)("multi: the lobby settings changed in settings.ini; dialling again with them");
                 return Err(CHANGED.to_string());
             }
@@ -743,7 +744,8 @@ fn relay(
         }
         if now >= next_progress {
             next_progress = now + crate::progress::EVERY;
-            send_progress(ws, shared, log);
+            send_progress(ws, shared, log, !progress_said);
+            progress_said = true;
         }
         // LinkoArts: F10's chat lines (`crate::chat`).
         for line in crate::chat::outgoing() {
@@ -1328,14 +1330,22 @@ fn progress_entry(shared: &Shared, payload: &Value) -> String {
 }
 
 /// LinkoArts: this player's progress to the server, when signed in and the game has a fresh one.
-fn send_progress(ws: &mut Ws, shared: &Shared, log: &Log) {
+/// Said in the log when `say` (on leaving, and the first of a session).
+fn send_progress(ws: &mut Ws, shared: &Shared, log: &Log, say: bool) {
     if shared.status().account.signed.is_none() {
         return;
     }
-    if let Some(progress) = crate::progress::payload(Instant::now())
-        && ws.send_text(&proto::envelope("progress", progress)).is_err()
-    {
-        (log)("multi: the progress could not be sent");
+    let Some(progress) = crate::progress::payload(Instant::now()) else {
+        if say {
+            (log)("multi: no progress to keep yet (the game has not put the player back, or no fresh one)");
+        }
+        return;
+    };
+    let weapons = progress.get("weapons").and_then(Value::as_array).map_or(0, Vec::len);
+    match ws.send_text(&proto::envelope("progress", progress)) {
+        Ok(()) if say => (log)(&format!("multi: progress sent to the server ({weapons} weapons)")),
+        Ok(()) => {}
+        Err(_) => (log)("multi: the progress could not be sent"),
     }
 }
 
