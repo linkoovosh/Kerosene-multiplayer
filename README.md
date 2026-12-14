@@ -10,6 +10,18 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.16: no stutter every second online
+
+- Whether the game's memory may be read is asked of the working set (`QueryWorkingSetEx`, about a
+  microsecond), not of `VirtualQuery`: in the game's region of gigabytes that one walks the page tables to
+  the region's end, 13 ms (2 GB) to 45 ms (6 GB) a call. The read of the player's own body made 15 of them
+  once a second online, 90-185 ms of the game's script thread: a stutter every second. The game's money,
+  the copies' bodies and the world's state were read the same way. A page not in the working set is still
+  asked of `VirtualQuery`.
+- The player's own body is read every 5 s (each second while a look is previewed), not every second.
+- A pass of the bodies longer than 5 ms is said in the log (`shape: a slow pass`), and the lobby's
+  `load:` line still says the longest pass every 10 s.
+
 ### linkoarts.15: Windhawk is not a mod of the game
 
 - A plugin is now what the game loads from ViceHook's folder, from the game's own `mods` and `plugins` folders

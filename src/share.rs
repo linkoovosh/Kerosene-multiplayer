@@ -735,6 +735,11 @@ impl Shared {
         }
     }
 
+    /// Whether a body is waiting to be given to this player.
+    pub fn restore_shape_waiting(&self) -> bool {
+        self.restore_shape.lock().is_ok_and(|r| r.is_some())
+    }
+
     /// The body to give this player, once.
     pub fn take_restore_shape(&self) -> Option<crate::shape::Shape> {
         self.restore_shape.lock().ok().and_then(|mut r| r.take())

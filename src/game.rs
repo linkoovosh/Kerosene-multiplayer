@@ -59,6 +59,15 @@ unsafe extern "system" {
     fn GetModuleFileNameW(module: Module, out: *mut u16, size: u32) -> u32;
     fn VirtualQuery(address: *const c_void, out: *mut MemoryBasicInformation, size: usize) -> usize;
     fn GetLocalTime(out: *mut LocalTime);
+    fn K32QueryWorkingSetEx(process: *mut c_void, out: *mut c_void, size: u32) -> i32;
+}
+
+/// `PSAPI_WORKING_SET_EX_INFORMATION`: a page asked about, and what `QueryWorkingSetEx` says of it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PageAsked {
+    page: u64,
+    attributes: u64,
 }
 
 /// `SYSTEMTIME`, for the clock the legs test's own log is stamped with.
@@ -2431,12 +2440,14 @@ mod create {
 }
 
 /// Whether every page of `p..p+n` is committed and readable.
+///
+/// LinkoArts: asked of the working set (`QueryWorkingSetEx`, about a microsecond for up to
+/// [`PAGES_ASKED`] pages), not of `VirtualQuery`: that one walks the page tables to the end of
+/// the region to say its size, and in the game's region of gigabytes one call took 13 ms (2 GB)
+/// to 45 ms (6 GB). The read of our own body made 15 of them once a second, 90-185 ms of the
+/// script thread, a stutter every second online (the coordinator's analysis of 15.12). A page
+/// not in the working set (paged out, or never there) is still asked of `VirtualQuery`.
 unsafe fn readable(p: u64, n: usize) -> bool {
-    const MEM_COMMIT: u32 = 0x1000;
-    const PAGE_GUARD: u32 = 0x100;
-    const PAGE_NOACCESS: u32 = 0x01;
-    /// Every protection that allows a read.
-    const READABLE: u32 = 0xEE;
     if p < 0x1_0000 {
         return false;
     }
@@ -2444,21 +2455,74 @@ unsafe fn readable(p: u64, n: usize) -> bool {
         return false;
     };
     let mut page = p & !0xFFF;
+    // A region `VirtualQuery` has said readable, to its end: the pages before it are not asked again.
+    let mut known_to = 0u64;
     while page < end {
-        let mut info = std::mem::MaybeUninit::<MemoryBasicInformation>::zeroed();
-        let got = unsafe { VirtualQuery(page as *const c_void, info.as_mut_ptr(), std::mem::size_of::<MemoryBasicInformation>()) };
-        let info = unsafe { info.assume_init() };
-        if got == 0
-            || info.state != MEM_COMMIT
-            || info.protect & (PAGE_GUARD | PAGE_NOACCESS) != 0
-            || info.protect & READABLE == 0
-        {
-            return false;
+        let count = (end.saturating_sub(page).div_ceil(0x1000) as usize).min(PAGES_ASKED);
+        let mut asked = [PageAsked { page: 0, attributes: 0 }; PAGES_ASKED];
+        for (k, a) in asked.iter_mut().take(count).enumerate() {
+            a.page = page + k as u64 * 0x1000;
         }
-        // LinkoArts: on to the next region, not the next page: one VirtualQuery per page made a
-        // check of a large range (the ped pool) cost hundreds of system calls.
-        let next = (info.base as u64).saturating_add(info.region_size as u64);
-        page = if next > page { next } else { page.saturating_add(0x1000) };
+        let size = (count * std::mem::size_of::<PageAsked>()) as u32;
+        if unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), size) } == 0 {
+            return unsafe { readable_by_regions(page, end) };
+        }
+        for a in &asked[..count] {
+            if a.page < known_to {
+                continue;
+            }
+            match page_readable(a.attributes) {
+                Some(true) => {}
+                Some(false) => return false,
+                None => match unsafe { region_readable_to(a.page) } {
+                    Some(to) => known_to = to,
+                    None => return false,
+                },
+            }
+        }
+        page += count as u64 * 0x1000;
+    }
+    true
+}
+
+/// How many pages one `QueryWorkingSetEx` is asked about.
+const PAGES_ASKED: usize = 64;
+
+/// Every protection that allows a read, and those that forbid it whatever else is set.
+const PAGE_READS: u32 = 0xEE;
+const PAGE_GUARD_OR_NONE: u32 = 0x100 | 0x01;
+
+/// What the working set says of a page: readable or not when it is in it (`Valid`), `None` when it
+/// is not (then it is asked of `VirtualQuery`).
+fn page_readable(attributes: u64) -> Option<bool> {
+    if attributes & 1 == 0 {
+        return None;
+    }
+    let protect = ((attributes >> 4) & 0x7FF) as u32;
+    Some(protect & PAGE_GUARD_OR_NONE == 0 && protect & PAGE_READS != 0)
+}
+
+/// The end of the readable, committed region `page` is in, from `VirtualQuery`; `None` when it is not.
+unsafe fn region_readable_to(page: u64) -> Option<u64> {
+    const MEM_COMMIT: u32 = 0x1000;
+    let mut info = std::mem::MaybeUninit::<MemoryBasicInformation>::zeroed();
+    let got = unsafe { VirtualQuery(page as *const c_void, info.as_mut_ptr(), std::mem::size_of::<MemoryBasicInformation>()) };
+    let info = unsafe { info.assume_init() };
+    if got == 0 || info.state != MEM_COMMIT || info.protect & PAGE_GUARD_OR_NONE != 0 || info.protect & PAGE_READS == 0 {
+        return None;
+    }
+    let next = (info.base as u64).saturating_add(info.region_size as u64);
+    Some(if next > page { next } else { page.saturating_add(0x1000) })
+}
+
+/// `p..end` asked of `VirtualQuery` alone, a region at a time.
+unsafe fn readable_by_regions(p: u64, end: u64) -> bool {
+    let mut page = p & !0xFFF;
+    while page < end {
+        match unsafe { region_readable_to(page) } {
+            Some(next) => page = next,
+            None => return false,
+        }
     }
     true
 }
@@ -6241,6 +6305,11 @@ struct Shaper {
     slow_said: Option<Instant>,
 }
 
+/// How often this player's own body is read (and so sent, and saved with the character).
+const OWN_SHAPE_EVERY: Duration = Duration::from_secs(5);
+/// A pass of the shapes longer than this is said in the log.
+const SLOW_SHAPE_PASS: Duration = Duration::from_millis(5);
+
 /// A copy's controls are looked at this often; a control written this many times within
 /// `SHAPE_FIGHT_SPAN` is left to the game.
 const SHAPE_EVERY: Duration = Duration::from_millis(250);
@@ -6265,9 +6334,11 @@ impl Shaper {
         });
         let Some(fns) = fns else { return };
         let t0 = Instant::now();
-        // Ours, about once a second.
-        if self.read_at.is_none_or(|at| now >= at) {
-            self.read_at = Some(now + Duration::from_secs(1));
+        // Ours: every 5 s (each second while a look is previewed, at once when a saved body waits).
+        // LinkoArts: once a second it was 90-185 ms of the script thread online (`readable`).
+        if self.read_at.is_none_or(|at| now >= at) || shared.restore_shape_waiting() {
+            let every = if shared.previewing() { Duration::from_secs(1) } else { OWN_SHAPE_EVERY };
+            self.read_at = Some(now + every);
             let me = unsafe { rd64(fns.base + PLAYER_PED_RVA) };
             if me >= 0x1_0000 {
                 let store = unsafe { control_store(&fns, me) };
@@ -6381,8 +6452,8 @@ impl Shaper {
         let t3 = Instant::now();
         unsafe { self.quiet.tick(hook, !peers.is_empty(), now) };
         let t4 = Instant::now();
-        // LinkoArts: a slow pass says which part, at most once in 10 s.
-        if t4.duration_since(t0) > Duration::from_millis(30) && self.slow_said.is_none_or(|at| now >= at + LOAD_EVERY) {
+        // LinkoArts: a slow pass (over the 5 ms a pass of ours may take) says which part, at most once in 10 s.
+        if t4.duration_since(t0) > SLOW_SHAPE_PASS && self.slow_said.is_none_or(|at| now >= at + LOAD_EVERY) {
             self.slow_said = Some(now);
             let ms = |a: Instant, b: Instant| b.duration_since(a).as_secs_f32() * 1000.0;
             log_line(
@@ -8089,6 +8160,38 @@ mod ride_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_is_judged_readable_without_walking_the_region() {
+        // What the working set says (the values a test process got on Windows 11).
+        assert_eq!(page_readable(0x500_0041), Some(true), "in it, read-write");
+        assert_eq!(page_readable(0xD40_0000), None, "a guard page is not in it: asked of VirtualQuery");
+        assert_eq!(page_readable(0x11), Some(false), "no access");
+        assert_eq!(page_readable(0x21), Some(true), "read-only");
+        unsafe {
+            let data = vec![7u8; 3 * 4096];
+            assert!(readable(data.as_ptr() as u64, data.len()));
+            assert!(!readable(0x10, 8) && !readable(u64::MAX - 4, 8));
+            assert!(readable(data.as_ptr() as u64, 0), "nothing to read");
+            // Reserved only; committed but never touched (not in the working set); no access; a guard.
+            let reserved = VirtualAlloc(std::ptr::null_mut(), 0x10000, 0x2000, 0x04) as u64;
+            assert!(reserved != 0 && !readable(reserved, 8));
+            let fresh = VirtualAlloc(std::ptr::null_mut(), 0x40_0000, 0x3000, 0x04) as u64;
+            assert!(readable(fresh, 0x40_0000), "committed, never touched: still readable");
+            for k in 0..0x400u64 {
+                ((fresh + k * 0x1000) as *mut u8).write(1);
+            }
+            assert!(readable(fresh + 0x123, 0x3F_0000), "touched, across more than one ask");
+            let mut old = 0;
+            VirtualProtect((fresh + 0x10_0000) as *mut c_void, 0x1000, 0x01, &mut old);
+            VirtualProtect((fresh + 0x20_0000) as *mut c_void, 0x1000, 0x104, &mut old);
+            assert!(!readable(fresh + 0x10_0000, 4) && !readable(fresh + 0xF_FFF0, 0x20), "no access");
+            assert!(!readable(fresh + 0x20_0000, 4) && !readable(fresh + 0x1F_0000, 0x20_000), "a guard page");
+            assert!(readable(fresh + 0x10_1000, 0xF_F000), "between them");
+            assert_eq!(rd32(fresh + 0x10_0000), 0);
+            assert_eq!(rd32(fresh + 0x30_0000), 1);
+        }
+    }
 
     #[test]
     fn the_hosts_street_is_the_circle_around_what_it_sent() {
