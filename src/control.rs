@@ -338,15 +338,7 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
         Order::WelcomeDone => shared.update(|s| s.account.play()),
         Order::Buy { item, arg, save } => {
             let status = shared.status();
-            crate::shop::check_buy(&status.account, status.connected, &item, &arg, shared.waypoint())?;
-            // LinkoArts: what this game can carry out (`crate::perks`): in perks.ini, perks=1, not busy,
-            // and the player in the world (past the loading screen, `game::settled`).
-            if crate::perks::is_perk(&item) {
-                crate::perks::check(&item, &arg)?;
-                if !status.in_world {
-                    return Err("not_in_world".into());
-                }
-            }
+            crate::shop::check_buy(&status.account, status.connected, &item, &arg)?;
             shared.ask_account(AccountAsk::Buy { id: id.to_string(), item, arg, save });
         }
         Order::AdminMode(on) => {

@@ -93,11 +93,12 @@ fn main() {
     let mut park = false;
     // LinkoArts: a line of the lobby chat, sent once connected and once more two seconds later
     // (the second is refused as a repeat), and the channel (`--say TEXT`, `--near`).
+    // LinkoArts: the progress kept on the server: the probe stands in for the game (what the server
+    // kept is printed and taken as put back; snapshots of the bot go out), and leaves the lobby 3 s
+    // before the end, so the last one goes out on leaving (`--progress`).
+    let mut keep_progress = false;
     let mut say: Option<String> = None;
     let mut near = false;
-    // LinkoArts: purchases of the Home menu, in turn once signed in (`--buy item[:arg]`, again for
-    // more); the probe stands in for the game: it takes each grant and says it is done.
-    let mut buys: Vec<(String, String)> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -149,12 +150,8 @@ fn main() {
             "--police" => police = true,
             "--park" => park = true,
             "--say" => say = Some(value()),
+            "--progress" => keep_progress = true,
             "--near" => near = true,
-            "--buy" => {
-                let v = value();
-                let (item, arg) = v.split_once(':').unwrap_or((v.as_str(), ""));
-                buys.push((item.to_string(), arg.to_string()));
-            }
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -325,44 +322,31 @@ fn main() {
     // LinkoArts: the chat and the notices, as `status.ini` has them.
     let mut chat_last = String::new();
     let mut said: Vec<Instant> = Vec::new();
-    let mut next_buy = Instant::now();
-    let mut grants_seen: Vec<String> = Vec::new();
-    let mut tried_no_mark = false;
+    let mut left_lobby = false;
     while Instant::now() < deadline {
         let status = shared.status();
-        // The game's half of a purchase: each grant once, done at once.
-        for grant in shared.take_grants() {
-            let again = grants_seen.contains(&grant.id);
-            println!("probe: grant {} {} {:?} -> {:?}{}", grant.id, grant.item, grant.arg,
-                kerosene_multi::perks::act_of(&grant.item, &grant.arg), if again { " (AGAIN!)" } else { "" });
-            grants_seen.push(grant.id.clone());
-            shared.grant_done(&grant.id, Ok(()));
-        }
-        if status.connected
-            && status.account.signed.is_some()
-            && Instant::now() >= next_buy
-            && !status.account.waiting.iter().any(|(_, op)| op == "buy")
-            && !buys.is_empty()
-        {
-            let (item, arg) = buys[0].clone();
-            // A trip to the map's mark: first without one (refused here, nothing paid), then with.
-            if item == "teleport_waypoint" && !tried_no_mark {
-                tried_no_mark = true;
-                shared.set_waypoint(false);
-            } else if item == "teleport_waypoint" {
-                shared.set_waypoint(true);
+        if keep_progress {
+            use kerosene_multi::progress;
+            if let Some(kept) = progress::take_restore() {
+                println!("probe: progress put back: {}", kept.value());
+                progress::restored();
             }
-            let checked = kerosene_multi::shop::check_buy(&status.account, true, &item, &arg, shared.waypoint())
-                .and_then(|()| if kerosene_multi::perks::is_perk(&item) { kerosene_multi::perks::check(&item, &arg) } else { Ok(()) });
-            println!("probe: buy {item} {arg:?}: checked {checked:?}");
-            if checked.is_ok() || item != "teleport_waypoint" || shared.waypoint() {
-                buys.remove(0);
+            if status.connected && let Some(local) = shared.local() {
+                let snapshot = progress::Progress {
+                    pos: Some(local.p),
+                    heading: Some(local.h),
+                    health: Some(local.hp),
+                    armor: Some(25),
+                    weapons: vec![progress::Weapon { id: 0x7D03_1916, ammo: 48 }],
+                    current: 0x7D03_1916,
+                };
+                progress::set_snapshot(snapshot, Instant::now());
             }
-            if checked.is_ok() {
-                let id = format!("{}", 100 + grants_seen.len() + buys.len());
-                shared.ask_account(kerosene_multi::share::AccountAsk::Buy { id, item, arg, save: false });
+            if !left_lobby && deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(3) {
+                left_lobby = true;
+                println!("probe: leaving the lobby (the progress goes out first)");
+                shared.ask(kerosene_multi::share::Command::Leave);
             }
-            next_buy = Instant::now() + Duration::from_millis(3500);
         }
         if let Some(text) = &say
             && status.connected

@@ -1,5 +1,5 @@
 //! LinkoArts: what a purchase of the Home menu does in the game, once its `grant` came
-//! (`Shared::take_grants`, once per grant; `crate::perks` is the list; the plan's «Этап 2»).
+//! (`crate::perks` is the list and the queue; the plan's «Этап 2 (14.12)»).
 //!
 //! * `spawn_car` / `spawn_air`: the vehicle is made in front of the player (a boat on water when
 //!   there is some, a helicopter or a plane where the sky over it is open), the player is put at
@@ -11,18 +11,14 @@
 //!   streams in, then put on it (on the water where there is water), and watched for a moment in
 //!   case it sinks through. A driver goes with the car; a passenger alone (the car is someone
 //!   else's).
-//! * Twice a second the waypoint is read (`Shared::set_waypoint`, which `shop::check_buy` asks),
-//!   so a teleport to a waypoint that is not there is never paid for. A grant waits while the
-//!   player is dead or on a loading screen, and one at a time is carried out; the outcome goes
-//!   back with `Shared::grant_done` (`status.ini`'s `grant_state`, `grant_reason`).
+//! * Twice a second the waypoint and whether the player is in the world are read for
+//!   `perks::check`, so a teleport to a waypoint that is not there is never paid for.
 //!
 //! Natives: this build's (`natives.h`); the unlock and the tracker removal are Kerosene's,
 //! checked in game (`research/vehicles/NOTES.md`). Nothing here has been watched in game yet.
 
 use super::*;
-use crate::perks::{self, Act, Kind};
-use crate::shop::Grant;
-use std::collections::VecDeque;
+use crate::perks::{self, Act, Grant, Kind};
 
 mod nid {
     pub const IS_WAYPOINT_ACTIVE: u64 = 0x3954_A11B_DFD4_E440;
@@ -48,7 +44,7 @@ mod nid {
 /// The tracker items and the slot's name (Kerosene `trackers.cpp`): a tracked car draws the police.
 const TRACKERS: [u32; 6] = [0x8BC8_BE8D, 0x3A40_2C7E, 0xBCD8_A25F, 0x6CFD_DD3E, 0x2147_F71C, 0x8C57_0222];
 
-/// How often the waypoint and the player's state are read.
+/// How often the waypoint and the player's state are read for `perks::check`.
 const WORLD_EVERY: Duration = Duration::from_millis(500);
 /// A purchase not carried out in this long is given up (the player is put back where they were).
 const JOB_MOST: Duration = Duration::from_secs(25);
@@ -69,17 +65,16 @@ const RESCUES: u8 = 2;
 
 pub(super) struct PerksAct {
     next_world: Instant,
-    /// The player is alive and past a loading screen: a grant is carried out only then.
-    in_world: bool,
-    /// Grants taken from `Shared`, waiting for the one under way.
-    waiting: VecDeque<Grant>,
     job: Option<Job>,
     /// The last vehicle bought: it goes when the next one comes.
     bought: Option<Entity>,
+    /// LinkoArts: how putting the player back where they left went (`crate::progress`), once.
+    restored: Option<Result<(), &'static str>>,
 }
 
 struct Job {
-    grant: Grant,
+    /// The purchase carried out; `None`: the player put back where they left (`crate::progress`).
+    grant: Option<Grant>,
     since: Instant,
     work: Work,
 }
@@ -133,7 +128,30 @@ struct Move {
 
 impl PerksAct {
     pub(super) fn new(now: Instant) -> PerksAct {
-        PerksAct { next_world: now, in_world: false, waiting: VecDeque::new(), job: None, bought: None }
+        PerksAct { next_world: now, job: None, bought: None, restored: None }
+    }
+
+    /// Whether a purchase or a putting back is under way.
+    pub(super) fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// LinkoArts: the player back where they left (`crate::progress`): the exact spot, held there
+    /// until its collision has loaded and watched for a fall through, as a teleport to a place is;
+    /// facing `heading` (radians). `false` while something else is under way.
+    pub(super) unsafe fn restore_place(&mut self, hook: &Hook, ped: Entity, p: [f32; 3], heading: Option<f32>, now: Instant) -> bool {
+        if self.job.is_some() {
+            return false;
+        }
+        let work = Work::Move(unsafe { begin_move(hook, ped, p, true, heading, now) });
+        self.job = Some(Job { grant: None, since: now, work });
+        self.restored = None;
+        true
+    }
+
+    /// How the putting back went, once it is over.
+    pub(super) fn take_restored(&mut self) -> Option<Result<(), &'static str>> {
+        self.restored.take()
     }
 
     /// The last vehicle bought, while it exists: one of this player's own spawns.
@@ -141,44 +159,31 @@ impl PerksAct {
         self.bought
     }
 
-    /// Once a pass of the fiber: reads the waypoint and the player's state twice a second, takes
-    /// the grants the net thread handed over and carries the one under way a step further.
-    pub(super) unsafe fn tick(
-        &mut self,
-        hook: &Hook,
-        shared: &Shared,
-        cfg: &Config,
-        spawner: &mut create::Spawner,
-        ped: Entity,
-        now: Instant,
-    ) {
+    /// Once a pass of the fiber: reads the world for `perks::check` twice a second, takes the
+    /// next paid purchase and carries the one under way a step further.
+    pub(super) unsafe fn tick(&mut self, hook: &Hook, cfg: &Config, spawner: &mut create::Spawner, ped: Entity, now: Instant) {
         if now >= self.next_world {
             self.next_world = now + WORLD_EVERY;
             perks::set_enabled(cfg.perks);
-            self.in_world = ped.valid()
+            let in_world = ped.valid()
                 && unsafe { exists(hook, ped) }
                 && !unsafe { dead_or_dying(hook, ped) }
                 && unsafe { cell(hook, nid::GET_IS_LOADING_SCREEN_ACTIVE, &[]) } & 0xFF == 0;
-            shared.set_waypoint(unsafe { waypoint(hook) }.is_some());
+            perks::set_world(in_world, unsafe { waypoint(hook) });
             if let Some(car) = self.bought
                 && !unsafe { exists(hook, car) }
             {
                 self.bought = None;
             }
         }
-        self.waiting.extend(shared.take_grants());
-        perks::set_busy(self.job.is_some() || !self.waiting.is_empty());
         if self.job.is_none() {
-            if !self.in_world {
-                return;
-            }
-            let Some(grant) = self.waiting.pop_front() else { return };
-            log_line(hook, &format!("perks: grant {} - {} {}", grant.id, grant.item, grant.arg));
+            let Some(grant) = perks::take() else { return };
+            log_line(hook, &format!("perks: grant {} - {} {}", grant.grant, grant.item, grant.arg));
             match unsafe { self.start(hook, ped, grant, now) } {
                 Ok(job) => self.job = Some(job),
                 Err((grant, why)) => {
-                    log_line(hook, &format!("perks: grant {} not carried out: {why}", grant.id));
-                    shared.grant_done(&grant.id, Err(why));
+                    log_line(hook, &format!("perks: grant {} not carried out: {why}", grant.grant));
+                    perks::finished(&grant, Err(why));
                 }
             }
             return;
@@ -203,8 +208,8 @@ impl PerksAct {
                 log_line(
                     hook,
                     &format!(
-                        "perks: grant {} {} in {} ms",
-                        job.grant.id,
+                        "perks: {} {} in {} ms",
+                        job.grant.as_ref().map_or("putting back".to_string(), |g| format!("grant {}", g.grant)),
                         match outcome {
                             Ok(()) => "done".to_string(),
                             Err(why) => format!("not carried out ({why})"),
@@ -212,17 +217,16 @@ impl PerksAct {
                         now.duration_since(job.since).as_millis()
                     ),
                 );
-                shared.grant_done(&job.grant.id, outcome);
+                match &job.grant {
+                    Some(grant) => perks::finished(grant, outcome),
+                    None => self.restored = Some(outcome),
+                }
             }
         }
     }
 
     unsafe fn start(&mut self, hook: &Hook, ped: Entity, grant: Grant, now: Instant) -> Result<Job, (Grant, &'static str)> {
-        let act = match perks::act_of(&grant.item, &grant.arg) {
-            Ok(act) => act,
-            Err(why) => return Err((grant, why)),
-        };
-        let work = match &act {
+        let work = match &grant.act {
             Act::Spawn { model, kind } => {
                 let key = crate::model::key(model);
                 let valid = unsafe { cell(hook, nid::IS_MODEL_VALID, &[key]) } & 0xFF != 0;
@@ -241,7 +245,7 @@ impl PerksAct {
                 Work::Move(unsafe { begin_move(hook, ped, p, false, None, now) })
             }
         };
-        Ok(Job { grant, since: now, work })
+        Ok(Job { grant: Some(grant), since: now, work })
     }
 
     /// One step of a purchased vehicle: the model streamed in, the car made, the player seated.
