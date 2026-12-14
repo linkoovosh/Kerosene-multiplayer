@@ -442,7 +442,8 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
             crate::chat::send(&ch, &text)?;
         }
         Order::Rp { cmd, fields } => {
-            if !shared.status().connected {
+            // Signed in on an RP server is enough: a character is made before any lobby.
+            if !shared.status().connected && !crate::rp::is_rp() {
                 return Err("not_connected".into());
             }
             crate::rp::order(&cmd, &fields, id, std::time::Instant::now())?;

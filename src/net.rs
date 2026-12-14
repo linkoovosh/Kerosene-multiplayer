@@ -294,6 +294,8 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
             shared.clear_peers();
             shared.set_world(None);
             shared.clear_remotes();
+            // LinkoArts: out of the server: nothing of its RP stays (`crate::rp`).
+            crate::rp::reset();
             backoff = 2;
             std::thread::sleep(Duration::from_millis(200));
             continue;
@@ -581,6 +583,11 @@ fn attach(
         None => cfg,
     };
 
+    // LinkoArts: an RP server lets no one into a lobby without a character (`no_character`):
+    // the account's is taken, or made in the build's window first (`crate::rp`).
+    if crate::rp::is_rp() && shared.status().account.signed.is_some() {
+        character_first(&mut ws, shared, log, epoch)?;
+    }
     // The menu changed its mind while we were shaking hands: drop this one.
     if epoch != shared.epoch() {
         return Err(CHANGED.into());
@@ -1315,8 +1322,6 @@ fn handle(
             // LinkoArts: what the server kept of this player, put back once per entry (`crate::progress`).
             crate::progress::received(&progress_entry(shared, &message.payload), message.payload.get("profile").unwrap_or(&Value::Null));
             money_of(message.payload.get("profile"));
-            // LinkoArts: an RP server: the account's characters (`crate::rp`).
-            crate::rp::signed_in();
             if let Some(character) = restore.flatten() {
                 restore_character(shared, &character, log);
             }
@@ -1419,11 +1424,19 @@ fn handle(
             Ok(false)
         }
         "offer" => {
-            crate::rp::offer(&message.payload, true);
+            crate::rp::offer(&message.payload, true, Instant::now());
             Ok(false)
         }
         "offer_closed" => {
-            crate::rp::offer(&message.payload, false);
+            crate::rp::offer(&message.payload, false, Instant::now());
+            Ok(false)
+        }
+        "reviving" => {
+            crate::rp::reviving(Some(&message.payload), Instant::now());
+            Ok(false)
+        }
+        "reviving_stopped" => {
+            crate::rp::reviving(None, Instant::now());
             Ok(false)
         }
         "life" => {
@@ -1549,6 +1562,56 @@ const WELCOME_WAIT: Duration = Duration::from_millis(800);
 
 /// How long a sign-in may take: the server asks MurCHAT about a `mur_token`.
 const LOGIN_WAIT: Duration = Duration::from_secs(15);
+
+/// LinkoArts: signed in on an RP server, before any lobby: the account's character (the server
+/// sends `characters` and, for the one there is, `char`), or none yet: the connection is kept
+/// while the build's window makes one (`rp_char_create`), its `char` then lets the player in.
+fn character_first(ws: &mut Ws, shared: &Shared, log: &Log, epoch: u64) -> Result<(), String> {
+    let started = Instant::now();
+    let mut asked = false;
+    let mut said = false;
+    let mut next_ping = started + Duration::from_secs(20);
+    let (mut players, mut ping) = (Vec::new(), 0u32);
+    let mut chosen: Option<Instant> = None;
+    loop {
+        // Chosen: the answer to the window's order is waited for a moment, so `answer=` has it.
+        if crate::rp::has_char() {
+            let at = *chosen.get_or_insert_with(Instant::now);
+            if !crate::rp::waiting_any() || at.elapsed() > Duration::from_secs(2) {
+                (log)("multi: the RP character is chosen");
+                return Ok(());
+            }
+        }
+        if epoch != shared.epoch() {
+            return Err(CHANGED.into());
+        }
+        let now = Instant::now();
+        // The server sends its list after `auth_ok` by itself; asked for when it has not.
+        if !asked && now >= started + Duration::from_secs(3) {
+            asked = true;
+            ws.send_text(&proto::envelope("character_list", json!({})))?;
+        }
+        if !said && crate::rp::needs_char() {
+            said = true;
+            (log)("multi: no RP character yet: the build's window makes one");
+        }
+        while let Some((op, payload)) = crate::rp::take_outgoing() {
+            (log)(&format!("multi: rp {op}"));
+            ws.send_text(&proto::envelope(op, payload))?;
+        }
+        if now >= next_ping {
+            next_ping = now + Duration::from_secs(20);
+            ws.send_text(&proto::envelope("ping", json!({ "ts": now_millis() })))?;
+        }
+        match ws.next(Duration::from_millis(50))? {
+            Some(Event::Text(text)) => {
+                handle(shared, &text, &mut players, &mut ping, log)?;
+            }
+            Some(Event::Closed) => return Err("the node closed the connection".into()),
+            _ => {}
+        }
+    }
+}
 
 /// LinkoArts: the server's greeting, then the sign-in if it keeps accounts: MurCHAT's one-time
 /// token first, then the 30-day one.  A server that requires one and gets none ends the dial

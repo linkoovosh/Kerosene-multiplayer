@@ -105,6 +105,14 @@ fn main() {
     // jail are printed as they change; `--down` stands in for the game's death 4 s after joining
     // (the server is told `downed {}`), and a revive or a hospital is taken as done.
     let mut down = false;
+    let still = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // `--rp CMD[:k=v,k=v]` (again for more): the build's RP orders in turn, 3 s apart from 4 s after
+    // joining; `down` (the game's death) and `wait` are steps too; `@peer` is the first other
+    // player's uid, `@offer` the offer waiting.
+    let mut rp_steps: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut rp_next: Option<Instant> = None;
+    let mut rp_n = 0u32;
+    let mut rp_since: Option<Instant> = None;
     let mut rp_last = String::new();
     let mut tags_last = String::new();
     // LinkoArts: purchases of the Home menu, in turn once signed in (`--buy ITEM[:ARG]`, again
@@ -174,6 +182,8 @@ fn main() {
             "--spawn-point" => home_spawn = true,
             "--spend" => spend = value().parse().unwrap_or(0),
             "--down" => down = true,
+            "--still" => still.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--rp" => rp_steps.push_back(value()),
             "--admin" => admin = true,
             "--admin-do" => {
                 admin = true;
@@ -282,6 +292,9 @@ fn main() {
         let pose = match (bot, first.map(|(p, _)| anchor.filter(|_| park).unwrap_or(p))) {
             (true, Some(centre)) => Some(orbit_at(centre, t, away, turn)),
             (true, None) => None,
+            // LinkoArts: `--still`: standing at the circle's middle (two probes side by side, for
+            // the RP's «within 3 m»).
+            (false, _) if still.load(std::sync::atomic::Ordering::Relaxed) => Some(([100.0, 200.0, 30.0], 0.0)),
             (false, _) => Some((
                 [100.0 + 5.0 * t.cos(), 200.0 + 5.0 * t.sin(), 30.0],
                 t % std::f32::consts::TAU,
@@ -525,6 +538,32 @@ fn main() {
                 down = false;
                 println!("probe: rp: health 0: knockout {}", rp::fell(Instant::now()));
             }
+            // Signed in on an RP server: the steps start 4 s on (a character is made before a lobby).
+            if rp::is_rp() && rp_since.is_none() {
+                rp_since = Some(Instant::now());
+            }
+            if rp::is_rp() && !rp_steps.is_empty() && rp_since.is_some_and(|at| at.elapsed() > Duration::from_secs(4)) && rp_next.is_none_or(|at| Instant::now() >= at) {
+                rp_next = Some(Instant::now() + Duration::from_secs(3));
+                let step = rp_steps.pop_front().unwrap_or_default();
+                let (cmd, args) = step.split_once(':').unwrap_or((step.as_str(), ""));
+                let text = rp::status_text(Instant::now());
+                let offer = text.split("[rp_offer]\nid=").nth(1).and_then(|t| t.lines().next()).unwrap_or_default().to_string();
+                let peer = shared.peers().first().map(|(uid, _)| uid.clone()).unwrap_or_default();
+                let fields: Vec<(String, String)> = args
+                    .split(',')
+                    .filter_map(|kv| kv.split_once('='))
+                    .map(|(k, v)| (k.to_string(), match v { "@peer" => peer.clone(), "@offer" => offer.clone(), v => v.to_string() }))
+                    .collect();
+                match cmd {
+                    "wait" => {}
+                    "down" => println!("probe: rp: health 0: knockout {}", rp::fell(Instant::now())),
+                    _ => {
+                        rp_n += 1;
+                        let id = format!("p{rp_n}");
+                        println!("probe: rp order {id} {cmd} {fields:?}: {:?}", rp::order(cmd, &fields, &id, Instant::now()));
+                    }
+                }
+            }
             if rp::take_raise() {
                 println!("probe: rp: raised");
             }
@@ -533,7 +572,7 @@ fn main() {
             }
             let text = rp::status_text(Instant::now());
             // The seconds left tick every second: a line when anything else changes.
-            let shape: String = text.lines().map(|l| if l.ends_with("_left=") || !l.contains("_left=") { l.to_string() } else { l.split('=').next().unwrap_or_default().to_string() }).collect::<Vec<_>>().join(";");
+            let shape: String = text.lines().map(|l| if l.contains("left_s=") { l.split('=').next().unwrap_or_default().to_string() } else { l.to_string() }).collect::<Vec<_>>().join(";");
             if shape != rp_last {
                 for line in text.lines() {
                     println!("probe: rp {line}");
