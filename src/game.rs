@@ -2917,6 +2917,12 @@ impl Gunplay {
 // ---- The mod's own state ---------------------------------------------------
 
 static HOOK: OnceLock<Hook> = OnceLock::new();
+/// LinkoArts: this copy's module, for the fiber a hot reload gives it ([`let_go_of_world`]).
+static MODULE: AtomicUsize = AtomicUsize::new(0);
+/// LinkoArts: what this copy has in the world (the other players' doubles and their cars, the
+/// copies of their spawns and of the host's street), as of the fiber's last frame: what
+/// [`let_go_of_world`] removes when a newer copy takes over.
+static OURS: Mutex<Vec<Entity>> = Mutex::new(Vec::new());
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static LIVE: OnceLock<Arc<Live>> = OnceLock::new();
@@ -4880,12 +4886,51 @@ pub fn stop(module: Module) {
     }
 }
 
+/// LinkoArts: a hot reload put a newer copy of the mod in the game (`crate::unload`). ViceHook
+/// has stopped this copy's fiber already, so a short one takes this copy's doubles and copies
+/// out of the world (the newer copy draws its own) and ends; the pose step stops changing
+/// faces and only hands each skeleton on.
+fn let_go_of_world() {
+    // Left as it is: a game thread may be reading it; this copy frees nothing any more.
+    FACE_SETS.store(std::ptr::null_mut(), Ordering::Release);
+    let module = MODULE.load(Ordering::Acquire);
+    if let Some(hook) = HOOK.get()
+        && module != 0
+    {
+        unsafe { (hook.script_register)(module as Module, let_go_main) };
+    }
+}
+
+unsafe extern "system" fn let_go_main() {
+    let Some(hook) = HOOK.get() else { return };
+    let ours = OURS.lock().map(|mut ours| std::mem::take(&mut *ours)).unwrap_or_default();
+    let mut gone = 0;
+    for e in ours {
+        if e.valid() && unsafe { exists(hook, e) } {
+            unsafe { delete(hook, e) };
+            gone += 1;
+        }
+    }
+    log_line(
+        hook,
+        &format!("hot reload: copy {} let go: out of its lobby, {gone} of its entities removed", crate::unload::number()),
+    );
+    if let Some(unregister) = hook.script_unregister {
+        unsafe { unregister(MODULE.load(Ordering::Acquire) as Module) };
+    }
+    // A script never returns; ViceHook drops this one before it is resumed again.
+    loop {
+        unsafe { (hook.script_wait)(1000) };
+    }
+}
+
 unsafe fn boot(module: Module) {
     let Some(hook) = (unsafe { Hook::resolve() }) else { return };
     if HOOK.set(hook).is_err() {
         return;
     }
     let hook = HOOK.get().expect("set above");
+    MODULE.store(module as usize, Ordering::Release);
     let cfg = load_config(module);
     HUD.store(cfg.hud, Ordering::Relaxed);
     NAMES.store(cfg.names, Ordering::Relaxed);
@@ -4929,6 +4974,14 @@ unsafe fn boot(module: Module) {
         log_line(hook, &format!("perks: {car} vehicles, {air} aircraft, {place} places (perks.ini)"));
     }
 
+    // LinkoArts: after a hot reload the copy this one replaced leaves its lobby first
+    // (`crate::unload`); nothing of this copy reads or writes the files or dials before.
+    let turn = crate::unload::wait_turn(Duration::from_secs(3));
+    log_line(hook, &crate::unload::note(turn));
+    if turn == crate::unload::Turn::Retired {
+        return;
+    }
+
     let shared = Arc::new(Shared::new());
     shared.update(|s| s.enabled = cfg.enabled);
     let _ = SHARED.set(Arc::clone(&shared));
@@ -4961,6 +5014,14 @@ unsafe fn boot(module: Module) {
             // shows or hides the status line at once; the hud key still flips it in between.
             let mut hud_setting = published.config().hud;
             loop {
+                // LinkoArts: a newer copy of the mod took over (`crate::unload`): this one
+                // leaves its lobby (the net thread sees the epoch move), takes its doubles out
+                // of the world, and neither answers F10 nor writes the status any more.
+                if crate::unload::retired() {
+                    watched.bump_epoch();
+                    let_go_of_world();
+                    crate::unload::park();
+                }
                 let answered = commands.poll(&published, &watched);
                 if answered || Instant::now() >= next {
                     if Instant::now() >= next {
@@ -5264,6 +5325,12 @@ unsafe fn tick(
         })
         .collect();
     made.extend(spawns.made());
+    // LinkoArts: what a hot reload would leave behind ([`let_go_of_world`]).
+    if let Ok(mut ours) = OURS.lock() {
+        ours.clear();
+        ours.extend(made.iter().copied().filter(Entity::valid));
+        ours.extend(neighbourhood.made());
+    }
     part_done(2, &mut part_at);
     // LinkoArts: the police around this player while they have stars: on the packet of this
     // player's spawns, not in the host's street (whose copies would have no siren).
