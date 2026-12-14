@@ -3,9 +3,12 @@
 //! of file names (server-core's format, 14.12), what the server's allow list judges
 //! (`forbidden_mods`):
 //!
-//! * `plugins` — ViceHook, everything loaded from its folder, from any `mods` or `plugins`
-//!   folder (larp's own mod loader: `<exe>\mods`, `%LOCALAPPDATA%\larp\mods`; VISE's
-//!   `runner\plugins`), and any `.asi` wherever it came from;
+//! * `plugins` — ViceHook, everything loaded from its folder, from the game's `mods` and
+//!   `plugins` folders, at any depth: the runner's and the build's (larp's own mod loader:
+//!   `<exe>\mods`; VISE's `runner\plugins`) and larp's `%LOCALAPPDATA%\larp\mods`
+//!   ([`plugin_dirs`]), and any `.asi` wherever it came from. A `mods` folder elsewhere is not
+//!   the game's: Windhawk (Windows' looks) puts its modules into every process from
+//!   `C:\ProgramData\Windhawk\Engine\Mods`, and they are `other`;
 //! * `flagged` — known trainers and cheat menus, by their file's name, wherever they are;
 //! * VISE's live Luau scripts (`scripts\*.luau` beside `vise_core.dll`, run by `vise-luau.asi`;
 //!   not modules of the process, so not seen otherwise): their file names, as plugins.
@@ -23,6 +26,9 @@ use std::path::{Path, PathBuf};
 
 /// How many `other` modules are sent.
 pub const OTHER_MOST: usize = 96;
+/// The longest name a server takes, in bytes (server-core's `MAX_NAME`): any longer one in any
+/// list turns the player away, so an `other` one (judged by the deny list only) is not sent.
+pub const NAME_MOST: usize = 120;
 
 /// Known trainers and cheat menus for the game (the launcher's catalogue and PortWatch's
 /// list, 14.12, and the coordinator's CptnTrainer), as the stems of their files.
@@ -64,9 +70,21 @@ fn live_copy_of(p: &Path, name: &str) -> Option<String> {
     (copy == core).then(|| "modmee_core.dll".to_owned())
 }
 
-/// In a `mods` or `plugins` folder, at any depth.
-fn in_mods_folder(p: &Path) -> bool {
-    p.parent().is_some_and(|d| d.components().any(|c| matches!(c.as_os_str().to_string_lossy().to_lowercase().as_str(), "mods" | "plugins")))
+/// The game's folders of plugins: `mods` and `plugins` in the runner's folder (`exe`'s), in the
+/// build's (the one above it), in the one above ViceHook's (`hook`) and in larp's
+/// (`%LOCALAPPDATA%\larp`, `local`).
+pub fn plugin_dirs(exe: Option<&Path>, hook: Option<&Path>, local: Option<&Path>) -> Vec<PathBuf> {
+    let runner = exe.and_then(Path::parent);
+    let roots = [runner, runner.and_then(Path::parent), hook.and_then(Path::parent)];
+    let mut roots: Vec<PathBuf> = roots.into_iter().flatten().filter(|r| r.parent().is_some()).map(Path::to_path_buf).collect();
+    roots.extend(local.map(|l| l.join("larp")));
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in roots.iter().flat_map(|r| [r.join("mods"), r.join("plugins")]) {
+        if !dirs.iter().any(|d| d.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy())) {
+            dirs.push(dir);
+        }
+    }
+    dirs
 }
 
 fn under(p: &Path, dir: Option<&Path>) -> bool {
@@ -83,8 +101,9 @@ pub fn is_trainer(name: &str) -> bool {
     TRAINERS.contains(&stem) || TRAINER_WORDS.iter().any(|w| stem.contains(w))
 }
 
-/// The modules sorted out: `windows` is Windows' folder, `hook` ViceHook's (the mods).
-pub fn classify(paths: &[PathBuf], windows: Option<&Path>, hook: Option<&Path>) -> Modules {
+/// The modules sorted out: `windows` is Windows' folder, `hook` ViceHook's (the mods), `dirs`
+/// the game's folders of plugins ([`plugin_dirs`]).
+pub fn classify(paths: &[PathBuf], windows: Option<&Path>, hook: Option<&Path>, dirs: &[PathBuf]) -> Modules {
     let mut m = Modules::default();
     for p in paths {
         let name = file_name(p);
@@ -95,10 +114,10 @@ pub fn classify(paths: &[PathBuf], windows: Option<&Path>, hook: Option<&Path>) 
             m.flagged.push(name.clone());
         }
         let lower = name.to_lowercase();
-        let plugin = under(p, hook) || in_mods_folder(p) || lower.ends_with(".asi") || lower == "vicehook.dll";
+        let plugin = under(p, hook) || dirs.iter().any(|d| under(p, Some(d))) || lower.ends_with(".asi") || lower == "vicehook.dll";
         if plugin {
             m.plugins.push(name);
-        } else if !under(p, windows) && !is_trainer(&name) {
+        } else if !under(p, windows) && !is_trainer(&name) && name.len() <= NAME_MOST {
             // The game's folder too: a proxy DLL beside the exe is where a menu hides.
             m.other.push(name);
         }
@@ -194,7 +213,11 @@ pub fn now() -> Modules {
     #[cfg(windows)]
     {
         let loaded = sys::loaded();
-        let mut m = classify(&loaded, sys::windows_dir().as_deref(), sys::hook_dir().as_deref());
+        let hook = sys::hook_dir();
+        let exe = std::env::current_exe().ok();
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let dirs = plugin_dirs(exe.as_deref(), hook.as_deref(), local.as_deref());
+        let mut m = classify(&loaded, sys::windows_dir().as_deref(), hook.as_deref(), &dirs);
         for script in luau_scripts(&loaded) {
             if is_trainer(&script) {
                 m.flagged.push(script.clone());
@@ -232,7 +255,12 @@ mod tests {
             p(r"C:\Users\Someone\Downloads\CptnTrainer.dll"),
             p(r"C:\Program Files\Discord\DiscordHook64.dll"),
         ];
-        let m = classify(&paths, Some(Path::new(r"C:\Windows")), Some(Path::new(r"C:\Games\LA\mods\")));
+        let dirs = plugin_dirs(
+            Some(Path::new(r"C:\Games\LA\runner\LinkoArts-VI.exe")),
+            Some(Path::new(r"C:\Games\LA\mods\")),
+            Some(Path::new(r"C:\Users\Someone\AppData\Local")),
+        );
+        let m = classify(&paths, Some(Path::new(r"C:\Windows")), Some(Path::new(r"C:\Games\LA\mods\")), &dirs);
         assert_eq!(m.plugins, vec!["Achievements.dll", "Kerosene.asi", "MenyooDX12.dll", "Multi.asi", "ViceHook.dll", "vise-menu.asi", "worldsmith.dll"]);
         assert_eq!(m.flagged, vec!["CptnTrainer.dll", "MenyooDX12.dll", "vise-menu.asi"]);
         assert_eq!(
@@ -247,13 +275,51 @@ mod tests {
     }
 
     #[test]
+    fn windhawks_modules_are_not_plugins_a_cheat_menu_is_one_anywhere() {
+        let p = |s: &str| PathBuf::from(s);
+        let paths = [
+            p(r"C:\ProgramData\Windhawk\Engine\Mods\64\translucent-windows_1.8.2_940232.dll"),
+            p(r"C:\ProgramData\Windhawk\Engine\Mods\64\windows-animations_1.0_1234.dll"),
+            p(r"C:\Program Files\Windhawk\Engine\1.5\64\libc++.whl"),
+            p(r"C:\ProgramData\Windhawk\Engine\Mods\64\libunwind.whl"),
+            p(r"D:\Stuff\plugins\overlay.dll"),
+            p(r"D:\Stuff\mods\vise-menu.asi"),
+            p(r"C:\Users\Someone\Desktop\CptnTrainer.dll"),
+            p(r"C:\Games\LA\plugins\vise_core.dll"),
+            p(r"C:\Games\LA\runner\mods\Kerosene\addons\worldsmith.dll"),
+            p(r"C:\Users\Someone\AppData\Local\larp\mods\lights.dll"),
+            p(r"C:\Games\LA\mods\ViceHook.dll"),
+            p(r"C:\Games\LA\mods\Multi.asi"),
+            PathBuf::from(format!(r"C:\Program Files\Something\{}.dll", "очень-длинное-имя".repeat(8))),
+        ];
+        let dirs = plugin_dirs(
+            Some(Path::new(r"C:\Games\LA\runner\LinkoArts-VI.exe")),
+            Some(Path::new(r"C:\Games\LA\mods")),
+            Some(Path::new(r"C:\Users\Someone\AppData\Local")),
+        );
+        let m = classify(&paths, Some(Path::new(r"C:\Windows")), Some(Path::new(r"C:\Games\LA\mods")), &dirs);
+        assert_eq!(m.plugins, vec!["lights.dll", "Multi.asi", "ViceHook.dll", "vise-menu.asi", "vise_core.dll", "worldsmith.dll"]);
+        assert_eq!(m.flagged, vec!["CptnTrainer.dll", "vise-menu.asi"], "known menus by name, wherever they are");
+        assert_eq!(
+            m.other,
+            vec!["libc++.whl", "libunwind.whl", "overlay.dll", "translucent-windows_1.8.2_940232.dll", "windows-animations_1.0_1234.dll"],
+            "Windhawk's and another `plugins` folder's: judged by the deny list only; a name too long for the server is not sent"
+        );
+        // Not knowing where the game is: ViceHook itself and `.asi` only.
+        let blind = classify(&paths, None, None, &plugin_dirs(None, None, None));
+        assert_eq!(blind.plugins, vec!["Multi.asi", "ViceHook.dll", "vise-menu.asi"]);
+        assert!(plugin_dirs(Some(Path::new(r"D:\LinkoArts-VI.exe")), None, None).is_empty(), "a drive's root is no game's folder");
+    }
+
+    #[test]
     fn modmees_live_copy_of_its_core_is_its_core() {
         let dir = std::env::temp_dir().join(format!("modmee-live-{}", std::process::id())).join("plugins").join("modmee_core");
         let _ = std::fs::create_dir_all(&dir);
         std::fs::write(dir.join("modmee_core.dll"), b"core").unwrap();
         std::fs::write(dir.join("live_161291203.dll"), b"core").unwrap();
         std::fs::write(dir.join("live_42.dll"), b"a menu").unwrap();
-        let m = classify(&[dir.join("live_161291203.dll"), dir.join("live_42.dll")], None, None);
+        let plugins = dir.parent().unwrap().to_path_buf();
+        let m = classify(&[dir.join("live_161291203.dll"), dir.join("live_42.dll")], None, None, &[plugins]);
         assert_eq!(m.plugins, vec!["live_42.dll", "modmee_core.dll"], "the copy is the core, another file of that name is itself");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
     }

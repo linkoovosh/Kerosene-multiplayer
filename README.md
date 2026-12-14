@@ -10,6 +10,17 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.15: Windhawk is not a mod of the game
+
+- A plugin is now what the game loads from ViceHook's folder, from the game's own `mods` and `plugins` folders
+  (the runner's and the build's, at any depth) and from larp's `%LOCALAPPDATA%\larp\mods`, plus any `.asi`.
+  Before, a file from any folder named `mods` or `plugins` anywhere on the disk was one, so Windhawk's modules
+  (`C:\ProgramData\Windhawk\Engine\Mods\...`, put into every process to change Windows' looks) went to the
+  server as plugins and it turned the player away (`forbidden_mods`). They are `other` now: checked against
+  the server's deny list only. Known trainers and cheat menus are still found by name wherever they are.
+- A module whose name is longer than the server takes (120 bytes) is not sent among `other`: such a name
+  turned the player away too.
+
 ### linkoarts.14: signing in to the RP server
 
 - MurCHAT's pass for the RP server (`mur_token_server=rp`, LinkoArts Launcher 0.8.10) goes to the RP server's
