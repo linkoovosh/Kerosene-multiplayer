@@ -402,7 +402,8 @@ pub fn status_text(now: Instant) -> String {
             ));
         }
         for (uid, name, d) in &s.near {
-            t.push_str(&format!("[rp_near]\nuid={}\nname={}\ndist={d:.1}\n", line(uid), line(name)));
+            // `down`: lying knocked out (their state packets): Home's «Помочь лежащему».
+            t.push_str(&format!("[rp_near]\nuid={}\nname={}\ndist={d:.1}\ndown={}\n", line(uid), line(name), u8::from(s.peers_down.contains(uid))));
         }
         if s.offer.as_ref().is_some_and(|o| o.until.is_some_and(|u| now >= u)) {
             s.offer = None;
@@ -996,7 +997,8 @@ mod tests {
         // The players near: RP names, nearest first, none beyond NEAR.
         tags(&json!({ "tags": [{ "uid": "u2", "name": "Анна Смирнова", "passport": "654321" }] }));
         set_near(vec![("u3".into(), "Bob".into(), 30.0), ("u4".into(), "Cid".into(), 4.0), ("u2".into(), "ann".into(), 2.1)]);
-        assert!(status_text(now).contains("[rp_near]\nuid=u2\nname=Анна Смирнова\ndist=2.1\n[rp_near]\nuid=u4\nname=Cid\ndist=4.0\n"));
+        peer_down("u2", true);
+        assert!(status_text(now).contains("[rp_near]\nuid=u2\nname=Анна Смирнова\ndist=2.1\ndown=1\n[rp_near]\nuid=u4\nname=Cid\ndist=4.0\ndown=0\n"));
         assert!(!status_text(now).contains("Bob"));
         reset();
     }
