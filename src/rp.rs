@@ -33,7 +33,13 @@ pub struct Jail {
     pub p: [f32; 3],
     pub r: f32,
     pub until: Instant,
+    /// Where a player let out goes (the pack's exit point), when given.
+    pub exit: Option<[f32; 3]>,
 }
+
+/// The admin jail when the server names no place: Leonida State Prison, the yard inside the
+/// walls (L527; the owner's choice, 14.12). The ground is found there.
+pub const PRISON_YARD: [f32; 3] = [-5045.4, 1822.2, 0.0];
 
 /// This player's RP character, as the server last said.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -259,12 +265,13 @@ pub fn hospital(payload: &Value) -> bool {
 /// `jail {p, r, left_s}`; `jail {}` or `left_s` 0: free.
 pub fn jail(payload: &Value, now: Instant) {
     let left = payload.get("left_s").and_then(Value::as_u64).unwrap_or(0);
-    let at = pos(payload.get("p"));
+    let at = pos(payload.get("p")).or(Some(PRISON_YARD));
+    let exit = pos(payload.get("exit")).or_else(|| pos(payload.get("exit_p")));
     let r = payload.get("r").and_then(Value::as_f64).unwrap_or(15.0).clamp(3.0, 500.0) as f32;
     let (kind, reason) = (text_of(payload, "kind"), text_of(payload, "reason"));
     state(|s| {
         s.jail = match at {
-            Some(p) if s.rp && left > 0 => Some(Jail { p, r, until: now + Duration::from_secs(left) }),
+            Some(p) if s.rp && left > 0 => Some(Jail { p, r, until: now + Duration::from_secs(left), exit }),
             _ => None,
         };
         s.jail_kind = if kind.is_empty() { "admin".into() } else { kind };
@@ -894,6 +901,11 @@ mod tests {
         assert_eq!(crate::perks::check("x", "").unwrap_err(), "jailed");
         assert_eq!(jail_now(now + Duration::from_secs(61)), None);
         jail(&json!({}), now);
+        assert_eq!(jail_now(now), None);
+        // No place from the server: the prison yard; the pack's exit point kept.
+        jail(&json!({ "left_s": 60, "exit": [1, 2, 3] }), now);
+        assert_eq!(jail_now(now).map(|j| (j.p, j.exit)), Some((PRISON_YARD, Some([1.0, 2.0, 3.0]))));
+        jail(&json!({ "left_s": 0 }), now);
         assert_eq!(jail_now(now), None);
         // Others lying down.
         peer_down("u2", true);

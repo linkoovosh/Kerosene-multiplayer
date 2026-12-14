@@ -4,7 +4,12 @@
 //!   game says they are dead (`RESURRECT_PED`: in place, no «Wasted», no hospital of the game's;
 //!   checked in game 14.12), and laid down (`Ground Passedout`), frozen, unhurt and with empty
 //!   hands until the server raises them (a medic) or sends them to a hospital.
-//! * The admin jail: out of its circle, the player is taken back to its middle.
+//! * The admin jail (the owner, 14.12: «переносим его в реальную тюрьму и отключаем ему прыжок и
+//!   перелезание»): taken into it at once (the ground found there, hands emptied), held in its
+//!   circle and on its ground (a roof, a fall out of the world: back to the middle), no jump,
+//!   climb, vault or getting into a vehicle; let out at the pack's exit point.
+//!   The game's controls are turned off by name (`INPUT_JUMP`, …, RAGE's hashes: to check in
+//!   game); whatever gets through (a jump, a climb, a vault, a seat) is cut short at once.
 
 use super::*;
 
@@ -20,6 +25,23 @@ const LIE_EVERY: Duration = Duration::from_secs(2);
 /// How often the game's death is answered at most (a raise that did not take is tried again).
 const RAISE_EVERY: Duration = Duration::from_millis(500);
 const JAIL_EVERY: Duration = Duration::from_millis(500);
+/// Above or below the jail's ground by more than this: on a roof or out of the world.
+const JAIL_HEIGHT: f32 = 4.0;
+const DISABLE_CONTROL_ACTION: u64 = 0xF863_0943_0166_4992;
+const IS_PED_JUMPING: u64 = 0xFF5F_4068_3125_43A6;
+const IS_PED_CLIMBING: u64 = 0xB740_19DC_AC17_34B0;
+const IS_PED_VAULTING: u64 = 0x0A8C_F4A1_EE83_8F2E;
+/// The controls a jailed player has not (RAGE's input names; the ones this game lacks do nothing).
+const JAIL_CONTROLS: [&str; 8] = [
+    "INPUT_JUMP",
+    "INPUT_ENTER",
+    "INPUT_VEH_ENTER",
+    "INPUT_CLIMB",
+    "INPUT_VAULT",
+    "INPUT_DIVE",
+    "INPUT_ROLL",
+    "INPUT_PARKOUR",
+];
 /// A medic's patient gets up with this much of their health.
 const REVIVED_SHARE: f32 = 0.6;
 
@@ -31,6 +53,11 @@ pub(super) struct RpAct {
     /// A hospital still to be taken to (something else was moving the player).
     hospital: Option<[f32; 3]>,
     next_jail: Option<Instant>,
+    /// The jail this player is in (to see one begin and end), and its ground once stood on.
+    jailed: Option<crate::rp::Jail>,
+    jail_floor: Option<f32>,
+    jail_moved: bool,
+    controls: Vec<u64>,
 }
 
 /// Lays a ped down where it is: the passed-out scenario, with empty hands.
@@ -135,17 +162,74 @@ impl RpAct {
         self.lying = None;
     }
 
-    /// The admin jail: out of its circle, back to its middle.
+    /// The admin jail: in at once, held in its circle and on its ground, let out at its exit.
     unsafe fn jail(&mut self, hook: &Hook, perks: &mut perks_act::PerksAct, ped: Entity, now: Instant) {
+        let jail = crate::rp::jail_now(now);
+        // Every frame while jailed: no jump, climb or getting into a car.
+        if jail.is_some() {
+            unsafe { self.hold(hook, ped) };
+        }
+        // Let out: to the pack's exit point (none: where they are, inside).
+        if jail.is_none() {
+            if let Some(was) = self.jailed.take() {
+                self.jail_floor = None;
+                match was.exit {
+                    Some(exit) => {
+                        let _ = unsafe { perks.restore_place(hook, ped, exit, false, None, now) };
+                        log_line(hook, "rp: out of the jail, at its exit");
+                    }
+                    None => log_line(hook, "rp: out of the jail (the pack gives no exit point)"),
+                }
+            }
+            return;
+        }
+        let Some(jail) = jail else { return };
+        // A new jail (or another place): in at once, hands empty.
+        if self.jailed.as_ref().is_none_or(|j| j.p != jail.p) {
+            let [a, b] = ped.cells();
+            unsafe { call(hook, id::SET_CURRENT_PED_WEAPON, &[a, b, UNARMED, 1, 0, 0, 0, 0]) };
+            self.jail_floor = None;
+            self.jail_moved = unsafe { perks.restore_place(hook, ped, jail.p, false, None, now) };
+            log_line(hook, &format!("rp: into the jail ({:.0} m round)", jail.r));
+            self.jailed = Some(jail);
+            self.next_jail = Some(now + Duration::from_secs(3));
+            return;
+        }
         if self.next_jail.is_some_and(|at| now < at) {
             return;
         }
         self.next_jail = Some(now + JAIL_EVERY);
-        let Some(jail) = crate::rp::jail_now(now) else { return };
+        if !self.jail_moved {
+            // Something else was moving the player: in now.
+            self.jail_moved = unsafe { perks.restore_place(hook, ped, jail.p, false, None, now) };
+            return;
+        }
+        if perks.busy() {
+            return;
+        }
         let at = unsafe { coords(hook, ped) };
+        // The jail's ground: where the player first stood in it.
+        let floor = *self.jail_floor.get_or_insert(at[2]);
         let d = ((at[0] - jail.p[0]).powi(2) + (at[1] - jail.p[1]).powi(2)).sqrt();
-        if d > jail.r && unsafe { perks.restore_place(hook, ped, jail.p, false, None, now) } {
-            log_line(hook, &format!("rp: back into the jail ({d:.0} m out of {:.0})", jail.r));
+        let off = (at[2] - floor).abs() > JAIL_HEIGHT;
+        if (d > jail.r || off) && unsafe { perks.restore_place(hook, ped, jail.p, false, None, now) } {
+            self.jail_floor = None;
+            log_line(hook, &format!("rp: back into the jail ({d:.0} m from its middle, {:.1} m off its ground)", at[2] - floor));
+        }
+    }
+
+    /// Jailed, this frame: the controls off, and a jump, a climb, a vault or a seat cut short.
+    unsafe fn hold(&mut self, hook: &Hook, ped: Entity) {
+        if self.controls.is_empty() {
+            self.controls = JAIL_CONTROLS.iter().map(|n| u64::from(crate::model::joaat(n))).collect();
+        }
+        for &c in &self.controls {
+            unsafe { call(hook, DISABLE_CONTROL_ACTION, &[0, c, 1]) };
+        }
+        let [a, b] = ped.cells();
+        let doing = |n: u64| (unsafe { cell(hook, n, &[a, b]) } & 0xFF) != 0;
+        if doing(IS_PED_JUMPING) || doing(IS_PED_CLIMBING) || doing(IS_PED_VAULTING) || unsafe { vehicle_in(hook, ped) }.is_some() {
+            unsafe { get_up(hook, ped) };
         }
     }
 }
