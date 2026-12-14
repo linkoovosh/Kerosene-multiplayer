@@ -9,7 +9,8 @@
 //!   A purchase that cannot be carried out is never paid for.
 //! * The server's `ok { op: "buy", item, arg, grant }` goes to [`granted`]: the action is queued
 //!   once per `grant`, and the game's fiber carries it out (`game::perks_act`).
-//! * [`status_keys`] are this module's lines of `status.ini`'s `[account]`: `waypoint`, `perk`,
+//! * [`status_keys`] are this module's lines of `status.ini`'s `[account]`: `grant`,
+//!   `grant_item`, `grant_arg`, `grant_state`, `grant_reason`, `waypoint`, `perks_busy`,
 //!   `perks_file`.
 //!
 //! This half has no natives: it is the list, the queue and the state the fiber and F10 share.
@@ -178,6 +179,27 @@ pub struct Grant {
     pub act: Act,
 }
 
+/// The newest grant: `pending` while queued or under way, then `done` or `failed` with a reason.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Last {
+    grant: String,
+    item: String,
+    arg: String,
+    state: &'static str,
+    reason: String,
+}
+
+impl Last {
+    fn new(grant: &str, item: &str, arg: &str, outcome: Option<Result<(), &str>>) -> Last {
+        let (state, reason) = match outcome {
+            None => ("pending", String::new()),
+            Some(Ok(())) => ("done", String::new()),
+            Some(Err(why)) => ("failed", why.to_string()),
+        };
+        Last { grant: grant.to_string(), item: item.to_string(), arg: arg.to_string(), state, reason }
+    }
+}
+
 #[derive(Default)]
 struct State {
     perks: Option<Perks>,
@@ -187,8 +209,8 @@ struct State {
     seen: VecDeque<String>,
     /// The grant the fiber is carrying out.
     running: Option<String>,
-    /// `<grant>:<item>:<arg>:done` or `…:error:<why>`, the last one finished.
-    last: String,
+    /// The newest grant and how it stands (`status.ini`'s `grant…` keys).
+    last: Option<Last>,
     /// The map's waypoint, as the fiber read it last.
     waypoint: Option<[f32; 3]>,
     /// The player is in the world: alive, not on a loading screen.
@@ -203,7 +225,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     queue: VecDeque::new(),
     seen: VecDeque::new(),
     running: None,
-    last: String::new(),
+    last: None,
     waypoint: None,
     in_world: false,
     off: false,
@@ -305,6 +327,7 @@ pub fn granted(payload: &Value) -> bool {
             return false;
         }
         remember(s, &grant);
+        s.last = Some(Last::new(&grant, item, arg, None));
         s.queue.push_back(Grant { grant, item: item.to_string(), arg: arg.to_string(), act });
         true
     })
@@ -317,14 +340,14 @@ fn remember(s: &mut State, grant: &str) {
     }
 }
 
-/// A grant that cannot be carried out at all: said in `perk=` at once, never queued.
+/// A grant that cannot be carried out at all: said in `grant_state=failed` at once, never queued.
 fn finish_unqueued(grant: String, item: &str, arg: &str, why: &str) -> bool {
     state(|s| {
         if s.seen.contains(&grant) {
             return;
         }
         remember(s, &grant);
-        s.last = format!("{grant}:{item}:{}:error:{why}", line(arg));
+        s.last = Some(Last::new(&grant, item, arg, Some(Err(why))));
     });
     false
 }
@@ -347,10 +370,7 @@ pub fn finished(grant: &Grant, outcome: Result<(), &str>) {
         if s.running.as_deref() == Some(grant.grant.as_str()) {
             s.running = None;
         }
-        s.last = match outcome {
-            Ok(()) => format!("{}:{}:{}:done", grant.grant, grant.item, line(&grant.arg)),
-            Err(why) => format!("{}:{}:{}:error:{why}", grant.grant, grant.item, line(&grant.arg)),
-        };
+        s.last = Some(Last::new(&grant.grant, &grant.item, &grant.arg, Some(outcome)));
     });
 }
 
@@ -373,15 +393,22 @@ pub fn waypoint() -> Option<[f32; 3]> {
 }
 
 fn line(text: &str) -> String {
-    text.replace(['\r', '\n', ':'], " ")
+    text.replace(['\r', '\n'], " ")
 }
 
-/// This module's lines of `status.ini`'s `[account]`.
+/// This module's lines of `status.ini`'s `[account]` (agreed with welcome-ingame): the newest
+/// grant (`grant`, `grant_item`, `grant_arg`, `grant_state` = pending | done | failed,
+/// `grant_reason`), the waypoint, whether a purchase is under way, where the list is.
 pub fn status_keys() -> Vec<(&'static str, String)> {
     state(|s| {
+        let last = s.last.clone().unwrap_or_default();
         vec![
+            ("grant", line(&last.grant)),
+            ("grant_item", line(&last.item)),
+            ("grant_arg", line(&last.arg)),
+            ("grant_state", last.state.to_string()),
+            ("grant_reason", line(&last.reason)),
             ("waypoint", if s.waypoint.is_some() { "1" } else { "0" }.to_string()),
-            ("perk", s.last.clone()),
             ("perks_busy", if s.running.is_some() || !s.queue.is_empty() { "1" } else { "0" }.to_string()),
             ("perks_file", s.file.as_ref().map(|f| f.display().to_string()).unwrap_or_default()),
         ]
@@ -452,13 +479,14 @@ mod tests {
         assert_eq!(check(SPAWN_AIR, "banshee"), Err("bad_arg".into()));
         assert_eq!(check(TELEPORT_PLACE, "nowhere"), Err("bad_arg".into()));
         assert_eq!(check(TELEPORT_WAYPOINT, ""), Err("no_waypoint".into()));
-        assert_eq!(status_keys()[0], ("waypoint", "0".to_string()));
+        assert!(status_keys().contains(&("waypoint", "0".to_string())));
         set_world(true, Some([10.0, 20.0, 0.0]));
         assert_eq!(check(TELEPORT_WAYPOINT, ""), Ok(()));
-        assert_eq!(status_keys()[0], ("waypoint", "1".to_string()));
+        assert!(status_keys().contains(&("waypoint", "1".to_string())));
 
         let ok = json!({ "op": "buy", "item": "spawn_car", "arg": "banshee", "mur_tokens": 95, "grant": 41 });
         assert!(granted(&ok));
+        assert!(status_keys().contains(&("grant_state", "pending".to_string())));
         assert!(!granted(&ok), "the same grant again does nothing");
         assert_eq!(check(TELEPORT_WAYPOINT, ""), Err("busy".into()));
         assert!(!granted(&json!({ "op": "buy", "item": "character_edit", "grant": 42 })), "not ours");
@@ -469,18 +497,23 @@ mod tests {
         assert_eq!(grant.act, Act::Spawn { model: "banshee".into(), kind: Kind::Car });
         assert!(take().is_none(), "one at a time");
         finished(&grant, Ok(()));
-        assert!(status_keys().contains(&("perk", "41:spawn_car:banshee:done".to_string())));
+        let keys = status_keys();
+        for want in [("grant", "41"), ("grant_item", "spawn_car"), ("grant_arg", "banshee"), ("grant_state", "done"), ("grant_reason", "")] {
+            assert!(keys.contains(&(want.0, want.1.to_string())), "{want:?}");
+        }
         assert!(!granted(&ok), "carried out already");
 
         assert!(granted(&json!({ "item": "teleport_place", "arg": "airport", "grant": "a-7" })));
         let grant = take().unwrap();
         assert!(matches!(grant.act, Act::Place { .. }));
         finished(&grant, Err("no_ground"));
-        assert!(status_keys().contains(&("perk", "a-7:teleport_place:airport:error:no_ground".to_string())));
+        assert!(status_keys().contains(&("grant_state", "failed".to_string())));
+        assert!(status_keys().contains(&("grant_reason", "no_ground".to_string())));
 
         // A place this list does not have: said at once, nothing to carry out.
         assert!(!granted(&json!({ "item": "teleport_place", "arg": "moon", "grant": 43 })));
-        assert!(status_keys().contains(&("perk", "43:teleport_place:moon:error:no_place".to_string())));
+        assert!(status_keys().contains(&("grant", "43".to_string())));
+        assert!(status_keys().contains(&("grant_reason", "no_place".to_string())));
         // Dead: the grant waits for the player to be back.
         assert!(granted(&json!({ "item": "teleport_waypoint", "arg": "", "grant": 44 })));
         set_world(false, None);
