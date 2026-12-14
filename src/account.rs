@@ -196,8 +196,6 @@ pub struct AccountState {
     pub kicked: String,
     /// An admin asked for «режим админа» (F5's locks lifted); the server's `locks` says if it is.
     pub admin_mode: bool,
-    /// A mark stands on the map (the fiber says so): a trip to it can be bought.
-    pub waypoint: bool,
 }
 
 impl AccountState {
@@ -218,8 +216,7 @@ impl AccountState {
     pub fn sign_out(&mut self) {
         self.signed = None;
         self.profile = None;
-        // The grants done already stay remembered: one said again after a new sign-in is not done twice.
-        self.shop = crate::shop::Shop { seen: std::mem::take(&mut self.shop.seen), ..Default::default() };
+        self.shop = crate::shop::Shop::default();
         self.waiting.clear();
         self.saving = None;
         self.admin_mode = false;
@@ -238,7 +235,6 @@ impl AccountState {
             preview: crate::preview::Preview { shown: self.preview.shown.take(), ..Default::default() },
             kicked: std::mem::take(&mut self.kicked),
             answer: std::mem::take(&mut self.answer),
-            waypoint: self.waypoint,
             ..AccountState::default()
         };
     }
@@ -589,7 +585,10 @@ pub fn status_text(state: &AccountState) -> String {
     line(&mut text, "kicked", &state.kicked);
     line(&mut text, "locks", &w.map_or(String::new(), |w| w.locks.join(",")));
     line(&mut text, "admin_mode", if state.admin_mode { "1" } else { "0" });
-    line(&mut text, "waypoint", if state.waypoint { "1" } else { "0" });
+    // World-sync's: the newest purchase done in the world, the map's mark, where the list is.
+    for (k, v) in crate::perks::status_keys() {
+        line(&mut text, k, &v);
+    }
     if let Some(w) = w {
         for rule in &w.rules {
             text.push_str("[rule]\n");

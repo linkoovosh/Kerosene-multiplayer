@@ -1256,16 +1256,12 @@ fn handle(
         "ok" => {
             (log)(&format!("multi: the server did {}", message.text("op")));
             // A change of look bought to be saved: saved now.
-            let (save, grants) = shared
-                .update_with(|s| (s.account.done(&message.payload), std::mem::take(&mut s.account.shop.grants)))
-                .unwrap_or_default();
-            if let Some(id) = save {
+            if let Some(id) = shared.update_with(|s| s.account.done(&message.payload)).flatten() {
                 shared.ask_account(AccountAsk::SaveCharacter { id });
             }
-            // A purchase to do in the world: the fiber does it, once.
-            for grant in grants {
-                (log)(&format!("multi: bought {}: the game does it now", grant.item));
-                shared.push_grant(grant);
+            // A purchase to do in the world: world-sync's `perks` has the fiber do it, once.
+            if message.text("op") == "buy" && crate::perks::granted(&message.payload) {
+                (log)(&format!("multi: bought {}: the game does it now", message.text("item")));
             }
             Ok(false)
         }
@@ -1569,7 +1565,6 @@ fn short(uid: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::share::Grant;
 
     fn want_for(cfg: Config) -> (Shared, Live, Log) {
         let shared = Shared::new();
@@ -2204,6 +2199,9 @@ mod tests {
 
     #[test]
     fn a_purchase_done_in_the_world_goes_to_the_game_once_and_locks_follow_the_server() {
+        let _one = crate::perks::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::perks::reset();
+        crate::perks::set_world(true, None);
         let shared = Shared::new();
         let log: Log = Arc::new(|_| {});
         let (mut players, mut ping) = (Vec::new(), 0);
@@ -2215,9 +2213,10 @@ mod tests {
         let ok = r#"{"v":1,"op":"ok","payload":{"op":"buy","item":"teleport_place","arg":"airport","mur_tokens":95,"grant":"g7"}}"#;
         handle(&shared, ok, &mut players, &mut ping, &log).unwrap();
         handle(&shared, ok, &mut players, &mut ping, &log).unwrap();
-        assert_eq!(shared.take_grants(), vec![Grant { id: "g7".into(), item: "teleport_place".into(), arg: "airport".into() }]);
-        assert!(shared.take_grants().is_empty());
-        shared.grant_done("g7", Ok(()));
+        let grant = crate::perks::take().expect("queued for the fiber");
+        assert_eq!((grant.grant.as_str(), grant.item.as_str(), grant.arg.as_str()), ("g7", "teleport_place", "airport"));
+        crate::perks::finished(&grant, Ok(()));
+        assert!(crate::perks::take().is_none(), "once per grant");
         let text = account::status_text(&shared.status().account);
         assert!(text.contains("grant=g7\n") && text.contains("grant_state=done\n"), "{text}");
         assert!(text.contains("mur_tokens=95\n"));
@@ -2229,9 +2228,7 @@ mod tests {
         assert!(account::status_text(&shared.status().account).contains("locks=\n"));
         handle(&shared, r#"{"v":1,"op":"locks","payload":{"locks":["god"]}}"#, &mut players, &mut ping, &log).unwrap();
         assert!(account::status_text(&shared.status().account).contains("locks=god\n"));
-        // The map's mark, as the fiber sees it.
-        shared.set_waypoint(true);
-        assert!(shared.waypoint() && shared.status().account.waypoint);
+        crate::perks::reset();
     }
 
     #[test]

@@ -338,7 +338,7 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
         Order::WelcomeDone => shared.update(|s| s.account.play()),
         Order::Buy { item, arg, save } => {
             let status = shared.status();
-            crate::shop::check_buy(&status.account, status.connected, &item, &arg, shared.waypoint())?;
+            crate::shop::check_buy(&status.account, status.connected, &item, &arg)?;
             shared.ask_account(AccountAsk::Buy { id: id.to_string(), item, arg, save });
         }
         Order::AdminMode(on) => {
