@@ -4973,6 +4973,7 @@ unsafe fn boot(module: Module) {
         && let Some(folder) = settings.parent()
     {
         let _ = story_debug::DIR.set(folder.to_path_buf());
+        crate::pack::set_dir(folder);
         let (car, air, place) = crate::perks::load(folder);
         log_line(hook, &format!("perks: {car} vehicles, {air} aircraft, {place} places (perks.ini)"));
     }

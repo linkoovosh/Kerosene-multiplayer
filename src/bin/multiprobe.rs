@@ -330,6 +330,10 @@ fn main() {
         }
         None => Live::new(std::path::PathBuf::new(), std::path::PathBuf::new(), cfg.clone()),
     });
+    if let Some(dir) = settings.as_ref().and_then(|p| p.parent()) {
+        // LinkoArts: the RP pack beside the settings, as the game's mod reads it from mods\Multi.
+        kerosene_multi::pack::set_dir(dir);
+    }
     if settings.is_some() {
         live.reload();
         let watched = Arc::clone(&live);

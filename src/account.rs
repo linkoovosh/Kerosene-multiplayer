@@ -577,6 +577,10 @@ pub fn status_text(state: &AccountState) -> String {
     // World-sync's: what the game holds of it (the pocket, and BuckMe when the save has one); the
     // rest stays on the server and tops the pocket up.
     line(&mut text, "money_game", &crate::money::in_game().map_or(String::new(), |m| m.to_string()));
+    // World-sync's: the server's RP pack against the one on disk (`crate::pack`).
+    for (k, v) in crate::pack::status_keys() {
+        line(&mut text, k, &v);
+    }
     line(&mut text, "mur_tokens", &profile.and_then(|p| p.mur_tokens).map_or(String::new(), |t| t.to_string()));
     line(&mut text, "need_login", if state.need_login { "1" } else { "0" });
     line(&mut text, "auth_error", &state.auth_error);

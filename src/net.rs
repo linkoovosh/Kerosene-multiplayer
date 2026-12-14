@@ -324,7 +324,7 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                 (log)(&format!("multi: {why}"));
                 // LinkoArts: a server that wants a newer release of the mod says so at once; it
                 // will say the same until the launcher updates the mod, so ask far less often.
-                if why.starts_with("mod_outdated") {
+                if why.starts_with("mod_outdated") || why.starts_with("pack_outdated") {
                     backoff = backoff.max(30);
                 }
                 // LinkoArts: a server that wants a sign-in this game has not got waits for one
@@ -486,6 +486,7 @@ fn session(
                 want.rejoin = false;
                 // LinkoArts: a new lobby: the chat and notices of the last one are not shown.
                 crate::chat::clear();
+                crate::pack::remind();
                 crate::admin::clear();
                 if creates && let Some(again) = back_to(&joined) {
                     want.made = Some((again, lobby_key(&live.config())));
@@ -547,18 +548,20 @@ fn attach(
     });
 
     let mut ws = Ws::connect(&Url::parse(&node.ws_url())?)?;
-    ws.send_text(&proto::envelope(
-        "hello",
-        json!({
-            "version": proto::PROTOCOL,
-            "build": crate::VERSION,
-            // LinkoArts: which of our releases this is, for a server that lets in only new ones.
-            "linkoarts": crate::linkoarts_release(),
-            "game_id": cfg.game_id,
-            "client_kind": "modded",
-            "modded_client": true,
-        }),
-    ))?;
+    let mut hello = json!({
+        "version": proto::PROTOCOL,
+        "build": crate::VERSION,
+        // LinkoArts: which of our releases this is, for a server that lets in only new ones.
+        "linkoarts": crate::linkoarts_release(),
+        "game_id": cfg.game_id,
+        "client_kind": "modded",
+        "modded_client": true,
+    });
+    // LinkoArts: the RP pack on disk (`crate::pack`), for a server that wants a given one.
+    if let Some(pack) = crate::pack::hello() {
+        hello["pack"] = pack;
+    }
+    ws.send_text(&proto::envelope("hello", hello))?;
     let ack = wait_for(&mut ws, "hello_ack", Duration::from_secs(10))?;
     let answered = ack.text("node_id");
     if !answered.is_empty() && answered != node.id {
@@ -1268,6 +1271,7 @@ fn handle(
         "welcome" => {
             let welcome = Welcome::parse(&message.payload);
             crate::progress::set_spawn(message.payload.get("spawn"));
+            crate::pack::wanted(message.payload.get("pack"));
             (log)(&format!("multi: the server greets: {}", welcome.server));
             shared.update(|s| {
                 let key = s.account.key.clone();
@@ -1360,6 +1364,12 @@ fn handle(
             }
             Ok(true)
         }
+        // LinkoArts: the server's RP pack changed (`pack {}`: none any more).
+        "pack" => {
+            (log)("multi: the server's RP pack changed");
+            crate::pack::wanted(Some(&message.payload));
+            Ok(false)
+        }
         // LinkoArts: the lobby chat (`crate::chat`).
         "chat" => {
             crate::chat::heard(&message.payload, &shared.self_uid());
@@ -1449,6 +1459,7 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
         wait_welcome(ws, WELCOME_WAIT)?
     };
     let Some(welcome) = welcome else {
+        crate::pack::wanted(None);
         shared.update(|s| s.account.offline());
         crate::progress::signed_out();
         crate::money::reset();
@@ -1535,8 +1546,10 @@ fn wait_welcome(ws: &mut Ws, within: Duration) -> Result<Option<Welcome>, String
             Some(Event::Text(text)) => {
                 let message = Message::parse(&text)?;
                 if message.op == "welcome" {
-                    // LinkoArts: where a player with no place appears (`crate::progress`).
+                    // LinkoArts: where a player with no place appears (`crate::progress`), and the
+                    // RP pack it wants (`crate::pack`).
                     crate::progress::set_spawn(message.payload.get("spawn"));
+                    crate::pack::wanted(message.payload.get("pack"));
                     return Ok(Some(Welcome::parse(&message.payload)));
                 }
                 if let Some((code, why)) = message.error() {
