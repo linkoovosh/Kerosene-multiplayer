@@ -180,6 +180,8 @@ struct State {
     spawn_to: Option<SpawnAt>,
     /// A first entry with nothing kept: what single player gave (its weapons, its health) goes.
     strip: bool,
+    /// A first sign-in (`fresh`): the whole pause map is revealed, as everyone starts the same.
+    reveal: bool,
     /// The fiber's latest snapshot and when it was made.
     snapshot: Option<(Progress, Instant)>,
     /// What the server kept, waiting for the fiber to put it back.
@@ -214,6 +216,7 @@ pub fn received(entry: &str, profile: &Value) {
         s.server_says = profile.get("progress").is_some_and(Value::is_object) && !fresh;
         // Nothing kept on this server: single player's arsenal does not come online.
         s.strip = fresh || profile.get("progress").is_none_or(Value::is_null);
+        s.reveal = fresh;
         // No place kept: to the spawn, when the server has one; snapshots after it.
         let place = s.restore.as_ref().is_some_and(|p| p.pos.is_some());
         s.want_spawn = !place && s.spawn.is_some();
@@ -247,6 +250,11 @@ pub fn guest(entry: &str) {
 /// The fiber: a first entry with nothing kept: take away single player's weapons, once.
 pub fn take_strip() -> bool {
     state(|s| std::mem::take(&mut s.strip))
+}
+
+/// The fiber: a first sign-in: reveal the whole map (once).
+pub fn take_reveal() -> bool {
+    state(|s| std::mem::take(&mut s.reveal))
 }
 
 /// The fiber: this entry is to go to the spawn now (once).
@@ -450,6 +458,7 @@ mod tests {
         received("S|5", &json!({ "position": [1.0, 2.0, 3.0], "progress": { "fresh": true, "pos": null, "heading": null,
             "health": null, "armor": null, "weapons": [{ "id": 0x7D03_1916u32, "ammo": 60 }], "current": 0 } }));
         assert!(take_strip() && !server_says_back());
+        assert!(take_reveal() && !take_reveal(), "a first sign-in reveals the map, once");
         let start = take_restore().unwrap();
         assert_eq!((start.pos, start.weapons.len()), (None, 1), "the start weapons, no place");
         assert!(take_want_spawn(), "and to the spawn");

@@ -40,6 +40,17 @@ mod nid {
     pub const REMOVE_ALL_PED_AMMO: u64 = 0x1434_4DEB_E47C_3F21;
 }
 
+/// The pause map's fog (Kerosene's World > Reveal Map, checked in game 2026-12-09): the one fog
+/// map this build has, revealed point by point every 25 m over the map's extent.
+const FOG_MAP: u64 = 0x3654_8962;
+const SET_MINIMAP_FOW_REVEAL_COORDINATE: u64 = 0xA991_3491_8CCB_7BFD;
+const SET_MINIMAP_FOW_SHOULD_UPDATE: u64 = 0x0815_AC2C_9CD5_5EF4;
+const FOW_STEP: f32 = 25.0;
+const MAP_X: (f32, f32) = (-10_500.0, 3_800.0);
+const MAP_Y: (f32, f32) = (-8_700.0, 9_600.0);
+/// The time a pass may spend revealing.
+const FOW_BUDGET: Duration = Duration::from_millis(2);
+
 /// The carry classes a weapon on the body is removed by (Kerosene: 1..=3).
 const CARRY_CLASSES: [u64; 3] = [1, 2, 3];
 /// Removal rounds on a first entry (each takes one weapon of each class), a quarter second apart.
@@ -93,6 +104,8 @@ pub(super) struct ProgressAct {
     next_money: Instant,
     money_on: bool,
     wallet_said: bool,
+    /// The map being revealed: the next point, and when it started.
+    reveal: Option<([f32; 2], Instant)>,
 }
 
 impl ProgressAct {
@@ -109,6 +122,7 @@ impl ProgressAct {
             next_money: now,
             money_on: false,
             wallet_said: false,
+            reveal: None,
         }
     }
 
@@ -126,6 +140,7 @@ impl ProgressAct {
         }
         unsafe { self.restore_step(hook, shared, spawner, perks, ped, now) };
         unsafe { self.money_step(hook, shared, ped, now) };
+        unsafe { self.reveal_step(hook, shared, now) };
         unsafe { self.scan(hook, ped) };
         if now < self.next_snapshot {
             return;
@@ -441,6 +456,37 @@ unsafe fn spawn_spot(hook: &Hook, ped: Entity, at: SpawnAt, spawn: Option<progre
 }
 
 impl ProgressAct {
+    /// LinkoArts: a first sign-in reveals the whole pause map (everyone starts the same), a few
+    /// milliseconds of it a pass. The online profile's save keeps it; single player's is apart.
+    unsafe fn reveal_step(&mut self, hook: &Hook, shared: &Shared, now: Instant) {
+        if self.reveal.is_none() {
+            if !shared.status().in_world || !progress::take_reveal() {
+                return;
+            }
+            self.reveal = Some(([MAP_X.0, MAP_Y.0], now));
+        }
+        let Some(([mut x, mut y], since)) = self.reveal else { return };
+        let until = Instant::now() + FOW_BUDGET;
+        let mut sent = 0u32;
+        while y <= MAP_Y.1 {
+            let [xy, z] = pack([x, y, 0.0]);
+            unsafe { call(hook, SET_MINIMAP_FOW_REVEAL_COORDINATE, &[xy, z, FOG_MAP]) };
+            x += FOW_STEP;
+            if x > MAP_X.1 {
+                x = MAP_X.0;
+                y += FOW_STEP;
+            }
+            sent += 1;
+            if sent.is_multiple_of(64) && Instant::now() >= until {
+                self.reveal = Some(([x, y], since));
+                return;
+            }
+        }
+        unsafe { call(hook, SET_MINIMAP_FOW_SHOULD_UPDATE, &[1, FOG_MAP]) };
+        log_line(hook, &format!("progress: the map revealed in {:.1} s", now.duration_since(since).as_secs_f32()));
+        self.reveal = None;
+    }
+
     /// LinkoArts: on a server with accounts, the game's money is the server's $ (`crate::money`):
     /// set when a new amount came, read once a second; spent kept to send, more put back.
     unsafe fn money_step(&mut self, hook: &Hook, shared: &Shared, ped: Entity, now: Instant) {
