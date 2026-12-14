@@ -229,6 +229,10 @@ pub enum AccountAsk {
     Buy { id: String, item: String, arg: String, save: bool },
     /// An admin's «режим админа» on or off (`admin { cmd: "admin_mode", args: ["on"|"off"] }`).
     AdminMode { on: bool },
+    /// An admin's panel: the players and the reports asked for (`admin_players`, `admin_reports`).
+    AdminRefresh,
+    /// An admin's panel: one of its actions (`admin { cmd, args }`, `crate::admin::payload`).
+    AdminDo { id: String, payload: serde_json::Value },
     /// Save this player's look as their character (`character_save`).
     SaveCharacter { id: String },
     /// Report a player of the lobby, by the name it lists them under (`report`).

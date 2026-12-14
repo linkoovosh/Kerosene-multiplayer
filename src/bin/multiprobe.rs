@@ -102,6 +102,11 @@ fn main() {
     // for more), checked as F10's order is; the probe stands in for the game: each grant is taken
     // once and said done. Lines: `probe: buy ok item=… arg=… grant=…`, `probe: buy error <code>`.
     let mut buys: Vec<(String, String)> = Vec::new();
+    // LinkoArts: an admin's panel (`--admin`): once signed in as an admin the lists are asked for
+    // and the panel's section of `status.ini` is printed as it comes; `--admin-do CMD:UID[:ARG]`
+    // sends one of its actions after that (`probe: admin …` lines).
+    let mut admin = false;
+    let mut admin_do: Option<(String, String, String)> = None;
     let mut say: Option<String> = None;
     let mut near = false;
     let mut i = 0;
@@ -158,6 +163,14 @@ fn main() {
             "--progress" => keep_progress = true,
             // Home's «Точка появления», asked once 4 s after joining (with --progress).
             "--spawn-point" => home_spawn = true,
+            "--admin" => admin = true,
+            "--admin-do" => {
+                admin = true;
+                let v = value();
+                let mut parts = v.splitn(3, ':');
+                let (cmd, uid, arg) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+                admin_do = Some((cmd.to_string(), uid.to_string(), arg.to_string()));
+            }
             "--buy" => {
                 let v = value();
                 let (item, arg) = v.split_once(':').unwrap_or((v.as_str(), ""));
@@ -341,8 +354,34 @@ fn main() {
     let mut tried_no_mark = false;
     let mut buy_answer = String::new();
     let buying = !buys.is_empty();
+    let mut admin_asked = false;
+    let mut admin_seen = String::new();
     while Instant::now() < deadline {
         let status = shared.status();
+        if admin && status.connected && status.account.signed.as_ref().is_some_and(|s| s.role == "admin") {
+            if !admin_asked {
+                admin_asked = true;
+                println!("probe: admin: asking for the players and the reports");
+                shared.ask_account(kerosene_multi::share::AccountAsk::AdminRefresh);
+            }
+            let text = kerosene_multi::admin::status_text(true);
+            if text != admin_seen {
+                admin_seen = text.clone();
+                for line in text.lines() {
+                    println!("probe: admin {line}");
+                }
+                if let Some((cmd, uid, arg)) = admin_do.take_if(|_| !text.contains("players_at=\n")) {
+                    let warn = if cmd == "warn" { "Проверка multiprobe" } else { "" };
+                    match kerosene_multi::admin::payload(&cmd, &uid, &arg, warn) {
+                        Ok(payload) => {
+                            println!("probe: admin do {cmd} {uid} {arg}");
+                            shared.ask_account(kerosene_multi::share::AccountAsk::AdminDo { id: "501".into(), payload });
+                        }
+                        Err(code) => println!("probe: admin do refused here: {code}"),
+                    }
+                }
+            }
+        }
         if buying {
             use kerosene_multi::perks;
             // The game's half: in the world; the map's mark as the next purchase needs it.
