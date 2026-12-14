@@ -5221,8 +5221,8 @@ unsafe extern "system" fn script_main() {
         };
         if now >= next_keys {
             next_keys = now + Duration::from_millis(500);
-            let status = shared.status();
-            let locked = status.connected && status.account.welcome.as_ref().is_some_and(|w| w.locks.iter().any(|l| l == "menu"));
+            // From the greeting on (signing in, making an RP character), not only in a lobby.
+            let locked = shared.status().account.menu_locked();
             unsafe { hook_keys.tick(hook, locked) };
         }
         // Said only in a lobby: alone there is nothing of ours to weigh.

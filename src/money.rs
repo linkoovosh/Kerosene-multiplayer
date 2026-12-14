@@ -25,6 +25,12 @@ pub const IN_FLIGHT: Duration = Duration::from_secs(5);
 
 /// How `target` dollars are held in the game: (pocket cash, bank). The pocket is never 0 (the game
 /// drops an emptied cash item and it cannot be given back), so $0 is held as $1 in the pocket.
+/// LinkoArts: on an RP server the bank is the server's account; the game's own (bought offline,
+/// or a trainer's) would be spent in the game's shops unseen: it is held at 0. `Some(0)`: set it.
+pub fn rp_bank_cut(rp: bool, game_bank: i64) -> Option<i64> {
+    (rp && game_bank > 0).then_some(0)
+}
+
 pub fn split(target: i64) -> (i64, i64) {
     let target = target.max(0);
     let pocket = target.clamp(1, POCKET);
@@ -160,6 +166,13 @@ pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn on_an_rp_server_the_games_bank_is_held_at_zero() {
+        assert_eq!(rp_bank_cut(true, 5000), Some(0));
+        assert_eq!(rp_bank_cut(true, 0), None, "nothing to do");
+        assert_eq!(rp_bank_cut(false, 5000), None, "elsewhere the bank is the server's money too");
+    }
 
     #[test]
     fn the_money_is_held_in_the_pocket_and_the_bank() {

@@ -242,6 +242,12 @@ impl AccountState {
         };
     }
 
+    /// LinkoArts: whether this server's greeting locks the menus (`menu`): ViceHook's console and
+    /// plugin reload go off at once, before any lobby (`game::hook_keys`).
+    pub fn menu_locked(&self) -> bool {
+        self.welcome.as_ref().is_some_and(|w| w.locks.iter().any(|l| l == "menu"))
+    }
+
     /// `locks`: the server's new list of F5's parts turned off (an admin turned «режим админа» on
     /// or off).  `status.ini`'s `locks=` follows it.
     pub fn set_locks(&mut self, locks: Vec<String>) {
@@ -617,6 +623,19 @@ fn one_line(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_menus_are_locked_from_the_greeting_on() {
+        let mut s = super::AccountState::default();
+        assert!(!s.menu_locked(), "no greeting: single player, another's nodes");
+        s.greet(super::Welcome::parse(&serde_json::json!({ "server": "S", "accounts": "required", "locks": ["god", "menu"] })), "k");
+        assert!(s.menu_locked(), "before any lobby or sign-in");
+        s.set_locks(vec!["god".into()]);
+        assert!(!s.menu_locked(), "an admin's «режим админа»");
+        s.set_locks(vec!["menu".into()]);
+        s.offline();
+        assert!(!s.menu_locked(), "out of the server");
+    }
+
     use super::*;
 
     fn welcome(accounts: &str, price: Option<i64>) -> Welcome {

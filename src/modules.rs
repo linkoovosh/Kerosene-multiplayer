@@ -10,15 +10,19 @@
 //! * VISE's live Luau scripts (`scripts\*.luau` beside `vise_core.dll`, run by `vise-luau.asi`;
 //!   not modules of the process, so not seen otherwise): their file names, as plugins.
 //!
-//! `other` (the rest that is neither Windows' nor the game's: overlays, drivers' layers) is
-//! not sent; multiprobe prints it. File names only, as on disk: no folder (a player's user
-//! name is in it).
+//! * `other` — the rest that is not Windows' own, the game's folder included (a proxy
+//!   `version.dll` or `dinput8.dll` with a menu in it is there): judged by the server's deny
+//!   list only, at most [`OTHER_MOST`].
+//!
+//! Sent as the op `modules` once a LinkoArts server has greeted us (never in `hello`: another's
+//! nodes are never told), before any lobby and every two minutes. File names only, as on disk:
+//! no folder (a player's user name is in it).
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 /// How many `other` modules are sent.
-pub const OTHER_MOST: usize = 48;
+pub const OTHER_MOST: usize = 96;
 
 /// Known trainers and cheat menus for the game (the launcher's catalogue and PortWatch's
 /// list, 14.12, and the coordinator's CptnTrainer), as the stems of their files.
@@ -34,12 +38,9 @@ pub struct Modules {
 }
 
 impl Modules {
-    /// `hello.modules`: the plugins and the flagged, once each.
+    /// `modules`: `{plugins, flagged, other}` (server-core 61185d4 reads it so).
     pub fn to_json(&self) -> Value {
-        let mut names: Vec<&String> = self.plugins.iter().chain(&self.flagged).collect();
-        names.sort_by_key(|n| n.to_lowercase());
-        names.dedup_by_key(|n| n.to_lowercase());
-        json!(names)
+        json!({ "plugins": self.plugins, "flagged": self.flagged, "other": self.other })
     }
 }
 
@@ -66,9 +67,8 @@ pub fn is_trainer(name: &str) -> bool {
     TRAINERS.contains(&stem) || TRAINER_WORDS.iter().any(|w| stem.contains(w))
 }
 
-/// The modules sorted out: `windows` is Windows' folder, `game` the game's (the runner and its
-/// own DLLs), `hook` ViceHook's (the mods).
-pub fn classify(paths: &[PathBuf], windows: Option<&Path>, game: Option<&Path>, hook: Option<&Path>) -> Modules {
+/// The modules sorted out: `windows` is Windows' folder, `hook` ViceHook's (the mods).
+pub fn classify(paths: &[PathBuf], windows: Option<&Path>, hook: Option<&Path>) -> Modules {
     let mut m = Modules::default();
     for p in paths {
         let name = file_name(p);
@@ -82,7 +82,8 @@ pub fn classify(paths: &[PathBuf], windows: Option<&Path>, game: Option<&Path>, 
         let plugin = under(p, hook) || in_mods_folder(p) || lower.ends_with(".asi") || lower == "vicehook.dll";
         if plugin {
             m.plugins.push(name);
-        } else if !under(p, windows) && !under(p, game) && !is_trainer(&name) {
+        } else if !under(p, windows) && !is_trainer(&name) {
+            // The game's folder too: a proxy DLL beside the exe is where a menu hides.
             m.other.push(name);
         }
     }
@@ -132,11 +133,6 @@ mod sys {
         (len > 0 && len < buf.len()).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len])))
     }
 
-    /// The folder of the process's exe (the game's runner).
-    pub fn game_dir() -> Option<PathBuf> {
-        path_of(std::ptr::null_mut()).and_then(|p| p.parent().map(|d| d.to_path_buf()))
-    }
-
     pub fn hook_dir() -> Option<PathBuf> {
         let name: Vec<u16> = "ViceHook.dll".encode_utf16().chain(Some(0)).collect();
         let m = unsafe { GetModuleHandleW(name.as_ptr()) };
@@ -170,7 +166,7 @@ pub fn now() -> Modules {
     #[cfg(windows)]
     {
         let loaded = sys::loaded();
-        let mut m = classify(&loaded, sys::windows_dir().as_deref(), sys::game_dir().as_deref(), sys::hook_dir().as_deref());
+        let mut m = classify(&loaded, sys::windows_dir().as_deref(), sys::hook_dir().as_deref());
         for script in luau_scripts(&loaded) {
             if is_trainer(&script) {
                 m.flagged.push(script.clone());
@@ -208,13 +204,17 @@ mod tests {
             p(r"C:\Users\Someone\Downloads\CptnTrainer.dll"),
             p(r"C:\Program Files\Discord\DiscordHook64.dll"),
         ];
-        let m = classify(&paths, Some(Path::new(r"C:\Windows")), Some(Path::new(r"C:\Games\LA\runner")), Some(Path::new(r"C:\Games\LA\mods\")));
+        let m = classify(&paths, Some(Path::new(r"C:\Windows")), Some(Path::new(r"C:\Games\LA\mods\")));
         assert_eq!(m.plugins, vec!["Achievements.dll", "Kerosene.asi", "MenyooDX12.dll", "Multi.asi", "ViceHook.dll", "vise-menu.asi", "worldsmith.dll"]);
         assert_eq!(m.flagged, vec!["CptnTrainer.dll", "MenyooDX12.dll", "vise-menu.asi"]);
-        assert_eq!(m.other, vec!["DiscordHook64.dll"], "nothing of Windows' or the game's");
+        assert_eq!(
+            m.other,
+            vec!["DiscordHook64.dll", "larp-image-b99f.dll", "LinkoArts-VI.exe", "winmm.dll"],
+            "the game's folder too (a proxy DLL there), nothing of Windows'"
+        );
         let sent = m.to_json().to_string();
-        assert_eq!(sent, r#"["Achievements.dll","CptnTrainer.dll","Kerosene.asi","MenyooDX12.dll","Multi.asi","ViceHook.dll","vise-menu.asi","worldsmith.dll"]"#);
-        assert!(!sent.contains("Someone") && !sent.contains("Discord"), "no folder, no overlay");
+        assert!(sent.starts_with(r#"{"flagged":["CptnTrainer.dll","MenyooDX12.dll","vise-menu.asi"],"other":["#), "{sent}");
+        assert!(!sent.contains("Someone") && !sent.contains("Windows"), "no folder");
         assert!(is_trainer("Menyoo.asi") && is_trainer("my_cheat_menu.dll") && !is_trainer("modmee.asi") && !is_trainer("vicemon.asi"));
     }
 

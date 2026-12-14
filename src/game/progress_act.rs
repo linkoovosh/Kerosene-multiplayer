@@ -104,6 +104,8 @@ pub(super) struct ProgressAct {
     next_money: Instant,
     money_on: bool,
     wallet_said: bool,
+    /// LinkoArts: the game's bank that could not be emptied on an RP server, said once.
+    bank_said: bool,
     /// The map being revealed: the next point, and when it started.
     reveal: Option<([f32; 2], Instant)>,
     /// Research only (`story_debug=1`).
@@ -124,6 +126,7 @@ impl ProgressAct {
             next_money: now,
             money_on: false,
             wallet_said: false,
+            bank_said: false,
             reveal: None,
             debug: story_debug::StoryDebug::default(),
         }
@@ -525,6 +528,18 @@ impl ProgressAct {
             return;
         }
         let Some(b) = (unsafe { self.wallet.balances() }) else { return };
+        // LinkoArts: on an RP server the game's bank is held at 0 (the server's is the account).
+        if let Some(zero) = crate::money::rp_bank_cut(crate::rp::is_rp(), b.bank) {
+            match unsafe { self.wallet.set_bank(zero) } {
+                Ok(_) => log_line(hook, &format!("money: the game's bank (${}) emptied: on an RP server the bank is the server's", b.bank)),
+                Err(e) if !self.bank_said => {
+                    self.bank_said = true;
+                    log_line(hook, &format!("money: the game's bank (${}) not emptied ({e})", b.bank));
+                }
+                Err(_) => {}
+            }
+            return;
+        }
         // LinkoArts: an RP server's bank is its own account: the game's is not counted there.
         let bank = if crate::rp::is_rp() { 0 } else { b.bank };
         match crate::money::observe(b.cash + bank) {

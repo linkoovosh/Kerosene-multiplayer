@@ -563,15 +563,6 @@ fn attach(
     if let Some(pack) = crate::pack::hello() {
         hello["pack"] = pack;
     }
-    // LinkoArts: what is loaded in the game (`crate::modules`), for a LinkoArts server that lets
-    // in only our mods (`forbidden_mods`); never to anyone else's nodes.
-    if !cfg.nodes_url.contains("rocknite-studio.com") {
-        let modules = crate::modules::now();
-        if !modules.flagged.is_empty() {
-            (log)(&format!("multi: cheat menus loaded: {}", modules.flagged.join(", ")));
-        }
-        hello["modules"] = modules.to_json();
-    }
     ws.send_text(&proto::envelope("hello", hello))?;
     let ack = wait_for(&mut ws, "hello_ack", Duration::from_secs(10))?;
     let answered = ack.text("node_id");
@@ -592,6 +583,9 @@ fn attach(
         None => cfg,
     };
 
+    // LinkoArts: what is loaded in the game, to a LinkoArts server only (it greeted us), before
+    // any lobby (`crate::modules`).
+    send_modules(&mut ws, shared, log)?;
     // LinkoArts: an RP server lets no one into a lobby without a character (`no_character`):
     // the account's is taken, or made in the build's window first (`crate::rp`).
     if crate::rp::is_rp() && shared.status().account.signed.is_some() {
@@ -670,6 +664,8 @@ fn relay(
     let mut period = Duration::from_millis(1000 / cfg.sync_hz.clamp(1, 30) as u64);
     let mut ent_period = Duration::from_millis(1000 / cfg.ent_hz.clamp(1, 10) as u64);
     let mut next_state = Instant::now();
+    // LinkoArts: when the server is next told what is loaded (`crate::modules`).
+    let mut next_modules = Instant::now() + MODULES_EVERY;
     // LinkoArts: the forbidden look the player was last told of (`crate::looks`).
     let mut told_look = 0u64;
     let mut next_entities = Instant::now();
@@ -797,6 +793,11 @@ fn relay(
         // LinkoArts: F10's welcome page: a purchase, or the look saved as the character.
         for ask in shared.take_account_asks() {
             send_account_ask(ws, shared, ask, log)?;
+        }
+        // LinkoArts: what is loaded in the game, again now and then (`crate::modules`).
+        if now >= next_modules {
+            next_modules = now + MODULES_EVERY;
+            send_modules(ws, shared, log)?;
         }
         // LinkoArts: the build's RP orders (`crate::rp`).
         while let Some((op, payload)) = crate::rp::take_outgoing() {
@@ -1585,6 +1586,31 @@ const WELCOME_WAIT: Duration = Duration::from_millis(800);
 /// How long a sign-in may take: the server asks MurCHAT about a `mur_token`.
 const LOGIN_WAIT: Duration = Duration::from_secs(15);
 
+/// How often a LinkoArts server is told again what is loaded in the game.
+const MODULES_EVERY: Duration = Duration::from_secs(120);
+
+/// LinkoArts: `modules {plugins, flagged, other}` (`crate::modules`) to a server that greeted us
+/// (a LinkoArts one): never to anyone else's nodes, whose greeting there is none of.
+fn send_modules(ws: &mut Ws, shared: &Shared, log: &Log) -> Result<(), String> {
+    let mut flagged = Vec::new();
+    let payload = modules_payload(shared.status().account.welcome.is_some(), || {
+        let m = crate::modules::now();
+        flagged = m.flagged.clone();
+        m
+    });
+    let Some(payload) = payload else { return Ok(()) };
+    if !flagged.is_empty() {
+        (log)(&format!("multi: cheat menus loaded: {}", flagged.join(", ")));
+    }
+    ws.send_text(&proto::envelope("modules", payload))
+}
+
+/// What `modules` carries, when the server is a LinkoArts one (`greeted`); what is loaded is
+/// not even looked at otherwise.
+fn modules_payload(greeted: bool, now: impl FnOnce() -> crate::modules::Modules) -> Option<Value> {
+    greeted.then(|| json!({ "modules": now().to_json() }))
+}
+
 /// LinkoArts: signed in on an RP server, before any lobby: the account's character (the server
 /// sends `characters` and, for the one there is, `char`), or none yet: the connection is kept
 /// while the build's window makes one (`rp_char_create`), its `char` then lets the player in.
@@ -1916,6 +1942,17 @@ fn short(uid: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_is_loaded_goes_only_to_a_server_that_greeted_us() {
+        let mut looked = false;
+        assert_eq!(super::modules_payload(false, || { looked = true; crate::modules::Modules::default() }), None);
+        assert!(!looked, "not even looked at for another's nodes");
+        let m = crate::modules::Modules { plugins: vec!["Multi.asi".into()], flagged: vec![], other: vec!["version.dll".into()] };
+        let sent = super::modules_payload(true, || m).unwrap();
+        assert_eq!(sent["modules"]["plugins"][0], "Multi.asi");
+        assert_eq!(sent["modules"]["other"][0], "version.dll");
+    }
+
     use super::*;
 
     fn want_for(cfg: Config) -> (Shared, Live, Log) {
