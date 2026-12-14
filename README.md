@@ -10,6 +10,28 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.13: the RP server, no cheat menus, Jason and Lucia
+
+- **RP servers** (`welcome.mode = "rp"`): a character (name, birth date, sex, passport) is made or chosen
+  before any lobby, in the build's window. RP names over heads; a knockout instead of the game's death, with a
+  medic, a revive by another player and a hospital for a fee; the admin's jail in the real prison (no jump,
+  climb or vehicle, let out at the RP pack's exit or the spawn); RP cash and a bank account on the server
+  (deposit, withdraw, give cash, transfer by passport, offers), its money log in Home's «Деньги», read again
+  after every change of money; RP chat channels. The windows read `[rp]`, `[rp_log]`, `[rp_near]`,
+  `[rp_offer]` in `status.ini`.
+- **RP pack**: the server's `welcome.pack` is checked against `rp\pack.json`, said in `hello.pack`.
+- **No cheat menus on our servers**: what is loaded in the game goes to the server (`modules`) after its
+  greeting, before any lobby and every 2 minutes from then on, the character's window too; ViceHook's console
+  and reload keys are off there. A server that refuses the list (`forbidden_mods`) is said to the player, and
+  dialled again after a minute. Modmee's live copy of its core is told as `modmee_core.dll`.
+- **Looks not taken on our servers**: animals and children (`forbidden_peds.txt`).
+- **Money of the game the server does not see** is held at its least on our servers: the stash, and on an RP
+  server the bank too.
+- **Jason or Lucia** from Home's «Сменить персонажа», through Kerosene's `switch_lead` (Kerosene's addon API
+  1.2, LinkoArts' Kerosene build); the lead is kept on the server with the progress and given back at the next
+  sign-in. Not while knocked out, jailed or in a vehicle.
+- **The spawn** is on the ground near the height the server gives, not on a house's roof over it.
+
 ### linkoarts.12: wanted stars shared again
 
 - Each player's wanted stars were read with the ped instead of the player's index, so every game sent 0 stars
