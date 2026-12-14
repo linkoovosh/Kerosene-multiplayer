@@ -587,6 +587,10 @@ pub fn status_text(state: &AccountState) -> String {
     for (k, v) in crate::pack::status_keys() {
         line(&mut text, k, &v);
     }
+    // LinkoArts: Jason or Lucia (`crate::lead`): Home's «Сменить персонажа».
+    for (k, v) in crate::lead::status_keys() {
+        line(&mut text, k, &v);
+    }
     line(&mut text, "mur_tokens", &profile.and_then(|p| p.mur_tokens).map_or(String::new(), |t| t.to_string()));
     line(&mut text, "need_login", if state.need_login { "1" } else { "0" });
     line(&mut text, "auth_error", &state.auth_error);

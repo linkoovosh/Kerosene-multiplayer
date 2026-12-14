@@ -43,6 +43,7 @@ pub mod pack;
 pub mod rp;
 pub mod modules;
 pub mod looks;
+pub mod lead;
 pub mod perks;
 pub mod progress;
 pub mod sync;

@@ -53,6 +53,8 @@ pub struct Progress {
     pub weapons: Vec<Weapon>,
     /// The weapon in hand, 0 none.
     pub current: u32,
+    /// LinkoArts: Jason or Lucia (`crate::lead`); none: not known (the server takes it as Jason).
+    pub lead: Option<crate::lead::Lead>,
 }
 
 /// A first sign-in's progress (server-core: `{fresh: true, pos: null, …, weapons: <start>}`): what
@@ -84,6 +86,9 @@ impl Progress {
         }
         if let Some(ar) = self.armor {
             v["armor"] = json!(ar.clamp(0, ARMOR_MOST));
+        }
+        if let Some(lead) = self.lead {
+            v["lead"] = json!(lead.word());
         }
         v
     }
@@ -125,6 +130,7 @@ impl Progress {
             armor: num(p, "armor").map(|a| (a as i64).clamp(0, i64::from(ARMOR_MOST)) as i32),
             weapons,
             current: p.get("current").and_then(Value::as_u64).filter(|c| *c <= u64::from(u32::MAX)).unwrap_or(0) as u32,
+            lead: p.get("lead").and_then(Value::as_str).and_then(crate::lead::Lead::parse),
         };
         (got != Progress::default()).then_some(got)
     }
@@ -212,6 +218,10 @@ pub fn received(entry: &str, profile: &Value) {
         s.restored.insert(entry.to_string());
         let fresh = is_fresh(profile);
         s.restore = Progress::from_profile(profile);
+        // LinkoArts: the lead kept (none: Jason, the base save's): swapped into again once in the world.
+        if !fresh && profile.get("progress").is_some_and(Value::is_object) {
+            crate::lead::kept(s.restore.as_ref().and_then(|p| p.lead));
+        }
         // The server says «Вы там, где вышли» for a place it kept.
         s.server_says = profile.get("progress").is_some_and(Value::is_object) && !fresh;
         // Nothing kept on this server: single player's arsenal does not come online.
@@ -392,6 +402,7 @@ mod tests {
             armor: Some(50),
             weapons: vec![Weapon { id: 0x1B06_D571, ammo: 120 }, Weapon { id: 0x7D03_1916, ammo: 99_999 }],
             current: 0x1B06_D571,
+            lead: Some(crate::lead::Lead::Lucia),
         }
     }
 
@@ -403,6 +414,10 @@ mod tests {
         let back = Progress::from_profile(&json!({ "progress": v })).unwrap();
         assert_eq!(back.weapons[1].ammo, 9999);
         assert_eq!((back.pos, back.heading, back.health, back.armor, back.current), (kept().pos, kept().heading, kept().health, kept().armor, kept().current));
+        // LinkoArts: the lead goes as a word and comes back; an unknown word is no lead.
+        assert_eq!((v["lead"].as_str(), back.lead), (Some("lucia"), Some(crate::lead::Lead::Lucia)));
+        assert_eq!(Progress::from_profile(&json!({ "progress": { "pos": [1.0, 2.0, 3.0], "lead": "michael" } })).unwrap().lead, None);
+        assert!(Progress { lead: None, ..kept() }.value().get("lead").is_none());
         // Under the map: not sent, not put back.
         let under = Progress { pos: Some([1.0, 2.0, -80.0]), ..kept() };
         assert!(under.value().get("pos").is_none());
@@ -419,6 +434,8 @@ mod tests {
     #[test]
     fn it_is_put_back_once_per_entry_and_sent_only_after() {
         let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // `received` hands the kept lead to `crate::lead`.
+        let _lead = crate::lead::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset();
         let now = Instant::now();
         received("S|1", &json!({ "progress": kept().value() }));

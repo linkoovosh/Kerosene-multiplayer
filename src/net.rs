@@ -1711,6 +1711,7 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
         s.account.sign_out();
         crate::progress::signed_out();
         crate::money::reset();
+        crate::lead::reset();
         s.account.greet(welcome, &key);
     });
     if accounts == Accounts::Off {
@@ -2459,10 +2460,11 @@ mod tests {
     #[test]
     fn a_server_with_accounts_is_signed_in_to_with_murchats_token_and_the_character_comes_back() {
         // `greet` resets the RP state (`crate::rp::welcome`) and the progress: these tests and
-        // theirs never overlap (always in this order: perks, rp, progress).
+        // theirs never overlap (always in this order: perks, rp, progress, lead).
         let _perks = crate::perks::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _rp = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _progress = crate::progress::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lead = crate::lead::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (file, live) = settings("mur", "enabled=1\nmur_token=one-time\nmur_token_server=LinkoArts\n");
         let shared = Shared::new();
         let log: Log = Arc::new(|_| {});
@@ -2497,10 +2499,11 @@ mod tests {
     #[test]
     fn a_bad_murchat_token_falls_back_to_the_kept_one() {
         // `greet` resets the RP state (`crate::rp::welcome`) and the progress: these tests and
-        // theirs never overlap (always in this order: perks, rp, progress).
+        // theirs never overlap (always in this order: perks, rp, progress, lead).
         let _perks = crate::perks::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _rp = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _progress = crate::progress::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lead = crate::lead::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (file, live) = settings("fallback", "enabled=1\nmur_token=old\nmur_token_server=linkoarts-host\ntoken=kept\n");
         let shared = Shared::new();
         let log: Log = Arc::new(|_| {});
@@ -2526,10 +2529,11 @@ mod tests {
     #[test]
     fn a_server_that_requires_a_sign_in_this_game_has_not_got_says_so() {
         // `greet` resets the RP state (`crate::rp::welcome`) and the progress: these tests and
-        // theirs never overlap (always in this order: perks, rp, progress).
+        // theirs never overlap (always in this order: perks, rp, progress, lead).
         let _perks = crate::perks::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _rp = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _progress = crate::progress::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lead = crate::lead::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_, live) = settings("none", "enabled=1\n");
         let shared = Shared::new();
         let log: Log = Arc::new(|_| {});
@@ -2565,10 +2569,11 @@ mod tests {
     #[test]
     fn an_old_server_greets_nobody_and_nothing_waits_long() {
         // `greet` resets the RP state (`crate::rp::welcome`) and the progress: these tests and
-        // theirs never overlap (always in this order: perks, rp, progress).
+        // theirs never overlap (always in this order: perks, rp, progress, lead).
         let _perks = crate::perks::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _rp = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _progress = crate::progress::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lead = crate::lead::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_, live) = settings("old", "enabled=1\ntoken=t\n");
         let shared = Shared::new();
         let log: Log = Arc::new(|_| {});

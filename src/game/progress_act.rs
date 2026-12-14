@@ -182,6 +182,7 @@ impl ProgressAct {
             armor: Some(unsafe { armour(hook, ped) }),
             weapons: self.carried.clone(),
             current: unsafe { weapon_of(hook, ped) },
+            lead: crate::lead::now(),
         };
         progress::set_snapshot(snapshot, now);
     }

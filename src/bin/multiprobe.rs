@@ -548,6 +548,7 @@ fn main() {
                     armor: Some(25),
                     weapons: vec![progress::Weapon { id: 0x7D03_1916, ammo: 48 }],
                     current: 0x7D03_1916,
+                    lead: None,
                 };
                 progress::set_snapshot(snapshot, Instant::now());
             }

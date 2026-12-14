@@ -5362,6 +5362,27 @@ unsafe fn tick(
     unsafe { progress.tick(hook, shared, spawner, perks, ped, now) };
     // LinkoArts: an RP server's knockout, hospital and jail (`crate::rp`).
     unsafe { rp.tick(hook, perks, ped, now) };
+    // LinkoArts: Jason or Lucia (`crate::lead`): who the player is, and a swap asked for, to Kerosene
+    // (four times a second; the kept lead only once the player is back in the world and in place).
+    thread_local! {
+        static LEAD_NEXT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
+    if ped.valid() && LEAD_NEXT.with(|n| n.get().is_none_or(|at| now >= at)) {
+        LEAD_NEXT.with(|n| n.set(Some(now + Duration::from_millis(250))));
+        let local = shared.local();
+        let model = local.as_ref().map_or(0, |l| l.model);
+        let in_vehicle = local.as_ref().is_some_and(|l| l.vehicle.is_some() || l.seat.is_some());
+        let placed = shared.status().in_world && !crate::progress::restore_waiting();
+        crate::lead::seen(crate::lead::Lead::of_model(model), in_vehicle || !placed, crate::addon::lead_supported());
+        if let Some(to) = crate::lead::take_ask() {
+            log_line(hook, &format!("lead: swapping into {} (Kerosene)", to.word()));
+            if let Err(why) = crate::addon::switch_lead(to)
+                && let Some(text) = crate::lead::done(false, why)
+            {
+                crate::chat::local("warn", "Персонаж", &text);
+            }
+        }
+    }
     part_done(19, &mut part_at);
     // The world's peds and vehicles: ours out when we are the host, the host's
     // in when we are a client.

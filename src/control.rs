@@ -71,6 +71,8 @@ pub enum Order {
     SpawnPoint,
     /// LinkoArts: a line of the lobby chat (`crate::chat`): `ch` all or near, `text` as typed.
     Chat { ch: String, text: String },
+    /// LinkoArts: Home's «Сменить персонажа»: Jason <-> Lucia through Kerosene (`crate::lead`).
+    SwitchLead,
     /// LinkoArts: an RP server's window order (`rp_*`, `crate::rp::order`), with its fields.
     Rp { cmd: String, fields: Vec<(String, String)> },
 }
@@ -220,6 +222,7 @@ pub fn parse(text: &str) -> Option<Request> {
         "editor_close" => Ok(Order::EditorClose),
         "login" => Ok(Order::Login),
         "spawn_point" => Ok(Order::SpawnPoint),
+        "switch_lead" => Ok(Order::SwitchLead),
         "chat" => crate::chat::payload(&ch, &said).map(|_| Order::Chat { ch, text: said }),
         rp if rp.starts_with("rp_") => Ok(Order::Rp { cmd: rp.to_string(), fields }),
         "" => Err("no command".to_string()),
@@ -429,6 +432,12 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
                 return Err("busy".into());
             }
             shared.ask_account(AccountAsk::SaveCharacter { id: id.to_string() });
+        }
+        Order::SwitchLead => {
+            if !shared.status().in_world {
+                return Err("not_in_world".into());
+            }
+            crate::lead::order(id)?;
         }
         Order::SpawnPoint => {
             let status = shared.status();
@@ -673,6 +682,8 @@ mod tests {
         );
         assert_eq!(order("id=1\ncommand=chat\ntext=\n"), Err("chat_empty".into()));
         assert_eq!(order("id=1\ncommand=chat\nch=team\ntext=x\n"), Err("bad_channel".into()));
+        // LinkoArts: Home's «Сменить персонажа».
+        assert_eq!(order("id=4\ncommand=switch_lead\n"), Ok(Order::SwitchLead));
         // LinkoArts: an RP window's order: its own fields kept for `crate::rp::order`.
         assert_eq!(
             order("id=5\ncommand=rp_offer_answer\noffer=9\nyes=1\n"),
