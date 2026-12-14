@@ -415,6 +415,11 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
             if !status.connected {
                 return Err("not_connected".into());
             }
+            // LinkoArts: an animal's or a child's look is not saved (`crate::looks`).
+            if crate::looks::forbidden(shared.local().map_or(0, |l| l.model)) {
+                crate::chat::local("warn", "Облик", crate::looks::REFUSED);
+                return Err("forbidden_look".into());
+            }
             match status.account.edit() {
                 crate::account::Edit::Local => return Err("not_signed_in".into()),
                 crate::account::Edit::Paid => return Err("pay_first".into()),

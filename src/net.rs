@@ -670,6 +670,8 @@ fn relay(
     let mut period = Duration::from_millis(1000 / cfg.sync_hz.clamp(1, 30) as u64);
     let mut ent_period = Duration::from_millis(1000 / cfg.ent_hz.clamp(1, 10) as u64);
     let mut next_state = Instant::now();
+    // LinkoArts: the forbidden look the player was last told of (`crate::looks`).
+    let mut told_look = 0u64;
     let mut next_entities = Instant::now();
     let mut next_ping = Instant::now();
     let mut ping_ms = 0u32;
@@ -731,7 +733,18 @@ fn relay(
                 // same gun in the puppet's: a player carrying a rifle reads as
                 // one from across the street, not as a man with empty hands.
                 packet = packet.with_gun(local.gun);
-                packet = packet.with_model(local.model);
+                // LinkoArts: an animal's or a child's look is not shown on our servers (`crate::looks`).
+                let model = if crate::looks::forbidden(local.model) && shared.status().account.welcome.is_some() {
+                    if told_look != local.model {
+                        told_look = local.model;
+                        (log)("multi: a look not taken on this server (an animal's or a child's)");
+                        crate::chat::local("warn", "Облик", crate::looks::REFUSED);
+                    }
+                    0
+                } else {
+                    local.model
+                };
+                packet = packet.with_model(model);
                 // LinkoArts: knocked out on an RP server: the others draw this player lying.
                 packet.dn = crate::rp::is_down();
                 // LinkoArts: who is near, for the build's «передать наличные» (`crate::rp`).
@@ -1840,6 +1853,15 @@ fn send_account_ask(ws: &mut Ws, shared: &Shared, ask: AccountAsk, log: &Log) ->
         }
         AccountAsk::SaveCharacter { id } => {
             let model = shared.local().map_or(0, |l| l.model);
+            // LinkoArts: an animal's or a child's look is not saved (`crate::looks`).
+            if crate::looks::forbidden(model) {
+                shared.update(|s| {
+                    s.account.waiting.push((id, "character_save".into()));
+                    s.account.refused("forbidden_look");
+                });
+                crate::chat::local("warn", "Облик", crate::looks::REFUSED);
+                return Ok(());
+            }
             let character = account::character(
                 model,
                 shared.local_outfit().as_deref(),
