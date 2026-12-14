@@ -542,6 +542,9 @@ struct Joined {
     node_id: String,
     /// The name we are in the lobby under.
     name: String,
+    /// LinkoArts: when the server is next told what is loaded (`crate::modules`): the clock
+    /// runs from the greeting, through the RP character's window, into the lobby.
+    next_modules: Instant,
 }
 
 /// Dials one node, says who we are, and enters (or creates) the lobby.
@@ -599,10 +602,11 @@ fn attach(
     // LinkoArts: what is loaded in the game, to a LinkoArts server only (it greeted us), before
     // any lobby (`crate::modules`).
     send_modules(&mut ws, shared, log)?;
+    let mut next_modules = Instant::now() + MODULES_EVERY;
     // LinkoArts: an RP server lets no one into a lobby without a character (`no_character`):
     // the account's is taken, or made in the build's window first (`crate::rp`).
     if crate::rp::is_rp() && shared.status().account.signed.is_some() {
-        character_first(&mut ws, shared, log, epoch)?;
+        character_first(&mut ws, shared, log, epoch, &mut next_modules)?;
     }
     // The menu changed its mind while we were shaking hands: drop this one.
     if epoch != shared.epoch() {
@@ -634,6 +638,7 @@ fn attach(
         room: entered.room,
         node_id: node.id.clone(),
         name: entered.name,
+        next_modules,
     })
 }
 
@@ -650,7 +655,7 @@ fn relay(
     epoch: u64,
 ) -> Result<(), String> {
     let mut version = version;
-    let Joined { ws, lobby, code, players, me, role, room, node_id, name } = joined;
+    let Joined { ws, lobby, code, players, me, role, room, node_id, name, next_modules } = joined;
     shared.set_promoted(false);
     let (lobby_id, code, me, role) = (lobby.as_str(), code.as_str(), me.as_str(), role.as_str());
     let (room, node_id, name) = (room.as_str(), node_id.as_str(), name.as_str());
@@ -677,8 +682,6 @@ fn relay(
     let mut period = Duration::from_millis(1000 / cfg.sync_hz.clamp(1, 30) as u64);
     let mut ent_period = Duration::from_millis(1000 / cfg.ent_hz.clamp(1, 10) as u64);
     let mut next_state = Instant::now();
-    // LinkoArts: when the server is next told what is loaded (`crate::modules`).
-    let mut next_modules = Instant::now() + MODULES_EVERY;
     // LinkoArts: the forbidden look the player was last told of (`crate::looks`).
     let mut told_look = 0u64;
     let mut next_entities = Instant::now();
@@ -808,8 +811,7 @@ fn relay(
             send_account_ask(ws, shared, ask, log)?;
         }
         // LinkoArts: what is loaded in the game, again now and then (`crate::modules`).
-        if now >= next_modules {
-            next_modules = now + MODULES_EVERY;
+        if modules_due(now, next_modules) {
             send_modules(ws, shared, log)?;
         }
         // LinkoArts: the build's RP orders (`crate::rp`).
@@ -1623,6 +1625,15 @@ fn send_modules(ws: &mut Ws, shared: &Shared, log: &Log) -> Result<(), String> {
     ws.send_text(&proto::envelope("modules", payload))
 }
 
+/// Whether `modules` is due now; the next time is moved on when it is.
+fn modules_due(now: Instant, next: &mut Instant) -> bool {
+    if now < *next {
+        return false;
+    }
+    *next = now + MODULES_EVERY;
+    true
+}
+
 /// What `modules` carries, when the server is a LinkoArts one (`greeted`); what is loaded is
 /// not even looked at otherwise.
 fn modules_payload(greeted: bool, now: impl FnOnce() -> crate::modules::Modules) -> Option<Value> {
@@ -1632,7 +1643,7 @@ fn modules_payload(greeted: bool, now: impl FnOnce() -> crate::modules::Modules)
 /// LinkoArts: signed in on an RP server, before any lobby: the account's character (the server
 /// sends `characters` and, for the one there is, `char`), or none yet: the connection is kept
 /// while the build's window makes one (`rp_char_create`), its `char` then lets the player in.
-fn character_first(ws: &mut Ws, shared: &Shared, log: &Log, epoch: u64) -> Result<(), String> {
+fn character_first(ws: &mut Ws, shared: &Shared, log: &Log, epoch: u64, next_modules: &mut Instant) -> Result<(), String> {
     let started = Instant::now();
     let mut asked = false;
     let mut said = false;
@@ -1668,6 +1679,11 @@ fn character_first(ws: &mut Ws, shared: &Shared, log: &Log, epoch: u64) -> Resul
         if now >= next_ping {
             next_ping = now + Duration::from_secs(20);
             ws.send_text(&proto::envelope("ping", json!({ "ts": now_millis() })))?;
+        }
+        // What is loaded, every 2 minutes here too: the window may stay open for long, and the
+        // server counts from the last list it had.
+        if modules_due(now, next_modules) {
+            send_modules(ws, shared, log)?;
         }
         match ws.next(Duration::from_millis(50))? {
             Some(Event::Text(text)) => {
@@ -1977,6 +1993,21 @@ mod tests {
         let sent = super::modules_payload(true, || m).unwrap();
         assert_eq!(sent["modules"]["plugins"][0], "Multi.asi");
         assert_eq!(sent["modules"]["other"][0], "version.dll");
+    }
+
+    #[test]
+    fn what_is_loaded_is_said_again_every_two_minutes_wherever_the_player_is() {
+        // One clock from the greeting: the RP character's window and the lobby share it, so a
+        // window kept open for minutes does not leave the server without a list.
+        let start = Instant::now();
+        let mut next = start + super::MODULES_EVERY;
+        assert!(!super::modules_due(start + Duration::from_secs(119), &mut next));
+        assert!(super::modules_due(start + Duration::from_secs(120), &mut next));
+        assert_eq!(next, start + Duration::from_secs(240));
+        assert!(!super::modules_due(start + Duration::from_secs(121), &mut next));
+        // Late (a long frame): the next is two minutes from when it went, not from when it was due.
+        assert!(super::modules_due(start + Duration::from_secs(300), &mut next));
+        assert_eq!(next, start + Duration::from_secs(420));
     }
 
     use super::*;

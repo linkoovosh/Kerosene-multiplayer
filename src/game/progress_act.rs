@@ -424,6 +424,21 @@ unsafe fn lowest_surface(hook: &Hook, x: f32, y: f32) -> Option<f32> {
     Some(g)
 }
 
+/// The surface under `(x, y)` near the spawn's height `level` (the server's z): asked for from
+/// [`SPAWN_LEVEL_SLACK`] over it, and none when it is lower still (a cellar, a hole). A roof over
+/// the spawn's street is so never taken for its ground.
+unsafe fn surface_near(hook: &Hook, x: f32, y: f32, level: f32) -> Option<f32> {
+    near_level(unsafe { ground_from(hook, [x, y, 0.0], level + SPAWN_LEVEL_SLACK) }, level)
+}
+
+/// A surface `found` taken only within [`SPAWN_LEVEL_SLACK`] of `level`.
+fn near_level(found: Option<f32>, level: f32) -> Option<f32> {
+    found.filter(|z| (z - level).abs() <= SPAWN_LEVEL_SLACK)
+}
+
+/// How far from the server's spawn height the ground there may be, m.
+const SPAWN_LEVEL_SLACK: f32 = 3.0;
+
 /// Whether a player can stand at `(x, y)` on `z`: nothing at the chest 0.5 m around (a wall, a
 /// car, a fence), nothing over the head; `sky`: nothing over it at all (outdoors).
 unsafe fn standable(hook: &Hook, ped: Entity, x: f32, y: f32, z: f32, sky: bool) -> bool {
@@ -441,7 +456,8 @@ unsafe fn standable(hook: &Hook, ped: Entity, x: f32, y: f32, z: f32, sky: bool)
 
 /// Where at the spawn the player stands, its heading (away from the spawn's centre, the house)
 /// and how it was chosen: the point the server gave, else random points within the spawn's
-/// radius (outdoors first), else the centre.
+/// radius (outdoors first), else the centre. With the server's height, the ground is looked for
+/// near it (a roof over it is no spawn); without, from the topmost surface down.
 unsafe fn spawn_spot(hook: &Hook, ped: Entity, at: SpawnAt, spawn: Option<progress::Spawn>) -> ([f32; 3], f32, &'static str) {
     let (centre, radius) = spawn.as_ref().map_or(([at.x, at.y], 2.0), |s| (s.center, s.radius.max(1.0)));
     let mut dice = Dice::new();
@@ -455,16 +471,21 @@ unsafe fn spawn_spot(hook: &Hook, ped: Entity, at: SpawnAt, spawn: Option<progre
         if dx * dx + dy * dy < 0.25 { None } else { Some((-dx).atan2(dy)) }
     };
     let here = unsafe { heading(hook, ped) };
+    let level = at.z.or(spawn.as_ref().and_then(|s| s.z));
+    let surface = |x: f32, y: f32| match level {
+        Some(level) => unsafe { surface_near(hook, x, y, level) },
+        None => unsafe { lowest_surface(hook, x, y) },
+    };
     for (sky, how) in [(true, "outdoors"), (false, "under a roof")] {
         for (i, &(x, y)) in points.iter().enumerate() {
-            let Some(z) = (unsafe { lowest_surface(hook, x, y) }) else { continue };
+            let Some(z) = surface(x, y) else { continue };
             if unsafe { standable(hook, ped, x, y, z, sky) } {
                 let how = if i == 0 { if sky { "the server's point" } else { "the server's point, under a roof" } } else { how };
                 return ([x, y, z + 1.0], facing(x, y).unwrap_or(here), how);
             }
         }
     }
-    let z = unsafe { lowest_surface(hook, centre[0], centre[1]) }.or(at.z).unwrap_or_else(|| unsafe { coords(hook, ped) }[2] - 1.0);
+    let z = surface(centre[0], centre[1]).or(level).unwrap_or_else(|| unsafe { coords(hook, ped) }[2] - 1.0);
     ([centre[0], centre[1], z + 1.0], here, "the centre: no clear spot found")
 }
 
@@ -684,6 +705,16 @@ mod tests {
         let rolls: Vec<f32> = (0..1000).map(|_| dice.next()).collect();
         assert!(rolls.iter().all(|r| (0.0..1.0).contains(r)));
         assert!(rolls.iter().any(|r| *r < 0.1) && rolls.iter().any(|r| *r > 0.9));
+    }
+
+    #[test]
+    fn the_spawn_is_on_the_ground_near_the_servers_height_not_a_roof() {
+        // The owner's test: the street at z 2.9, a house's roof over a random point at 11.2.
+        assert_eq!(near_level(Some(2.9), 2.9), Some(2.9));
+        assert_eq!(near_level(Some(11.2), 2.9), None, "a roof is no spawn");
+        assert_eq!(near_level(Some(5.8), 2.9), Some(5.8), "a porch, steps: still the street's");
+        assert_eq!(near_level(Some(-0.5), 2.9), None, "a cellar, a hole");
+        assert_eq!(near_level(None, 2.9), None);
     }
 
     #[test]
