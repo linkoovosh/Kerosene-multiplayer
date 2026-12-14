@@ -68,10 +68,13 @@ pub(super) struct PerksAct {
     job: Option<Job>,
     /// The last vehicle bought: it goes when the next one comes.
     bought: Option<Entity>,
+    /// LinkoArts: how putting the player back where they left went (`crate::progress`), once.
+    restored: Option<Result<(), &'static str>>,
 }
 
 struct Job {
-    grant: Grant,
+    /// The purchase carried out; `None`: the player put back where they left (`crate::progress`).
+    grant: Option<Grant>,
     since: Instant,
     work: Work,
 }
@@ -125,7 +128,30 @@ struct Move {
 
 impl PerksAct {
     pub(super) fn new(now: Instant) -> PerksAct {
-        PerksAct { next_world: now, job: None, bought: None }
+        PerksAct { next_world: now, job: None, bought: None, restored: None }
+    }
+
+    /// Whether a purchase or a putting back is under way.
+    pub(super) fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// LinkoArts: the player back where they left (`crate::progress`): the exact spot, held there
+    /// until its collision has loaded and watched for a fall through, as a teleport to a place is;
+    /// facing `heading` (radians). `false` while something else is under way.
+    pub(super) unsafe fn restore_place(&mut self, hook: &Hook, ped: Entity, p: [f32; 3], heading: Option<f32>, now: Instant) -> bool {
+        if self.job.is_some() {
+            return false;
+        }
+        let work = Work::Move(unsafe { begin_move(hook, ped, p, true, heading, now) });
+        self.job = Some(Job { grant: None, since: now, work });
+        self.restored = None;
+        true
+    }
+
+    /// How the putting back went, once it is over.
+    pub(super) fn take_restored(&mut self) -> Option<Result<(), &'static str>> {
+        self.restored.take()
     }
 
     /// The last vehicle bought, while it exists: one of this player's own spawns.
@@ -182,8 +208,8 @@ impl PerksAct {
                 log_line(
                     hook,
                     &format!(
-                        "perks: grant {} {} in {} ms",
-                        job.grant.grant,
+                        "perks: {} {} in {} ms",
+                        job.grant.as_ref().map_or("putting back".to_string(), |g| format!("grant {}", g.grant)),
                         match outcome {
                             Ok(()) => "done".to_string(),
                             Err(why) => format!("not carried out ({why})"),
@@ -191,7 +217,10 @@ impl PerksAct {
                         now.duration_since(job.since).as_millis()
                     ),
                 );
-                perks::finished(&job.grant, outcome);
+                match &job.grant {
+                    Some(grant) => perks::finished(grant, outcome),
+                    None => self.restored = Some(outcome),
+                }
             }
         }
     }
@@ -216,7 +245,7 @@ impl PerksAct {
                 Work::Move(unsafe { begin_move(hook, ped, p, false, None, now) })
             }
         };
-        Ok(Job { grant, since: now, work })
+        Ok(Job { grant: Some(grant), since: now, work })
     }
 
     /// One step of a purchased vehicle: the model streamed in, the car made, the player seated.

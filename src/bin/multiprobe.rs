@@ -93,6 +93,10 @@ fn main() {
     let mut park = false;
     // LinkoArts: a line of the lobby chat, sent once connected and once more two seconds later
     // (the second is refused as a repeat), and the channel (`--say TEXT`, `--near`).
+    // LinkoArts: the progress kept on the server: the probe stands in for the game (what the server
+    // kept is printed and taken as put back; snapshots of the bot go out), and leaves the lobby 3 s
+    // before the end, so the last one goes out on leaving (`--progress`).
+    let mut keep_progress = false;
     let mut say: Option<String> = None;
     let mut near = false;
     let mut i = 0;
@@ -146,6 +150,7 @@ fn main() {
             "--police" => police = true,
             "--park" => park = true,
             "--say" => say = Some(value()),
+            "--progress" => keep_progress = true,
             "--near" => near = true,
             other => {
                 eprintln!("unknown argument {other}");
@@ -317,8 +322,32 @@ fn main() {
     // LinkoArts: the chat and the notices, as `status.ini` has them.
     let mut chat_last = String::new();
     let mut said: Vec<Instant> = Vec::new();
+    let mut left_lobby = false;
     while Instant::now() < deadline {
         let status = shared.status();
+        if keep_progress {
+            use kerosene_multi::progress;
+            if let Some(kept) = progress::take_restore() {
+                println!("probe: progress put back: {}", kept.value());
+                progress::restored();
+            }
+            if status.connected && let Some(local) = shared.local() {
+                let snapshot = progress::Progress {
+                    pos: Some(local.p),
+                    heading: Some(local.h),
+                    health: Some(local.hp),
+                    armor: Some(25),
+                    weapons: vec![progress::Weapon { id: 0x1B06_D571, ammo: 48 }],
+                    current: 0x1B06_D571,
+                };
+                progress::set_snapshot(snapshot, Instant::now());
+            }
+            if !left_lobby && deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(3) {
+                left_lobby = true;
+                println!("probe: leaving the lobby (the progress goes out first)");
+                shared.ask(kerosene_multi::share::Command::Leave);
+            }
+        }
         if let Some(text) = &say
             && status.connected
             && said.len() < 2

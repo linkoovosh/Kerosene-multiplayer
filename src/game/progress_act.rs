@@ -1,0 +1,295 @@
+//! LinkoArts: the game's half of a player's progress kept on the server (`crate::progress`).
+//!
+//! * Every 5 s a snapshot of this player for the net thread (which sends one every 30 s and on
+//!   leaving): where, the heading, health, armour (vital 1, as Kerosene's Armour Vest reads it),
+//!   the weapons carried with their ammo, the one in hand. None of a dead player, one under the
+//!   map (nothing under the feet), or while a purchase or the putting back moves the player.
+//! * The weapons are looked for over Kerosene's list (`weapons.txt`, `HAS_PED_GOT_WEAPON`), 24
+//!   hashes a pass, so no pass pays for the whole list.
+//! * Once per entry, when the player is in the world (`status.ini`'s `in_world=1`) and no new look
+//!   is being previewed: back to the spot they left (`perks_act`'s exact teleport), then health,
+//!   armour, one weapon a pass with its ammo, the one in hand, and the notice «Вы там, где вышли».
+//!
+//! Natives: this build's (`natives.h`). The armour profile and vital are Kerosene's (`player.cpp`,
+//! checked in game 2026-12-10). Nothing here has been watched in game yet.
+
+use super::*;
+use crate::progress::{self, Progress, Weapon};
+
+mod nid {
+    /// (ped, weapon, 0, FALSE): Kerosene's `weapons.cpp`.
+    pub const HAS_PED_GOT_WEAPON: u64 = 0x770B_D743_7213_4FD0;
+    /// (ped, ammo type).
+    pub const GET_PED_AMMO_BY_TYPE: u64 = 0xAA86_B93E_C62D_DFCE;
+    /// (ped, ammo type, amount, 0).
+    pub const SET_PED_AMMO_BY_TYPE: u64 = 0xEE18_9281_A02E_1E0F;
+    pub const IS_WEAPON_VALID: u64 = 0xA30C_CB4C_6C83_8EE9;
+    /// (ped, vital), a float: vital 1 is the armour.
+    pub const VI_GET_PED_VITAL: u64 = 0x8A0D_0444_46E8_FB87;
+    pub const VI_GET_PED_VITAL_MAX: u64 = 0x9B2B_5774_6024_69A3;
+    /// (ped, float value, vital).
+    pub const VI_SET_PED_VITAL: u64 = 0xC335_7AF4_A6E5_DEC9;
+    /// (ped, joaat("standard_player_armour")): the player's armour profile (Kerosene).
+    pub const ARMOUR_PROFILE: u64 = 0x3A50_3835_85BB_93AA;
+    /// (ped, FALSE).
+    pub const GET_ENTITY_MAX_HEALTH: u64 = 0x92E8_F3C3_EA28_A89F;
+}
+
+const ARMOUR_VITAL: u64 = 1;
+/// Kerosene's weapon list: `0xHASH|name`.
+const WEAPON_LIST: &str = include_str!("weapons.txt");
+/// How often a snapshot is made.
+const SNAPSHOT_EVERY: Duration = Duration::from_secs(5);
+/// Weapons looked for in one pass.
+const SCAN_A_PASS: usize = 24;
+
+fn weapon_hashes() -> Vec<u32> {
+    WEAPON_LIST
+        .lines()
+        .filter_map(|l| l.split('|').next()?.trim().strip_prefix("0x").and_then(|h| u32::from_str_radix(h, 16).ok()))
+        .collect()
+}
+
+enum Restore {
+    /// Waiting for the place (`perks_act`).
+    Place(Progress),
+    /// Health, armour, then the weapons one a pass.
+    Rest { p: Progress, next: usize },
+}
+
+pub(super) struct ProgressAct {
+    list: Vec<u32>,
+    /// Weapons this game takes (`IS_WEAPON_VALID`), learned once.
+    valid: Option<Vec<u32>>,
+    scan_at: usize,
+    found: Vec<Weapon>,
+    carried: Vec<Weapon>,
+    next_snapshot: Instant,
+    restore: Option<Restore>,
+}
+
+impl ProgressAct {
+    pub(super) fn new(now: Instant) -> ProgressAct {
+        ProgressAct {
+            list: weapon_hashes(),
+            valid: None,
+            scan_at: 0,
+            found: Vec::new(),
+            carried: Vec::new(),
+            next_snapshot: now,
+            restore: None,
+        }
+    }
+
+    pub(super) unsafe fn tick(
+        &mut self,
+        hook: &Hook,
+        shared: &Shared,
+        spawner: &mut create::Spawner,
+        perks: &mut perks_act::PerksAct,
+        ped: Entity,
+        now: Instant,
+    ) {
+        if !ped.valid() {
+            return;
+        }
+        unsafe { self.restore_step(hook, shared, spawner, perks, ped, now) };
+        unsafe { self.scan(hook, ped) };
+        if now < self.next_snapshot {
+            return;
+        }
+        self.next_snapshot = now + SNAPSHOT_EVERY;
+        let status = shared.status();
+        if !status.connected
+            || status.account.signed.is_none()
+            || !status.in_world
+            || self.restore.is_some()
+            || perks.busy()
+            || unsafe { dead_or_dying(hook, ped) }
+        {
+            progress::clear_snapshot();
+            return;
+        }
+        let pos = unsafe { coords(hook, ped) };
+        // Under the map: nothing under the feet.
+        if pos[2] < progress::LOWEST || unsafe { ground_from(hook, pos, pos[2] + HEAD_ROOM) }.is_none() {
+            progress::clear_snapshot();
+            return;
+        }
+        let snapshot = Progress {
+            pos: Some(pos),
+            heading: Some(unsafe { heading(hook, ped) }),
+            health: Some(unsafe { health(hook, ped) }),
+            armor: Some(unsafe { armour(hook, ped) }),
+            weapons: self.carried.clone(),
+            current: unsafe { weapon_of(hook, ped) },
+        };
+        progress::set_snapshot(snapshot, now);
+    }
+
+    /// A few more weapons of the list looked for; a sweep done is what the player carries.
+    unsafe fn scan(&mut self, hook: &Hook, ped: Entity) {
+        let valid = match &self.valid {
+            Some(valid) => valid,
+            None => {
+                let valid: Vec<u32> = self
+                    .list
+                    .iter()
+                    .copied()
+                    .filter(|w| unsafe { cell(hook, nid::IS_WEAPON_VALID, &[u64::from(*w)]) } & 0xFF != 0)
+                    .collect();
+                // A build that knows none of them: look for all (HAS_PED_GOT_WEAPON says no).
+                self.valid = Some(if valid.is_empty() { self.list.clone() } else { valid });
+                return;
+            }
+        };
+        if valid.is_empty() {
+            return;
+        }
+        let [a, b] = ped.cells();
+        for _ in 0..SCAN_A_PASS {
+            let w = valid[self.scan_at % valid.len()];
+            if unsafe { cell(hook, nid::HAS_PED_GOT_WEAPON, &[a, b, u64::from(w), 0, 0]) } & 0xFF != 0 {
+                let kind = unsafe { cell(hook, id::GET_PED_AMMO_TYPE, &[a, b, u64::from(w)]) } as u32;
+                let ammo = if kind == 0 { 0 } else { (unsafe { cell(hook, nid::GET_PED_AMMO_BY_TYPE, &[a, b, u64::from(kind)]) }) as u32 as i32 };
+                if self.found.len() < progress::WEAPONS {
+                    self.found.push(Weapon { id: w, ammo: ammo.clamp(0, progress::AMMO_MOST) });
+                }
+            }
+            self.scan_at += 1;
+            if self.scan_at.is_multiple_of(valid.len()) {
+                self.carried = std::mem::take(&mut self.found);
+                self.scan_at = 0;
+                break;
+            }
+        }
+    }
+
+    unsafe fn restore_step(
+        &mut self,
+        hook: &Hook,
+        shared: &Shared,
+        spawner: &mut create::Spawner,
+        perks: &mut perks_act::PerksAct,
+        ped: Entity,
+        now: Instant,
+    ) {
+        match self.restore.take() {
+            None => {
+                if !progress::restore_waiting() {
+                    return;
+                }
+                let status = shared.status();
+                if !status.in_world || status.account.preview.active || perks.busy() || unsafe { dead_or_dying(hook, ped) } {
+                    return;
+                }
+                let Some(p) = progress::take_restore() else { return };
+                log_line(hook, "progress: putting the player back where they left");
+                match p.pos {
+                    Some(at) if unsafe { perks.restore_place(hook, ped, at, p.heading, now) } => {
+                        self.restore = Some(Restore::Place(p));
+                    }
+                    _ => self.restore = Some(Restore::Rest { p, next: 0 }),
+                }
+            }
+            Some(Restore::Place(p)) => match perks.take_restored() {
+                None => self.restore = Some(Restore::Place(p)),
+                Some(outcome) => {
+                    if let Err(why) = outcome {
+                        log_line(hook, &format!("progress: the place was not put back ({why})"));
+                    }
+                    self.restore = Some(Restore::Rest { p, next: 0 });
+                }
+            },
+            Some(Restore::Rest { p, next }) => {
+                let [a, b] = ped.cells();
+                if next == 0 {
+                    if let Some(hp) = p.health {
+                        let most = unsafe { cell(hook, nid::GET_ENTITY_MAX_HEALTH, &[a, b, 0]) } as u32 as i32;
+                        unsafe { set_health(hook, ped, if most > 0 { hp.min(most) } else { hp }) };
+                    }
+                    if let Some(ar) = p.armor.filter(|ar| *ar > 0) {
+                        unsafe { set_armour(hook, ped, ar) };
+                    }
+                }
+                if let Some(w) = p.weapons.get(next) {
+                    unsafe { give_weapon(hook, spawner, ped, *w) };
+                    self.restore = Some(Restore::Rest { next: next + 1, p });
+                    return;
+                }
+                if p.current != 0 {
+                    unsafe { call(hook, id::SET_CURRENT_PED_WEAPON, &[a, b, u64::from(p.current), 1, 0, 0, 0, 0]) };
+                }
+                log_line(
+                    hook,
+                    &format!(
+                        "progress: put back ({} weapons{}{})",
+                        p.weapons.len(),
+                        if p.health.is_some() { ", health" } else { "" },
+                        if p.armor.is_some_and(|a| a > 0) { ", armour" } else { "" }
+                    ),
+                );
+                // The server says it itself once the player is back, when it kept a `progress`.
+                if p.pos.is_some() && !progress::server_says_back() {
+                    crate::chat::local("info", "Вы там, где вышли", "Ваше место, здоровье и оружие сохранены на сервере.");
+                }
+                progress::restored();
+            }
+        }
+    }
+}
+
+/// The armour: vital 1, while the ped has a max for it.
+unsafe fn armour(hook: &Hook, ped: Entity) -> i32 {
+    let [a, b] = ped.cells();
+    let max = f32::from_bits(unsafe { cell(hook, nid::VI_GET_PED_VITAL_MAX, &[a, b, ARMOUR_VITAL]) } as u32);
+    if max.is_nan() || max <= 0.0 {
+        return 0;
+    }
+    let now = f32::from_bits(unsafe { cell(hook, nid::VI_GET_PED_VITAL, &[a, b, ARMOUR_VITAL]) } as u32);
+    if now.is_finite() { now.round().clamp(0.0, progress::ARMOR_MOST as f32) as i32 } else { 0 }
+}
+
+/// Armour back on: the player's armour profile (which gives vital 1 a max where it can), then
+/// the value. A ped the profile gives no max to (it needs a vest) gets none: said in the log.
+unsafe fn set_armour(hook: &Hook, ped: Entity, value: i32) {
+    let [a, b] = ped.cells();
+    let max = |hook: &Hook| f32::from_bits(unsafe { cell(hook, nid::VI_GET_PED_VITAL_MAX, &[a, b, ARMOUR_VITAL]) } as u32);
+    if max(hook).is_nan() || max(hook) <= 0.0 {
+        unsafe { call(hook, nid::ARMOUR_PROFILE, &[a, b, u64::from(crate::model::joaat("standard_player_armour"))]) };
+    }
+    let most = max(hook);
+    if most.is_nan() || most <= 0.0 {
+        log_line(hook, "progress: no armour put back (this character has no vest on)");
+        return;
+    }
+    let v = (value as f32).min(most);
+    unsafe { call(hook, nid::VI_SET_PED_VITAL, &[a, b, u64::from(v.to_bits()), ARMOUR_VITAL]) };
+}
+
+/// One weapon back with its ammo (the game's own item give, as a puppet's gun is given).
+unsafe fn give_weapon(hook: &Hook, spawner: &mut create::Spawner, ped: Entity, w: Weapon) {
+    let [a, b] = ped.cells();
+    let had = unsafe { cell(hook, nid::HAS_PED_GOT_WEAPON, &[a, b, u64::from(w.id), 0, 0]) } & 0xFF != 0;
+    if !had && let Err(why) = spawner.give(hook, ped, w.id) {
+        log_line(hook, &format!("progress: weapon 0x{:08X} not given ({why})", w.id));
+        return;
+    }
+    let kind = unsafe { cell(hook, id::GET_PED_AMMO_TYPE, &[a, b, u64::from(w.id)]) } as u32;
+    if kind != 0 {
+        unsafe { call(hook, nid::SET_PED_AMMO_BY_TYPE, &[a, b, u64::from(kind), w.ammo.max(0) as u64, 0]) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kerosenes_weapon_list_reads_whole() {
+        let list = weapon_hashes();
+        assert!(list.len() > 250, "{}", list.len());
+        assert!(list.contains(&0x7D03_1916));
+        assert!(list.iter().all(|w| *w != 0));
+    }
+}

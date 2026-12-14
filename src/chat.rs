@@ -187,6 +187,11 @@ fn push_notice(s: &mut State, kind: &str, title: &str, text: &str) {
     }
 }
 
+/// A notice of this mod's own (`[notice]`, as the server's are shown): «Вы там, где вышли».
+pub fn local(kind: &str, title: &str, text: &str) {
+    state(|s| push_notice(s, kind, title, text));
+}
+
 /// The server's `notice` (`kind`, `title`, `text`; an older server's `code` and `message`).
 /// «Чат закрыт» closes the chat here until «Чат открыт»; the refusal `muted` says until when.
 pub fn notice(payload: &Value) {

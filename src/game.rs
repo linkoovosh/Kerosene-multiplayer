@@ -26,6 +26,7 @@ use crate::share::{Local, Peer, Shared, Status};
 // LinkoArts: cars, stars, police and grenades the same on every screen.
 mod world_sync;
 mod perks_act;
+mod progress_act;
 
 // ---- Win32 -----------------------------------------------------------------
 
@@ -5021,12 +5022,12 @@ const LOAD_EVERY: Duration = Duration::from_secs(10);
 
 /// LinkoArts: the parts of a pass, each one's longest since the last load line (ns), so the
 /// line says which part a long pass spent its time in.
-const PART_NAMES: [&str; 19] = [
+const PART_NAMES: [&str; 20] = [
     "own player", "world", "shots out", "street out", "street in", "spawns out", "spawns in", "sweep",
     "models", "players", "shots in", "fight", "names", "hud", "outfits", "shapes", "police out", "car state",
-    "perks",
+    "perks", "progress",
 ];
-static PART_WORST: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+static PART_WORST: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 
 /// LinkoArts: the time since `*last` goes to part `i`'s longest; `*last` moves on.
 fn part_done(i: usize, last: &mut Instant) {
@@ -5115,6 +5116,7 @@ unsafe extern "system" fn script_main() {
     let mut load = Load::new(Instant::now());
     let mut sync = world_sync::WorldSync::new(Instant::now());
     let mut perks = perks_act::PerksAct::new(Instant::now());
+    let mut progress = progress_act::ProgressAct::new(Instant::now());
     let mut last = Instant::now();
     loop {
         let now = Instant::now();
@@ -5137,6 +5139,7 @@ unsafe extern "system" fn script_main() {
                 &mut dresser,
                 &mut sync,
                 &mut perks,
+                &mut progress,
                 dt,
                 now,
             )
@@ -5167,6 +5170,7 @@ unsafe fn tick(
     dresser: &mut Dresser,
     sync: &mut world_sync::WorldSync,
     perks: &mut perks_act::PerksAct,
+    progress: &mut progress_act::ProgressAct,
     dt: f32,
     now: Instant,
 ) {
@@ -5266,6 +5270,9 @@ unsafe fn tick(
     // LinkoArts: what the Home menu sold (`crate::perks`): a car, a teleport.
     unsafe { perks.tick(hook, cfg, spawner, ped, now) };
     part_done(18, &mut part_at);
+    // LinkoArts: the progress kept on the server, and the player put back where they left.
+    unsafe { progress.tick(hook, shared, spawner, perks, ped, now) };
+    part_done(19, &mut part_at);
     // The world's peds and vehicles: ours out when we are the host, the host's
     // in when we are a client.
     unsafe { neighbourhood.publish(hook, shared, ped, cfg, now, &made) };

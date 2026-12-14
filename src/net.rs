@@ -654,9 +654,12 @@ fn relay(
     // And for the face (`crate::face`).
     let mut face_sent = 0u64;
     let mut next_face = Instant::now();
+    // LinkoArts: the progress kept on the server (`crate::progress`), every 30 s and on leaving.
+    let mut next_progress = Instant::now() + crate::progress::EVERY;
     loop {
         if shared.epoch() != epoch {
             (log)("multi: an order from F10; leaving this lobby for the one asked");
+            send_progress(ws, shared, log);
             return Err(CHANGED.to_string());
         }
         // LinkoArts: the file changed.  Only a setting the session was dialled
@@ -665,6 +668,7 @@ fn relay(
             version = live.version();
             let now = live.config();
             if dial_key(&now) != key {
+                send_progress(ws, shared, log);
                 (log)("multi: the lobby settings changed in settings.ini; dialling again with them");
                 return Err(CHANGED.to_string());
             }
@@ -736,6 +740,10 @@ fn relay(
         // LinkoArts: F10's welcome page: a purchase, or the look saved as the character.
         for ask in shared.take_account_asks() {
             send_account_ask(ws, shared, ask, log)?;
+        }
+        if now >= next_progress {
+            next_progress = now + crate::progress::EVERY;
+            send_progress(ws, shared, log);
         }
         // LinkoArts: F10's chat lines (`crate::chat`).
         for line in crate::chat::outgoing() {
@@ -1061,6 +1069,11 @@ fn handle(
 ) -> Result<bool, String> {
     let message = Message::parse(text)?;
     if let Some((code, why)) = message.error() {
+        // LinkoArts: the progress refused (`crate::progress`): only said in the log.
+        if message.payload.get("op").and_then(Value::as_str) == Some("progress") {
+            (log)(&format!("multi: the server did not keep the progress: {code} {why}"));
+            return Ok(false);
+        }
         // LinkoArts: a chat line refused (`crate::chat`): shown in the chat, the session goes on.
         if crate::chat::is_refusal(&message.payload) {
             crate::chat::refused(code, &message.payload);
@@ -1230,6 +1243,8 @@ fn handle(
         }
         "auth_ok" => {
             let restore = shared.update_with(|s| s.account.signed_in(&message.payload));
+            // LinkoArts: what the server kept of this player, put back once per entry (`crate::progress`).
+            crate::progress::received(&progress_entry(shared, &message.payload), message.payload.get("profile").unwrap_or(&Value::Null));
             if let Some(character) = restore.flatten() {
                 restore_character(shared, &character, log);
             }
@@ -1305,6 +1320,25 @@ fn handle(
     }
 }
 
+/// LinkoArts: which entry a sign-in is, for `crate::progress`: the server (its greeting and
+/// address) and the account.
+fn progress_entry(shared: &Shared, payload: &Value) -> String {
+    let account = payload.get("account").and_then(Value::as_i64).unwrap_or(0);
+    format!("{}|{account}", shared.status().account.key)
+}
+
+/// LinkoArts: this player's progress to the server, when signed in and the game has a fresh one.
+fn send_progress(ws: &mut Ws, shared: &Shared, log: &Log) {
+    if shared.status().account.signed.is_none() {
+        return;
+    }
+    if let Some(progress) = crate::progress::payload(Instant::now())
+        && ws.send_text(&proto::envelope("progress", progress)).is_err()
+    {
+        (log)("multi: the progress could not be sent");
+    }
+}
+
 /// LinkoArts: what ends a session for good until the player chooses again: the server sent
 /// this player away (`kicked`) or does not let them in (`banned`).
 fn sent_away(why: &str) -> bool {
@@ -1330,6 +1364,7 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
     };
     let Some(welcome) = welcome else {
         shared.update(|s| s.account.offline());
+        crate::progress::signed_out();
         return Ok(());
     };
     let key = account::welcome_key(&welcome, &cfg.nodes_url);
@@ -1344,6 +1379,7 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
     ));
     shared.update(|s| {
         s.account.sign_out();
+        crate::progress::signed_out();
         s.account.greet(welcome, &key);
     });
     if accounts == Accounts::Off {
@@ -1361,6 +1397,7 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
                 (log)(&format!("multi: signed in{}", if ok.payload.get("new").and_then(Value::as_bool) == Some(true) { " (a new account)" } else { "" }));
                 keep_tokens(live, kind, &ok.text("token"), &cfg.nodes_url);
                 let restore = shared.update_with(|s| s.account.signed_in(&ok.payload));
+                crate::progress::received(&progress_entry(shared, &ok.payload), ok.payload.get("profile").unwrap_or(&Value::Null));
                 if let Some(character) = restore.flatten() {
                     restore_character(shared, &character, log);
                 }
