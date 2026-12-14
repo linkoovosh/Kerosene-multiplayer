@@ -25,6 +25,8 @@ const MONEY_ITEM: u32 = 0x7C40_7083;
 /// The wallet and the bank (BuckMe) buckets (VISE's PATHSET_PLAYER_CURRENCY[_BANK]).
 const WALLET_BUCKET: u32 = 0x96F2_DE61;
 const BANK_BUCKET: u32 = 0x545A_A73A;
+/// LinkoArts: the stash's bucket (Kerosene's research/cash/NOTES.md).
+const STASH_BUCKET: u32 = 0xA176_8710;
 const QTY_OFF: u64 = 0x18;
 const DEF_OFF: u64 = 0x38;
 const DEF_HASH_OFF: u64 = 0x08;
@@ -274,12 +276,21 @@ impl Wallet {
     /// stack holds): the first stack up, or every stack down (each keeps 1) when the target is
     /// lower. What cannot go (the part in no stack, 1 a stack) stays; the bank reached is returned.
     pub(super) unsafe fn set_bank(&mut self, target: i64) -> Result<i64, &'static str> {
+        unsafe { self.set_bucket(BANK_BUCKET, target, "no_bank_item", |b| b.bank) }
+    }
+
+    /// LinkoArts: the stash made `target` (at most 1 a stack stays), as the bank is.
+    pub(super) unsafe fn set_stash(&mut self, target: i64) -> Result<i64, &'static str> {
+        unsafe { self.set_bucket(STASH_BUCKET, target, "no_stash_item", |b| b.stash) }
+    }
+
+    unsafe fn set_bucket(&mut self, bucket: u32, target: i64, none: &'static str, of: fn(&Balances) -> i64) -> Result<i64, &'static str> {
         let target = target.clamp(0, BANK_CAP);
-        let stacks = unsafe { self.stacks(BANK_BUCKET) }?;
+        let stacks = unsafe { self.stacks(bucket) }?;
         if stacks.is_empty() {
-            return Err("no_bank_item");
+            return Err(none);
         }
-        let now = unsafe { self.balances() }.ok_or("unsupported")?.bank;
+        let now = of(&unsafe { self.balances() }.ok_or("unsupported")?);
         let mut qty: Vec<i64> = stacks.iter().map(|s| s.1).collect();
         let delta = target - now;
         if delta >= 0 {
@@ -297,6 +308,6 @@ impl Wallet {
                 unsafe { self.write(item, qty[k]) }?;
             }
         }
-        Ok(unsafe { self.balances() }.map_or(target, |b| b.bank))
+        Ok(unsafe { self.balances() }.map_or(target, |b| of(&b)))
     }
 }

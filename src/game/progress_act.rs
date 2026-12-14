@@ -104,7 +104,10 @@ pub(super) struct ProgressAct {
     next_money: Instant,
     money_on: bool,
     wallet_said: bool,
-    /// LinkoArts: the game's bank that could not be emptied on an RP server, said once.
+    /// LinkoArts: the game's bank and stash held at their least (`crate::money::held_cut`): the
+    /// least reached, and a failure said once.
+    bank_floor: i64,
+    stash_floor: i64,
     bank_said: bool,
     /// The map being revealed: the next point, and when it started.
     reveal: Option<([f32; 2], Instant)>,
@@ -126,6 +129,8 @@ impl ProgressAct {
             next_money: now,
             money_on: false,
             wallet_said: false,
+            bank_floor: 0,
+            stash_floor: 0,
             bank_said: false,
             reveal: None,
             debug: story_debug::StoryDebug::default(),
@@ -509,6 +514,7 @@ impl ProgressAct {
             if self.money_on {
                 self.money_on = false;
                 crate::money::reset();
+                (self.bank_floor, self.stash_floor, self.bank_said) = (0, 0, false);
             }
             return;
         }
@@ -528,10 +534,27 @@ impl ProgressAct {
             return;
         }
         let Some(b) = (unsafe { self.wallet.balances() }) else { return };
-        // LinkoArts: on an RP server the game's bank is held at 0 (the server's is the account).
-        if let Some(zero) = crate::money::rp_bank_cut(crate::rp::is_rp(), b.bank) {
+        // LinkoArts: money of the game's the server does not see, held at its least: the stash on
+        // our servers, the bank too on an RP server (the server's is the account there).
+        if let Some(zero) = crate::money::held_cut(true, b.stash, self.stash_floor) {
+            match unsafe { self.wallet.set_stash(zero) } {
+                Ok(left) => {
+                    self.stash_floor = left;
+                    log_line(hook, &format!("money: the game's stash (${}) emptied (${left} left): on our servers money is the server's", b.stash));
+                }
+                Err(e) => {
+                    self.stash_floor = b.stash;
+                    log_line(hook, &format!("money: the game's stash (${}) not emptied ({e})", b.stash));
+                }
+            }
+            return;
+        }
+        if let Some(zero) = crate::money::held_cut(crate::rp::is_rp(), b.bank, self.bank_floor) {
             match unsafe { self.wallet.set_bank(zero) } {
-                Ok(_) => log_line(hook, &format!("money: the game's bank (${}) emptied: on an RP server the bank is the server's", b.bank)),
+                Ok(left) => {
+                    self.bank_floor = left;
+                    log_line(hook, &format!("money: the game's bank (${}) emptied (${left} left): on an RP server the bank is the server's", b.bank));
+                }
                 Err(e) if !self.bank_said => {
                     self.bank_said = true;
                     log_line(hook, &format!("money: the game's bank (${}) not emptied ({e})", b.bank));

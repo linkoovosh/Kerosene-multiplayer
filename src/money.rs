@@ -25,10 +25,11 @@ pub const IN_FLIGHT: Duration = Duration::from_secs(5);
 
 /// How `target` dollars are held in the game: (pocket cash, bank). The pocket is never 0 (the game
 /// drops an emptied cash item and it cannot be given back), so $0 is held as $1 in the pocket.
-/// LinkoArts: on an RP server the bank is the server's account; the game's own (bought offline,
-/// or a trainer's) would be spent in the game's shops unseen: it is held at 0. `Some(0)`: set it.
-pub fn rp_bank_cut(rp: bool, game_bank: i64) -> Option<i64> {
-    (rp && game_bank > 0).then_some(0)
+/// LinkoArts: money of the game's the server does not see is held at its least (the game keeps
+/// $1 a stack): the stash on our servers, and on an RP server the bank (the server's account
+/// there). `floor`: the least reached last time. `Some(0)`: set it now.
+pub fn held_cut(held: bool, game: i64, floor: i64) -> Option<i64> {
+    (held && game > floor.max(0)).then_some(0)
 }
 
 pub fn split(target: i64) -> (i64, i64) {
@@ -168,10 +169,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn on_an_rp_server_the_games_bank_is_held_at_zero() {
-        assert_eq!(rp_bank_cut(true, 5000), Some(0));
-        assert_eq!(rp_bank_cut(true, 0), None, "nothing to do");
-        assert_eq!(rp_bank_cut(false, 5000), None, "elsewhere the bank is the server's money too");
+    fn the_games_bank_and_stash_are_held_at_their_least() {
+        assert_eq!(held_cut(true, 5000, 0), Some(0));
+        assert_eq!(held_cut(true, 0, 0), None, "nothing to do");
+        assert_eq!(held_cut(true, 2, 2), None, "$1 a stack stays: not set again every second");
+        assert_eq!(held_cut(true, 2480, 2), Some(0), "grown since: emptied again");
+        assert_eq!(held_cut(false, 5000, 0), None, "not held (the bank off an RP server)");
     }
 
     #[test]
