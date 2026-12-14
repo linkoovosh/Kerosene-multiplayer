@@ -410,7 +410,7 @@ fn main() {
             }
             if home_spawn && joined_at.is_some_and(|at| at.elapsed() > Duration::from_secs(4)) {
                 home_spawn = false;
-                println!("probe: Home's «Точка появления»: {}", progress::ask_spawn());
+                println!("probe: Home's «Точка появления»: {:?}", progress::ask_spawn_home(Instant::now()));
             }
             if status.connected && let Some(local) = shared.local() {
                 let snapshot = progress::Progress {

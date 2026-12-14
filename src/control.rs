@@ -396,12 +396,14 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
             shared.ask_account(AccountAsk::SaveCharacter { id: id.to_string() });
         }
         Order::SpawnPoint => {
-            if !shared.status().connected {
+            let status = shared.status();
+            if !status.connected {
                 return Err("not_connected".into());
             }
-            if !crate::progress::ask_spawn() {
-                return Err("no_spawn".into());
+            if !status.in_world {
+                return Err("not_in_world".into());
             }
+            crate::progress::ask_spawn_home(std::time::Instant::now())?;
         }
         Order::Chat { ch, text } => {
             if !shared.status().connected {

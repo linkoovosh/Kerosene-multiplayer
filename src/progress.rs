@@ -166,6 +166,8 @@ struct State {
     want_spawn: bool,
     /// `spawn_point {}` to send (the fiber or Home's «Точка появления» asked).
     ask_spawn: bool,
+    /// When `spawn_point` was last asked (the server allows one each 30 s).
+    asked_at: Option<Instant>,
     /// The server's answer: where to land.
     spawn_to: Option<SpawnAt>,
     /// The fiber's latest snapshot and when it was made.
@@ -232,6 +234,9 @@ pub fn take_want_spawn() -> bool {
     state(|s| std::mem::take(&mut s.want_spawn))
 }
 
+/// How often the server lets a player go to the spawn point.
+pub const SPAWN_EVERY: Duration = Duration::from_secs(30);
+
 /// The fiber (a place not put back) or Home's «Точка появления»: ask the server for the spawn.
 /// `false` when this server has none.
 pub fn ask_spawn() -> bool {
@@ -240,8 +245,24 @@ pub fn ask_spawn() -> bool {
             return false;
         }
         s.ask_spawn = true;
+        s.asked_at = Some(Instant::now());
         true
     })
+}
+
+/// Home's «Точка появления» (F10's `command=spawn_point`): asked now, or why not, said at once
+/// in `command=`: `no_spawn` (none on this server), `rate_limited` (once each 30 s, as the
+/// server allows).
+pub fn ask_spawn_home(now: Instant) -> Result<(), &'static str> {
+    let soon = state(|s| s.asked_at.is_some_and(|at| now.saturating_duration_since(at) < SPAWN_EVERY));
+    if spawn().is_none() {
+        return Err("no_spawn");
+    }
+    if soon {
+        return Err("rate_limited");
+    }
+    ask_spawn();
+    Ok(())
 }
 
 /// The net thread: whether to send `spawn_point {}` now.
@@ -397,6 +418,9 @@ mod tests {
         assert_eq!(payload(now), None, "the spawn first");
         assert!(take_want_spawn() && !take_want_spawn());
         assert!(ask_spawn() && take_spawn_ask() && !take_spawn_ask());
+        assert_eq!(ask_spawn_home(Instant::now()), Err("rate_limited"), "asked a moment ago");
+        assert_eq!(ask_spawn_home(Instant::now() + SPAWN_EVERY), Ok(()));
+        assert!(take_spawn_ask());
         assert!(spawn_teleport(&json!([-2350.0, -5531.0, null])));
         assert_eq!(take_spawn_to(), Some(SpawnAt { x: -2350.0, y: -5531.0, z: None }));
         restored();
@@ -406,6 +430,7 @@ mod tests {
         assert!(!take_want_spawn(), "once per entry");
         set_spawn(Some(&Value::Null));
         assert!(!ask_spawn(), "no spawn on this server");
+        assert_eq!(ask_spawn_home(Instant::now() + SPAWN_EVERY * 2), Err("no_spawn"));
         received("S|3", &json!({ "position": [1.0, 2.0, 3.0] }));
         assert!(!server_says_back(), "an older server: the mod says it");
         assert!(take_restore().is_some());
