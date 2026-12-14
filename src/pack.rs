@@ -56,7 +56,12 @@ pub fn set_dir(dir: &Path) {
 
 /// The pack on disk, from its manifest.
 pub fn on_disk() -> Option<Pack> {
-    let file = state(|s| s.dir.clone())?.join("rp").join("pack.json");
+    read_manifest(&state(|s| s.dir.clone())?.join("rp").join("pack.json"))
+}
+
+/// A manifest as the launcher leaves it: the pack's own `pack.json`
+/// (`{"id", "version", "roots": [...], ...}`); only `id` and `version` are read.
+pub fn read_manifest(file: &Path) -> Option<Pack> {
     let text = std::fs::read_to_string(file).ok()?;
     let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
     Pack::parse(Some(&v))
@@ -102,8 +107,11 @@ pub fn hello() -> Option<Value> {
 
 /// `status.ini`'s `[account]`: `pack_id`, `pack_need`, `pack_have`, `pack_ok`.
 pub fn status_keys() -> Vec<(&'static str, String)> {
-    let need = state(|s| s.need.clone());
-    let have = on_disk();
+    keys(state(|s| s.need.clone()).as_ref(), on_disk().as_ref())
+}
+
+fn keys(need: Option<&Pack>, have: Option<&Pack>) -> Vec<(&'static str, String)> {
+    let (need, have) = (need.cloned(), have.cloned());
     let have_version = match (&need, &have) {
         (Some(n), Some(h)) if n.id == h.id => h.version,
         (None, Some(h)) => h.version,
@@ -129,35 +137,45 @@ pub fn reset() {
 mod tests {
     use super::*;
 
+    fn pack(id: &str, version: u64) -> Pack {
+        Pack { id: id.into(), version }
+    }
+
+    fn key(keys: &[(&'static str, String)], k: &str) -> String {
+        keys.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone()).unwrap()
+    }
+
     #[test]
     fn the_server_and_the_disk_are_compared() {
-        let dir = std::env::temp_dir().join(format!("pack-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(dir.join("rp"));
-        let _ = std::fs::remove_file(dir.join("rp").join("pack.json"));
-        set_dir(&dir);
-        reset();
-        let keys = |k: &str| status_keys().into_iter().find(|(n, _)| *n == k).map(|(_, v)| v).unwrap();
         // No pack on the server: fine, whatever is on disk.
-        wanted(None);
-        assert_eq!((keys("pack_id"), keys("pack_ok"), keys("pack_have")), (String::new(), "1".into(), "0".into()));
-        assert_eq!(hello(), None);
-        // The server wants v3; none on disk.
-        wanted(Some(&json!({ "id": "linkoarts-rp", "version": 3, "url": "https://x/rp-3.zip" })));
-        assert_eq!((keys("pack_need"), keys("pack_have"), keys("pack_ok")), ("3".into(), "0".into(), "0".into()));
-        // v2 on disk: still old.
-        std::fs::write(dir.join("rp").join("pack.json"), r#"{"id":"linkoarts-rp","version":2}"#).unwrap();
-        assert_eq!((keys("pack_have"), keys("pack_ok")), ("2".into(), "0".into()));
-        assert_eq!(hello(), Some(json!({ "id": "linkoarts-rp", "version": 2 })));
-        // v3 on disk: fine.
-        std::fs::write(dir.join("rp").join("pack.json"), "\u{feff}{\"id\":\"linkoarts-rp\",\"version\":3}").unwrap();
-        assert_eq!(keys("pack_ok"), "1");
-        // The pack taken away (`pack {}`).
-        wanted(Some(&json!({})));
-        assert_eq!((keys("pack_id"), keys("pack_ok")), (String::new(), "1".into()));
-        // Junk is no pack.
+        let k = keys(None, Some(&pack("linkoarts-rp", 2)));
+        assert_eq!((key(&k, "pack_id"), key(&k, "pack_have"), key(&k, "pack_ok")), (String::new(), "2".into(), "1".into()));
+        // The server wants v3: none, v2, another pack, v3, v4 on disk.
+        let need = pack("linkoarts-rp", 3);
+        let k = keys(Some(&need), None);
+        assert_eq!((key(&k, "pack_need"), key(&k, "pack_have"), key(&k, "pack_ok")), ("3".into(), "0".into(), "0".into()));
+        assert_eq!(key(&keys(Some(&need), Some(&pack("linkoarts-rp", 2))), "pack_ok"), "0");
+        assert_eq!(key(&keys(Some(&need), Some(&pack("other", 9))), "pack_have"), "0");
+        assert_eq!(key(&keys(Some(&need), Some(&pack("linkoarts-rp", 3))), "pack_ok"), "1");
+        assert_eq!(key(&keys(Some(&need), Some(&pack("linkoarts-rp", 4))), "pack_ok"), "1");
+        // `pack {}`, and junk, are no pack.
+        assert_eq!(Pack::parse(Some(&json!({}))), None);
         assert_eq!(Pack::parse(Some(&json!({ "id": "Bad Id", "version": 1 }))), None);
         assert_eq!(Pack::parse(Some(&json!({ "id": "ok", "version": 0 }))), None);
-        reset();
+        assert_eq!(Pack::parse(Some(&json!({ "id": "linkoarts-rp", "version": 3, "url": "https://x/rp-3.zip" }))), Some(need));
+    }
+
+    #[test]
+    fn the_launchers_manifest_is_read_with_its_other_fields() {
+        let dir = std::env::temp_dir().join(format!("pack-manifest-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("pack.json");
+        // As LinkoArts Launcher leaves it (rp-pack e8945c01): the pack's own pack.json, a BOM or not.
+        std::fs::write(&file, "\u{feff}{\"id\":\"linkoarts-rp\",\"version\":4,\"roots\":[\"mods/Multi/rp\",\"runner/plugins\"],\"title\":\"РП-0\"}").unwrap();
+        assert_eq!(read_manifest(&file), Some(pack("linkoarts-rp", 4)));
+        std::fs::write(&file, "not json").unwrap();
+        assert_eq!(read_manifest(&file), None);
+        assert_eq!(read_manifest(&dir.join("missing.json")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
