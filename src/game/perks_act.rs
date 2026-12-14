@@ -139,11 +139,21 @@ impl PerksAct {
     /// LinkoArts: the player back where they left (`crate::progress`): the exact spot, held there
     /// until its collision has loaded and watched for a fall through, as a teleport to a place is;
     /// facing `heading` (radians). `false` while something else is under way.
-    pub(super) unsafe fn restore_place(&mut self, hook: &Hook, ped: Entity, p: [f32; 3], heading: Option<f32>, now: Instant) -> bool {
+    /// `exact`: the spot itself (a place the player stood on); else the ground under `p`'s x, y
+    /// (the spawn), found as a teleport to a place finds it.
+    pub(super) unsafe fn restore_place(
+        &mut self,
+        hook: &Hook,
+        ped: Entity,
+        p: [f32; 3],
+        exact: bool,
+        heading: Option<f32>,
+        now: Instant,
+    ) -> bool {
         if self.job.is_some() {
             return false;
         }
-        let work = Work::Move(unsafe { begin_move(hook, ped, p, true, heading, now) });
+        let work = Work::Move(unsafe { begin_move(hook, ped, p, exact, heading, now) });
         self.job = Some(Job { grant: None, since: now, work });
         self.restored = None;
         true

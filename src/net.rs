@@ -742,6 +742,10 @@ fn relay(
         for ask in shared.take_account_asks() {
             send_account_ask(ws, shared, ask, log)?;
         }
+        if crate::progress::take_spawn_ask() {
+            (log)("multi: asking the server for its spawn point");
+            ws.send_text(&proto::envelope("spawn_point", json!({})))?;
+        }
         if now >= next_progress {
             next_progress = now + crate::progress::EVERY;
             send_progress(ws, shared, log, !progress_said);
@@ -1071,6 +1075,13 @@ fn handle(
 ) -> Result<bool, String> {
     let message = Message::parse(text)?;
     if let Some((code, why)) = message.error() {
+        // LinkoArts: the spawn point refused (too soon, none here): shown as a notice.
+        if message.payload.get("op").and_then(Value::as_str) == Some("spawn_point") {
+            (log)(&format!("multi: no spawn point now: {code}"));
+            let text = message.payload.get("message").and_then(Value::as_str).unwrap_or(why).to_string();
+            crate::chat::local("warn", "Точка появления", &text);
+            return Ok(false);
+        }
         // LinkoArts: the progress refused (`crate::progress`): only said in the log.
         if message.payload.get("op").and_then(Value::as_str) == Some("progress") {
             (log)(&format!("multi: the server did not keep the progress: {code} {why}"));
@@ -1236,6 +1247,7 @@ fn handle(
         // LinkoArts: the server's side of the account (`crate::account`).
         "welcome" => {
             let welcome = Welcome::parse(&message.payload);
+            crate::progress::set_spawn(message.payload.get("spawn"));
             (log)(&format!("multi: the server greets: {}", welcome.server));
             shared.update(|s| {
                 let key = s.account.key.clone();
@@ -1254,6 +1266,16 @@ fn handle(
         }
         // LinkoArts: an admin's `tp`.
         "teleport" => {
+            // LinkoArts: to the spawn (`spawn_point`'s answer, or z unknown): the game finds the
+            // ground there and a spot not in a wall or a car (`crate::progress`).
+            let spawn = message.payload.get("spawn").and_then(Value::as_bool) == Some(true)
+                || message.payload.get("p").and_then(|p| p.get(2)).is_some_and(Value::is_null);
+            if spawn {
+                if crate::progress::spawn_teleport(message.payload.get("p").unwrap_or(&Value::Null)) {
+                    (log)("multi: the server sends this player to its spawn point");
+                }
+                return Ok(false);
+            }
             if let Some(p) = message.payload.get("p").and_then(|p| serde_json::from_value::<[f32; 3]>(p.clone()).ok())
                 && p.iter().all(|v| v.is_finite())
             {
@@ -1393,6 +1415,8 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
         s.account.greet(welcome, &key);
     });
     if accounts == Accounts::Off {
+        // LinkoArts: no account here: the spawn, once (`crate::progress`).
+        crate::progress::guest(&key);
         return Ok(());
     }
     // The file as it is now: the launcher may have written a new token since the dial.
@@ -1442,6 +1466,7 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
     if accounts == Accounts::Required {
         return Err(format!("auth_required: no sign-in ({code})"));
     }
+    crate::progress::guest(&key);
     Ok(())
 }
 
@@ -1453,6 +1478,8 @@ fn wait_welcome(ws: &mut Ws, within: Duration) -> Result<Option<Welcome>, String
             Some(Event::Text(text)) => {
                 let message = Message::parse(&text)?;
                 if message.op == "welcome" {
+                    // LinkoArts: where a player with no place appears (`crate::progress`).
+                    crate::progress::set_spawn(message.payload.get("spawn"));
                     return Ok(Some(Welcome::parse(&message.payload)));
                 }
                 if let Some((code, why)) = message.error() {

@@ -441,6 +441,8 @@ mod tests {
         assert_eq!(perks.vehicle("dodo").map(|v| v.kind), Some(Kind::Plane));
         assert!(perks.vehicle("lazer").is_none(), "an armed model is commented out");
         assert!(perks.vehicle("trailersmoker").is_none());
+        assert!(perks.place("jason_house").is_none(), "the spawn is free, not a place sold");
+        assert!(DEFAULT.contains("[spawn]") && DEFAULT.contains("jason_house = Дом Джейсона | -2351.5, -5530.0"));
         let airport = perks.place("airport").expect("airport");
         assert_eq!(airport.p[2], 0.0);
         assert!(perks.sells(SPAWN_CAR, "banshee") && !perks.sells(SPAWN_AIR, "banshee"));

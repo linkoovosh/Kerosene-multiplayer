@@ -97,6 +97,11 @@ fn main() {
     // kept is printed and taken as put back; snapshots of the bot go out), and leaves the lobby 3 s
     // before the end, so the last one goes out on leaving (`--progress`).
     let mut keep_progress = false;
+    let mut home_spawn = false;
+    // LinkoArts: purchases of the Home menu, in turn once signed in (`--buy ITEM[:ARG]`, again
+    // for more), checked as F10's order is; the probe stands in for the game: each grant is taken
+    // once and said done. Lines: `probe: buy ok item=… arg=… grant=…`, `probe: buy error <code>`.
+    let mut buys: Vec<(String, String)> = Vec::new();
     let mut say: Option<String> = None;
     let mut near = false;
     let mut i = 0;
@@ -151,6 +156,13 @@ fn main() {
             "--park" => park = true,
             "--say" => say = Some(value()),
             "--progress" => keep_progress = true,
+            // Home's «Точка появления», asked once 4 s after joining (with --progress).
+            "--spawn-point" => home_spawn = true,
+            "--buy" => {
+                let v = value();
+                let (item, arg) = v.split_once(':').unwrap_or((v.as_str(), ""));
+                buys.push((item.to_string(), arg.to_string()));
+            }
             "--near" => near = true,
             other => {
                 eprintln!("unknown argument {other}");
@@ -323,13 +335,82 @@ fn main() {
     let mut chat_last = String::new();
     let mut said: Vec<Instant> = Vec::new();
     let mut left_lobby = false;
+    let mut joined_at: Option<Instant> = None;
+    let mut next_buy = Instant::now();
+    let mut grants_seen: Vec<String> = Vec::new();
+    let mut tried_no_mark = false;
+    let mut buy_answer = String::new();
+    let buying = !buys.is_empty();
     while Instant::now() < deadline {
         let status = shared.status();
+        if buying {
+            use kerosene_multi::perks;
+            // The game's half: in the world; the map's mark as the next purchase needs it.
+            let mark = buys.first().is_some_and(|(item, _)| item == perks::TELEPORT_WAYPOINT) && tried_no_mark;
+            perks::set_world(true, mark.then_some([10.0, 20.0, 0.0]));
+            while let Some(grant) = perks::take() {
+                let again = grants_seen.contains(&grant.grant);
+                println!(
+                    "probe: buy ok item={} arg={} grant={} act={:?}{}",
+                    grant.item,
+                    grant.arg,
+                    grant.grant,
+                    grant.act,
+                    if again { " (AGAIN!)" } else { "" }
+                );
+                grants_seen.push(grant.grant.clone());
+                perks::finished(&grant, Ok(()));
+            }
+            // The server's refusals of a purchase (`<id>:buy:error:<code>`).
+            if status.account.answer != buy_answer {
+                buy_answer = status.account.answer.clone();
+                if let Some(code) = buy_answer.split(":buy:error:").nth(1) {
+                    println!("probe: buy error {code}");
+                }
+            }
+            if status.connected
+                && status.account.signed.is_some()
+                && Instant::now() >= next_buy
+                && !status.account.waiting.iter().any(|(_, op)| op == "buy")
+                && let Some((item, arg)) = buys.first().cloned()
+            {
+                if item == perks::TELEPORT_WAYPOINT && !tried_no_mark {
+                    // First without a mark: refused here, nothing paid; then with one.
+                    tried_no_mark = true;
+                    perks::set_world(true, None);
+                } else {
+                    buys.remove(0);
+                }
+                match kerosene_multi::shop::check_buy(&status.account, true, &item, &arg) {
+                    Ok(()) => {
+                        let id = format!("{}", 100 + grants_seen.len() + buys.len());
+                        shared.ask_account(kerosene_multi::share::AccountAsk::Buy { id, item, arg, save: false });
+                    }
+                    Err(code) => println!("probe: buy error {code}"),
+                }
+                next_buy = Instant::now() + Duration::from_millis(3500);
+            }
+        }
         if keep_progress {
             use kerosene_multi::progress;
             if let Some(kept) = progress::take_restore() {
                 println!("probe: progress put back: {}", kept.value());
                 progress::restored();
+            }
+            if progress::take_want_spawn() {
+                println!("probe: nothing kept: asking for the spawn point ({:?})", progress::spawn().map(|s| s.name));
+                progress::ask_spawn();
+            }
+            if let Some(at) = progress::take_spawn_to() {
+                println!("probe: spawn teleport x={:.1} y={:.1} z={:?}", at.x, at.y, at.z);
+                progress::restored();
+            }
+            if status.connected && joined_at.is_none() {
+                joined_at = Some(Instant::now());
+            }
+            if home_spawn && joined_at.is_some_and(|at| at.elapsed() > Duration::from_secs(4)) {
+                home_spawn = false;
+                println!("probe: Home's «Точка появления»: {}", progress::ask_spawn());
             }
             if status.connected && let Some(local) = shared.local() {
                 let snapshot = progress::Progress {

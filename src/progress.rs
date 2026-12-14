@@ -10,6 +10,12 @@
 //!   is in the world, the fiber puts it back ([`take_restore`]): the place with ground under the
 //!   feet, the heading, health, armour, the weapons with their ammo, and a notice.
 //!
+//! * The spawn (the owner's decision: Jason's house, within 5 m): the server's `welcome.spawn
+//!   {pos: [x, y, z|null], radius, name}`. A first entry with nothing kept, an entry without an
+//!   account, a place that could not be put back, and Home's free «Точка появления» ask the server
+//!   `spawn_point {}`; it answers `teleport {p, spawn: true}` (a point within the radius, the jump
+//!   allowed), and the fiber lands the player there on the ground, not in a wall or a car.
+//!
 //! No natives here: the wire format, the checks and the state the fiber and the net thread share.
 
 use std::collections::HashSet;
@@ -116,8 +122,52 @@ impl Progress {
     }
 }
 
+/// The server's spawn (`welcome.spawn`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Spawn {
+    pub center: [f32; 2],
+    /// `None`: the ground is found there.
+    pub z: Option<f32>,
+    pub radius: f32,
+    pub name: String,
+}
+
+impl Spawn {
+    /// `welcome.spawn`; `None` when there is none (null, a host's own server, junk).
+    pub fn parse(v: Option<&Value>) -> Option<Spawn> {
+        let v = v?;
+        let pos = v.get("pos")?.as_array()?;
+        let x = pos.first()?.as_f64()? as f32;
+        let y = pos.get(1)?.as_f64()? as f32;
+        let z = pos.get(2).and_then(Value::as_f64).map(|z| z as f32).filter(|z| z.is_finite() && *z > LOWEST);
+        if !x.is_finite() || !y.is_finite() || x.abs() > 100_000.0 || y.abs() > 100_000.0 {
+            return None;
+        }
+        let radius = v.get("radius").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 50.0) as f32;
+        let name = v.get("name").and_then(Value::as_str).unwrap_or_default().chars().take(60).collect();
+        Some(Spawn { center: [x, y], z, radius, name })
+    }
+}
+
+/// Where the server sends the player (`teleport {p, spawn: true}`): z `None` is found there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpawnAt {
+    pub x: f32,
+    pub y: f32,
+    pub z: Option<f32>,
+}
+
 #[derive(Default)]
 struct State {
+    /// The server's spawn, from its greeting.
+    spawn: Option<Spawn>,
+    /// This entry goes to the spawn once the player is in the world (nothing kept, no account,
+    /// the place not put back).
+    want_spawn: bool,
+    /// `spawn_point {}` to send (the fiber or Home's «Точка появления» asked).
+    ask_spawn: bool,
+    /// The server's answer: where to land.
+    spawn_to: Option<SpawnAt>,
     /// The fiber's latest snapshot and when it was made.
     snapshot: Option<(Progress, Instant)>,
     /// What the server kept, waiting for the fiber to put it back.
@@ -148,10 +198,73 @@ pub fn received(entry: &str, profile: &Value) {
         s.restored.insert(entry.to_string());
         s.restore = Progress::from_profile(profile);
         s.server_says = profile.get("progress").is_some_and(Value::is_object);
-        // Nothing kept: what the player has now is the progress from the start.
-        s.settled = s.restore.is_none();
+        // Nothing kept: to the spawn, when the server has one; snapshots after it.
+        s.want_spawn = s.restore.is_none() && s.spawn.is_some();
+        s.settled = s.restore.is_none() && !s.want_spawn;
         s.snapshot = None;
     });
+}
+
+/// The server's greeting: its spawn (`welcome.spawn`).
+pub fn set_spawn(v: Option<&Value>) {
+    let spawn = Spawn::parse(v);
+    state(|s| s.spawn = spawn);
+}
+
+pub fn spawn() -> Option<Spawn> {
+    state(|s| s.spawn.clone())
+}
+
+/// An entry without an account (none on this server, or no sign-in): to the spawn, once.
+pub fn guest(entry: &str) {
+    state(|s| {
+        let entry = format!("{entry}|guest");
+        if s.restored.contains(&entry) || s.spawn.is_none() {
+            return;
+        }
+        s.restored.insert(entry);
+        s.want_spawn = true;
+    });
+}
+
+/// The fiber: this entry is to go to the spawn now (once).
+pub fn take_want_spawn() -> bool {
+    state(|s| std::mem::take(&mut s.want_spawn))
+}
+
+/// The fiber (a place not put back) or Home's «Точка появления»: ask the server for the spawn.
+/// `false` when this server has none.
+pub fn ask_spawn() -> bool {
+    state(|s| {
+        if s.spawn.is_none() {
+            return false;
+        }
+        s.ask_spawn = true;
+        true
+    })
+}
+
+/// The net thread: whether to send `spawn_point {}` now.
+pub fn take_spawn_ask() -> bool {
+    state(|s| std::mem::take(&mut s.ask_spawn))
+}
+
+/// The net thread: the server's `teleport {p: [x, y, z|null], spawn: true}`.
+pub fn spawn_teleport(p: &Value) -> bool {
+    let Some(a) = p.as_array() else { return false };
+    let (Some(x), Some(y)) = (a.first().and_then(Value::as_f64), a.get(1).and_then(Value::as_f64)) else { return false };
+    let (x, y) = (x as f32, y as f32);
+    if !x.is_finite() || !y.is_finite() {
+        return false;
+    }
+    let z = a.get(2).and_then(Value::as_f64).map(|z| z as f32).filter(|z| z.is_finite() && *z > LOWEST);
+    state(|s| s.spawn_to = Some(SpawnAt { x, y, z }));
+    true
+}
+
+/// The fiber: where the server sends the player, once.
+pub fn take_spawn_to() -> Option<SpawnAt> {
+    state(|s| s.spawn_to.take())
 }
 
 /// The fiber: what to put back now, once.
@@ -203,6 +316,8 @@ pub fn signed_out() {
         s.restore = None;
         s.snapshot = None;
         s.settled = false;
+        s.want_spawn = false;
+        s.spawn_to = None;
     });
 }
 
@@ -274,6 +389,23 @@ mod tests {
         assert!(!restore_waiting());
         set_snapshot(kept(), now);
         assert!(payload(now).is_some());
+        // A server with a spawn: nothing kept goes there, and snapshots wait for it.
+        set_spawn(Some(&json!({ "pos": [-2351.5, -5530.0, null], "radius": 5, "name": "Дом Джейсона" })));
+        assert_eq!(spawn().map(|s| (s.center, s.z, s.radius)), Some(([-2351.5, -5530.0], None, 5.0)));
+        received("S|4", &json!({ "progress": null }));
+        set_snapshot(kept(), now);
+        assert_eq!(payload(now), None, "the spawn first");
+        assert!(take_want_spawn() && !take_want_spawn());
+        assert!(ask_spawn() && take_spawn_ask() && !take_spawn_ask());
+        assert!(spawn_teleport(&json!([-2350.0, -5531.0, null])));
+        assert_eq!(take_spawn_to(), Some(SpawnAt { x: -2350.0, y: -5531.0, z: None }));
+        restored();
+        guest("S");
+        assert!(take_want_spawn(), "a guest goes to the spawn");
+        guest("S");
+        assert!(!take_want_spawn(), "once per entry");
+        set_spawn(Some(&Value::Null));
+        assert!(!ask_spawn(), "no spawn on this server");
         received("S|3", &json!({ "position": [1.0, 2.0, 3.0] }));
         assert!(!server_says_back(), "an older server: the mod says it");
         assert!(take_restore().is_some());

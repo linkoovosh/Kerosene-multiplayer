@@ -63,6 +63,8 @@ pub enum Order {
     SaveCharacter,
     /// LinkoArts: sign in again with what `settings.ini` has now (a new `mur_token`).
     Login,
+    /// LinkoArts: Home's free «Точка появления»: the server's spawn (`crate::progress`).
+    SpawnPoint,
     /// LinkoArts: a line of the lobby chat (`crate::chat`): `ch` all or near, `text` as typed.
     Chat { ch: String, text: String },
 }
@@ -203,6 +205,7 @@ pub fn parse(text: &str) -> Option<Request> {
         "editor_cancel" => Ok(Order::EditorCancel),
         "editor_close" => Ok(Order::EditorClose),
         "login" => Ok(Order::Login),
+        "spawn_point" => Ok(Order::SpawnPoint),
         "chat" => crate::chat::payload(&ch, &said).map(|_| Order::Chat { ch, text: said }),
         "" => Err("no command".to_string()),
         _ => Err("unknown command".to_string()),
@@ -391,6 +394,14 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
                 return Err("busy".into());
             }
             shared.ask_account(AccountAsk::SaveCharacter { id: id.to_string() });
+        }
+        Order::SpawnPoint => {
+            if !shared.status().connected {
+                return Err("not_connected".into());
+            }
+            if !crate::progress::ask_spawn() {
+                return Err("no_spawn".into());
+            }
         }
         Order::Chat { ch, text } => {
             if !shared.status().connected {
@@ -605,6 +616,7 @@ mod tests {
         assert_eq!(order("id=1\ncommand=buy\nitem=a b\n"), Err("bad item".into()));
         assert_eq!(order("id=1\ncommand=character_save\n"), Ok(Order::SaveCharacter));
         assert_eq!(order("id=1\ncommand=login\n"), Ok(Order::Login));
+        assert_eq!(order("id=1\ncommand=spawn_point\n"), Ok(Order::SpawnPoint));
         assert_eq!(
             order("id=1\ncommand=chat\nch=near\ntext=привет ;) всем\n"),
             Ok(Order::Chat { ch: "near".into(), text: "привет ;) всем".into() })

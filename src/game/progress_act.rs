@@ -14,7 +14,7 @@
 //! checked in game 2026-12-10). Nothing here has been watched in game yet.
 
 use super::*;
-use crate::progress::{self, Progress, Weapon};
+use crate::progress::{self, Progress, SpawnAt, Weapon};
 
 mod nid {
     /// (ped, weapon, 0, FALSE): Kerosene's `weapons.cpp`.
@@ -38,6 +38,10 @@ mod nid {
 const ARMOUR_VITAL: u64 = 1;
 /// Kerosene's weapon list: `0xHASH|name`.
 const WEAPON_LIST: &str = include_str!("weapons.txt");
+/// How long the server's answer to `spawn_point` is waited for.
+const SPAWN_WAIT: Duration = Duration::from_secs(10);
+/// Random spots tried around the spawn before its centre.
+const SPAWN_TRIES: usize = 8;
 /// How often a snapshot is made.
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(5);
 /// Weapons looked for in one pass.
@@ -53,6 +57,10 @@ fn weapon_hashes() -> Vec<u32> {
 enum Restore {
     /// Waiting for the place (`perks_act`).
     Place(Progress),
+    /// `spawn_point {}` asked; the server's `teleport` is waited for this long at most.
+    AskedSpawn { since: Instant },
+    /// On the way to the spawn (`perks_act`, the ground found there).
+    SpawnTravel(SpawnAt),
     /// Health, armour, then the weapons one a pass.
     Rest { p: Progress, next: usize },
 }
@@ -176,17 +184,32 @@ impl ProgressAct {
     ) {
         match self.restore.take() {
             None => {
-                if !progress::restore_waiting() {
-                    return;
-                }
                 let status = shared.status();
                 if !status.in_world || status.account.preview.active || perks.busy() || unsafe { dead_or_dying(hook, ped) } {
+                    return;
+                }
+                // The server sends the player to its spawn (an answer to `spawn_point`).
+                if let Some(at) = progress::take_spawn_to() {
+                    unsafe { self.go_to_spawn(hook, perks, ped, at, now) };
+                    return;
+                }
+                // Nothing kept, or no account: to the spawn, asked of the server (it allows the jump).
+                if progress::take_want_spawn() {
+                    if progress::ask_spawn() {
+                        log_line(hook, "progress: nothing kept here: to the spawn point");
+                        self.restore = Some(Restore::AskedSpawn { since: now });
+                    } else {
+                        progress::restored();
+                    }
+                    return;
+                }
+                if !progress::restore_waiting() {
                     return;
                 }
                 let Some(p) = progress::take_restore() else { return };
                 log_line(hook, "progress: putting the player back where they left");
                 match p.pos {
-                    Some(at) if unsafe { perks.restore_place(hook, ped, at, p.heading, now) } => {
+                    Some(at) if unsafe { perks.restore_place(hook, ped, at, true, p.heading, now) } => {
                         self.restore = Some(Restore::Place(p));
                     }
                     _ => self.restore = Some(Restore::Rest { p, next: 0 }),
@@ -196,9 +219,36 @@ impl ProgressAct {
                 None => self.restore = Some(Restore::Place(p)),
                 Some(outcome) => {
                     if let Err(why) = outcome {
-                        log_line(hook, &format!("progress: the place was not put back ({why})"));
+                        // A bad place: the spawn instead (the rest still comes back).
+                        log_line(hook, &format!("progress: the place was not put back ({why}): to the spawn point"));
+                        progress::ask_spawn();
                     }
                     self.restore = Some(Restore::Rest { p, next: 0 });
+                }
+            },
+            Some(Restore::AskedSpawn { since }) => match progress::take_spawn_to() {
+                Some(at) => unsafe { self.go_to_spawn(hook, perks, ped, at, now) },
+                None if now.duration_since(since) > SPAWN_WAIT => {
+                    log_line(hook, "progress: the server sent no spawn point");
+                    progress::restored();
+                }
+                None => self.restore = Some(Restore::AskedSpawn { since }),
+            },
+            Some(Restore::SpawnTravel(at)) => match perks.take_restored() {
+                None => self.restore = Some(Restore::SpawnTravel(at)),
+                Some(outcome) => {
+                    if let Err(why) = outcome {
+                        log_line(hook, &format!("progress: no ground found at the spawn point ({why})"));
+                    } else {
+                        let (spot, h, how) = unsafe { spawn_spot(hook, ped, at, progress::spawn()) };
+                        unsafe {
+                            place(hook, ped, spot);
+                            let [a, b] = ped.cells();
+                            call(hook, id::SET_ENTITY_HEADING, &[a, b, u64::from(h.to_bits())]);
+                        }
+                        log_line(hook, &format!("progress: at the spawn point ({how})"));
+                    }
+                    progress::restored();
                 }
             },
             Some(Restore::Rest { p, next }) => {
@@ -237,6 +287,95 @@ impl ProgressAct {
             }
         }
     }
+}
+
+impl ProgressAct {
+    /// To where the server sent the player: the ground found there first (`perks_act`), then a
+    /// spot near it that is clear ([`spawn_spot`]).
+    unsafe fn go_to_spawn(&mut self, hook: &Hook, perks: &mut perks_act::PerksAct, ped: Entity, at: SpawnAt, now: Instant) {
+        let p = [at.x, at.y, at.z.unwrap_or(0.0)];
+        if unsafe { perks.restore_place(hook, ped, p, false, None, now) } {
+            self.restore = Some(Restore::SpawnTravel(at));
+        } else {
+            progress::restored();
+        }
+    }
+}
+
+/// A small random number generator (xorshift), seeded from the clock: where around the spawn.
+struct Dice(u64);
+
+impl Dice {
+    fn new() -> Dice {
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        Dice(seed | 1)
+    }
+
+    /// 0..1.
+    fn next(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+/// The lowest surface under `(x, y)` from the topmost down (a roof, a canopy, then the ground
+/// under them), at most 15 m below the topmost.
+unsafe fn lowest_surface(hook: &Hook, x: f32, y: f32) -> Option<f32> {
+    let top = unsafe { ground_from(hook, [x, y, 0.0], SKY) }?;
+    let mut g = top;
+    for _ in 0..4 {
+        match unsafe { ground_from(hook, [x, y, 0.0], g - 0.6) } {
+            Some(n) if n < g - 1.5 && n > top - 15.0 => g = n,
+            _ => break,
+        }
+    }
+    Some(g)
+}
+
+/// Whether a player can stand at `(x, y)` on `z`: nothing at the chest 0.5 m around (a wall, a
+/// car, a fence), nothing over the head; `sky`: nothing over it at all (outdoors).
+unsafe fn standable(hook: &Hook, ped: Entity, x: f32, y: f32, z: f32, sky: bool) -> bool {
+    let chest = z + 1.0;
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        let to = [x + 0.5 * a.cos(), y + 0.5 * a.sin(), chest];
+        if unsafe { probe(hook, [x, y, chest], to, ped) }.is_some() {
+            return false;
+        }
+    }
+    let over = if sky { 25.0 } else { 2.0 };
+    unsafe { probe(hook, [x, y, z + 0.3], [x, y, z + over], ped) }.is_none()
+}
+
+/// Where at the spawn the player stands, its heading (away from the spawn's centre, the house)
+/// and how it was chosen: the point the server gave, else random points within the spawn's
+/// radius (outdoors first), else the centre.
+unsafe fn spawn_spot(hook: &Hook, ped: Entity, at: SpawnAt, spawn: Option<progress::Spawn>) -> ([f32; 3], f32, &'static str) {
+    let (centre, radius) = spawn.as_ref().map_or(([at.x, at.y], 2.0), |s| (s.center, s.radius.max(1.0)));
+    let mut dice = Dice::new();
+    let mut points = vec![(at.x, at.y)];
+    for _ in 0..SPAWN_TRIES {
+        let (a, r) = (dice.next() * std::f32::consts::TAU, radius * dice.next().sqrt());
+        points.push((centre[0] + r * a.cos(), centre[1] + r * a.sin()));
+    }
+    let facing = |x: f32, y: f32| {
+        let (dx, dy) = (x - centre[0], y - centre[1]);
+        if dx * dx + dy * dy < 0.25 { None } else { Some((-dx).atan2(dy)) }
+    };
+    let here = unsafe { heading(hook, ped) };
+    for (sky, how) in [(true, "outdoors"), (false, "under a roof")] {
+        for (i, &(x, y)) in points.iter().enumerate() {
+            let Some(z) = (unsafe { lowest_surface(hook, x, y) }) else { continue };
+            if unsafe { standable(hook, ped, x, y, z, sky) } {
+                let how = if i == 0 { if sky { "the server's point" } else { "the server's point, under a roof" } } else { how };
+                return ([x, y, z + 1.0], facing(x, y).unwrap_or(here), how);
+            }
+        }
+    }
+    let z = unsafe { lowest_surface(hook, centre[0], centre[1]) }.or(at.z).unwrap_or_else(|| unsafe { coords(hook, ped) }[2] - 1.0);
+    ([centre[0], centre[1], z + 1.0], here, "the centre: no clear spot found")
 }
 
 /// The armour: vital 1, while the ped has a max for it.
@@ -284,6 +423,14 @@ unsafe fn give_weapon(hook: &Hook, spawner: &mut create::Spawner, ped: Entity, w
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dice_stay_in_zero_to_one_and_vary() {
+        let mut dice = Dice::new();
+        let rolls: Vec<f32> = (0..1000).map(|_| dice.next()).collect();
+        assert!(rolls.iter().all(|r| (0.0..1.0).contains(r)));
+        assert!(rolls.iter().any(|r| *r < 0.1) && rolls.iter().any(|r| *r > 0.9));
+    }
 
     #[test]
     fn kerosenes_weapon_list_reads_whole() {

@@ -128,6 +128,12 @@ for pid, loc, name in PLACES:
     x, y, z = places[loc]
     name = name or ru[('location', loc)]
     lines.append(f'{pid} = {name} | {x:.1f}, {y:.1f}, {z:.1f}, 0')
+# The spawn (the owner's decision of 14.12): Jason's house, within 5 m. Free, not sold: Home's
+# «Точка появления» sends command=spawn_point, the server answers with a point (welcome.spawn).
+x, y, z = places['L266']
+lines += ['', '[spawn]        ; точка появления: бесплатно (command=spawn_point), не продаётся',
+          '; <id> = <название> | x, y, z (0: земля ищется), курс, радиус в метрах',
+          f"jason_house = {ru[('location', 'L266')]} | {x:.1f}, {y:.1f}, {z:.1f}, 0, 5"]
 open(out, 'w', encoding='utf-8', newline='\r\n').write('\n'.join(lines) + '\n')
 count = lambda groups: sum(1 for g in groups.values() for m, _ in g if m not in ARMED)
 print(f'{count(cars)} car, {count(air)} air, {len(PLACES)} places ({len(ARMED)} armed written commented out)')
