@@ -253,6 +253,15 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
     let mut backoff = 2u64;
     let mut was_on = false;
     loop {
+        // LinkoArts: a newer copy of the mod took over (`crate::unload`). This copy's session
+        // ended (its epoch moved: the progress was sent as on any leaving); it lets go of the
+        // connection, and the newer copy dials.
+        if crate::unload::retired() {
+            shared.update(|s| s.connected = false);
+            crate::unload::let_go();
+            (log)("multi: a newer copy of the mod took over (hot reload); this one left the lobby");
+            crate::unload::park();
+        }
         for command in shared.take_commands() {
             want.apply(command, &shared, &live, &log);
         }
@@ -1000,6 +1009,10 @@ fn as_room(lobby: Lobby) -> Room {
 fn listing(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
     loop {
         std::thread::sleep(Duration::from_millis(100));
+        // LinkoArts: the thread whose wake-up hit the unmapped image (`crate::unload`).
+        if crate::unload::retired() {
+            crate::unload::park();
+        }
         if let Some(at) = shared.rooms().at
             && at.elapsed() < LIST_GAP
         {

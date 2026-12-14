@@ -33,6 +33,7 @@ type Menu = u32;
 type Item = u32;
 
 const OK: i32 = 0;
+const ERROR: i32 = 1;
 const BAD_ARG: i32 = 2;
 const UNSUPPORTED_ABI: i32 = 5;
 
@@ -327,6 +328,11 @@ pub extern "C" fn kerosene_addon_info(out: *mut InfoV1) -> i32 {
     if out.is_null() {
         return BAD_ARG;
     }
+    // LinkoArts: a copy a hot reload replaced (`crate::unload`) is no addon any more, or
+    // Kerosene, which takes the first module with this id, would take it for the new one.
+    if crate::unload::retired() {
+        return ERROR;
+    }
     let info = InfoV1 {
         size: size_of::<InfoV1>() as u32,
         abi_major: 1,
@@ -348,6 +354,9 @@ pub extern "C" fn kerosene_addon_init(table: *const ApiV1) -> i32 {
     let api = unsafe { &*table };
     if api.abi_major != 1 {
         return UNSUPPORTED_ABI;
+    }
+    if crate::unload::retired() {
+        return ERROR;
     }
     API.store(table as *mut ApiV1, Ordering::SeqCst);
     // LinkoArts: no page, no rows, no tick: the menu is F10's
