@@ -172,6 +172,8 @@ impl Live {
         // LinkoArts: a LinkoArts server's greeting, the sign-in and the shop, last, in sections
         // of their own (an F10 that does not know them reads past them).
         text.push_str(&crate::account::status_text(&status.account));
+        // LinkoArts: the lobby chat and the notices (`crate::chat`), last.
+        text.push_str(&crate::chat::status_text(status.connected));
         let _ = std::fs::write(&self.status, text);
     }
 

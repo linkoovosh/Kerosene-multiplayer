@@ -1,0 +1,409 @@
+//! LinkoArts: the lobby chat and the server's notices, the mod's half (`LinkoArts-Online-план.md`,
+//! «Вопросы к протоколу» → «(14.12) server-scale: чат»).
+//!
+//! * F10 asks with `command=chat`, `ch=all|near`, `text=` ([`send`]); the net thread sends it as
+//!   `chat {ch, text}` ([`outgoing`]). One's own line shows only when the server sends it back.
+//! * The server's `chat` ([`heard`]), `notice` ([`notice`]), `player_joined` / `player_left`
+//!   with `count` ([`joined`], [`left`]) and its refusals of a `chat` ([`refused`]) are kept here
+//!   and written to `status.ini` ([`status_text`]): `[chat]`, the last 30 `[chat_line]`, the last
+//!   5 `[notice]`.
+//! * All of it goes when the session ends (leaving the lobby, another server): [`clear`].
+//!
+//! No natives and no `Shared`: a module of its own, so the chat window of the build reads one
+//! format whoever writes the rest of the file.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+/// The longest message the server takes (its `MAX_CHARS`).
+pub const MAX_CHARS: usize = 200;
+/// How many chat lines `status.ini` keeps.
+pub const LINES: usize = 30;
+/// How many notices `status.ini` keeps.
+pub const NOTICES: usize = 5;
+/// Joins and leaves are noticed only in a lobby this small at most.
+pub const JOIN_NOTICE_MOST: u64 = 30;
+/// Messages waiting for the net thread at most: F10 cannot send faster than the server takes.
+const OUTBOX_MOST: usize = 8;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Line {
+    pub n: u64,
+    pub at: u64,
+    pub ch: String,
+    pub name: String,
+    pub admin: bool,
+    pub mine: bool,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Notice {
+    pub n: u64,
+    pub kind: String,
+    pub title: String,
+    pub text: String,
+}
+
+/// The last refusal of a `chat`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Refusal {
+    pub code: String,
+    pub message: String,
+    /// `rate_limited`: how long to wait.
+    pub retry_ms: Option<u64>,
+    /// The chat line number at the time.
+    pub seq: u64,
+}
+
+#[derive(Default)]
+struct State {
+    seq: u64,
+    lines: VecDeque<Line>,
+    notice_seq: u64,
+    notices: VecDeque<Notice>,
+    /// Unix seconds, or `perm`; empty: the chat is open.
+    muted_until: String,
+    error: Option<Refusal>,
+    outbox: VecDeque<Value>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    seq: 0,
+    lines: VecDeque::new(),
+    notice_seq: 0,
+    notices: VecDeque::new(),
+    muted_until: String::new(),
+    error: None,
+    outbox: VecDeque::new(),
+});
+
+fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut guard)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// One line of `status.ini`: no line breaks, no control characters, at most `most` characters.
+fn one_line(text: &str, most: usize) -> String {
+    let mut out = String::new();
+    let mut space = false;
+    for c in text.chars() {
+        if c.is_whitespace() || c.is_control() {
+            space = !out.is_empty();
+            continue;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        out.push(c);
+    }
+    out.chars().take(most).collect()
+}
+
+/// A message to send, checked as the server would: `ch` all or near, one line, not empty, at
+/// most 200 characters. The `chat` payload, or the code the server would refuse it with.
+pub fn payload(ch: &str, text: &str) -> Result<Value, String> {
+    let ch = match ch.trim().to_ascii_lowercase().as_str() {
+        "" | "all" => "all",
+        "near" => "near",
+        _ => return Err("bad_channel".into()),
+    };
+    let text = one_line(text, usize::MAX);
+    if text.is_empty() {
+        return Err("chat_empty".into());
+    }
+    if text.chars().count() > MAX_CHARS {
+        return Err("chat_too_long".into());
+    }
+    Ok(json!({ "ch": ch, "text": text }))
+}
+
+/// F10's `command=chat`: queued for the net thread. Refused at once when it is not one the
+/// server takes, or the chat is closed for this player.
+pub fn send(ch: &str, text: &str) -> Result<(), String> {
+    let payload = payload(ch, text)?;
+    state(|s| {
+        expire(s);
+        if !s.muted_until.is_empty() {
+            return Err("muted".to_string());
+        }
+        if s.outbox.len() >= OUTBOX_MOST {
+            return Err("busy".to_string());
+        }
+        s.outbox.push_back(payload);
+        Ok(())
+    })
+}
+
+/// The net thread: the messages to send now, as `chat` payloads.
+pub fn outgoing() -> Vec<Value> {
+    state(|s| s.outbox.drain(..).collect())
+}
+
+/// The server's `chat`: a line for the window. `me` is this player's uid in the lobby.
+pub fn heard(payload: &Value, me: &str) {
+    let text = one_line(payload.get("text").and_then(Value::as_str).unwrap_or_default(), MAX_CHARS * 2);
+    if text.is_empty() {
+        return;
+    }
+    let from = payload.get("from").and_then(Value::as_str).unwrap_or_default();
+    let name = one_line(payload.get("name").and_then(Value::as_str).unwrap_or_default(), 40);
+    let line = Line {
+        n: 0,
+        at: payload.get("at").and_then(Value::as_u64).unwrap_or_else(unix_now),
+        ch: if payload.get("ch").and_then(Value::as_str) == Some("near") { "near" } else { "all" }.into(),
+        name: if name.is_empty() { one_line(from, 12) } else { name },
+        admin: payload.get("admin").and_then(Value::as_bool).unwrap_or(false),
+        mine: !me.is_empty() && from == me,
+        text,
+    };
+    state(|s| {
+        s.seq += 1;
+        let line = Line { n: s.seq, ..line };
+        s.lines.push_back(line);
+        while s.lines.len() > LINES {
+            s.lines.pop_front();
+        }
+    });
+}
+
+fn push_notice(s: &mut State, kind: &str, title: &str, text: &str) {
+    s.notice_seq += 1;
+    let kind = match kind {
+        "ok" | "warn" | "bad" => kind,
+        _ => "info",
+    };
+    s.notices.push_back(Notice { n: s.notice_seq, kind: kind.into(), title: one_line(title, 100), text: one_line(text, 400) });
+    while s.notices.len() > NOTICES {
+        s.notices.pop_front();
+    }
+}
+
+/// The server's `notice` (`kind`, `title`, `text`; an older server's `code` and `message`).
+/// «Чат закрыт» closes the chat here until «Чат открыт»; the refusal `muted` says until when.
+pub fn notice(payload: &Value) {
+    let get = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or_default();
+    let kind = if get("kind").is_empty() { get("code") } else { get("kind") };
+    let text = if get("text").is_empty() { get("message") } else { get("text") };
+    let title = get("title");
+    if title.is_empty() && text.is_empty() {
+        return;
+    }
+    state(|s| {
+        match title {
+            "Чат закрыт" if s.muted_until.is_empty() => s.muted_until = "perm".into(),
+            "Чат открыт" => {
+                s.muted_until.clear();
+                s.error = None;
+            }
+            _ => {}
+        }
+        push_notice(s, kind, title, text);
+    });
+}
+
+/// `count` of a `player_joined` / `player_left`, when it is there and small enough to notice.
+fn noticed_count(payload: &Value) -> Option<u64> {
+    payload.get("count").and_then(Value::as_u64).filter(|n| *n <= JOIN_NOTICE_MOST)
+}
+
+/// `player_joined` with `count`: «‹имя› зашёл на сервер», «Сейчас онлайн: N».
+pub fn joined(name: &str, payload: &Value) {
+    if let Some(count) = noticed_count(payload) {
+        state(|s| push_notice(s, "info", &format!("{} зашёл на сервер", one_line(name, 40)), &format!("Сейчас онлайн: {count}")));
+    }
+}
+
+/// `player_left` with `count`: «‹имя› вышел», «Сейчас онлайн: N».
+pub fn left(name: &str, payload: &Value) {
+    if let Some(count) = noticed_count(payload) {
+        state(|s| push_notice(s, "info", &format!("{} вышел", one_line(name, 40)), &format!("Сейчас онлайн: {count}")));
+    }
+}
+
+/// Whether an `error` answers a `chat` (its payload says `op` = chat).
+pub fn is_refusal(payload: &Value) -> bool {
+    payload.get("op").and_then(Value::as_str) == Some("chat")
+}
+
+/// The server's `error {op: "chat", code, message, retry_ms?, until?}`: `[chat] error`, and
+/// `muted` closes the chat here until `until` (`null`: until the server restarts).
+pub fn refused(code: &str, payload: &Value) {
+    let message = one_line(payload.get("message").and_then(Value::as_str).unwrap_or_default(), 200);
+    state(|s| {
+        s.error = Some(Refusal {
+            code: one_line(code, 40),
+            message: message.clone(),
+            retry_ms: payload.get("retry_ms").and_then(Value::as_u64),
+            seq: s.seq,
+        });
+        if code == "muted" {
+            s.muted_until = match payload.get("until").and_then(Value::as_u64) {
+                Some(until) => until.to_string(),
+                None => "perm".into(),
+            };
+            let text = if message.is_empty() { "Вы не можете писать в чат." } else { message.as_str() };
+            push_notice(s, "warn", "Чат закрыт", text);
+        }
+    });
+}
+
+/// A mute whose time has come is over.
+fn expire(s: &mut State) {
+    if let Ok(until) = s.muted_until.parse::<u64>()
+        && until <= unix_now()
+    {
+        s.muted_until.clear();
+    }
+}
+
+/// The session is over (the lobby left, another server): nothing of it is shown any more.
+pub fn clear() {
+    state(|s| {
+        let outbox = std::mem::take(&mut s.outbox);
+        // The numbers go on, so a window that showed line 40 does not take a new line 1 as old.
+        let (seq, notice_seq) = (s.seq, s.notice_seq);
+        *s = State { seq, notice_seq, ..State::default() };
+        drop(outbox);
+    });
+}
+
+/// `[chat]`, `[chat_line]` (the last 30, oldest first) and `[notice]` (the last 5) of
+/// `status.ini`; nothing while not in a lobby (what there was is cleared when the next one is
+/// joined, [`clear`]).
+pub fn status_text(connected: bool) -> String {
+    if !connected {
+        return String::new();
+    }
+    state(|s| {
+        expire(s);
+        let mut text = String::new();
+        text.push_str(&format!("[chat]\nseq={}\nmuted_until={}\n", s.seq, s.muted_until));
+        match &s.error {
+            Some(e) => {
+                text.push_str(&format!("error={}:{}:{}\n", e.code, e.message, e.seq));
+                text.push_str(&format!(
+                    "error_code={}\nerror_text={}\nretry_ms={}\n",
+                    e.code,
+                    e.message,
+                    e.retry_ms.map_or(String::new(), |ms| ms.to_string())
+                ));
+            }
+            None => text.push_str("error=\nerror_code=\nerror_text=\nretry_ms=\n"),
+        }
+        for l in &s.lines {
+            text.push_str(&format!(
+                "[chat_line]\nn={}\nat={}\nch={}\nname={}\nadmin={}\nmine={}\ntext={}\n",
+                l.n,
+                l.at,
+                l.ch,
+                l.name,
+                u8::from(l.admin),
+                u8::from(l.mine),
+                l.text
+            ));
+        }
+        for n in &s.notices {
+            text.push_str(&format!("[notice]\nn={}\nkind={}\ntitle={}\ntext={}\n", n.n, n.kind, n.title, n.text));
+        }
+        text
+    })
+}
+
+/// Tests share the one state: each takes this first.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn reset() {
+    state(|s| *s = State::default());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_is_checked_like_the_server_does() {
+        assert_eq!(payload("all", "  привет \n мир ;) "), Ok(json!({ "ch": "all", "text": "привет мир ;)" })));
+        assert_eq!(payload("", "x"), Ok(json!({ "ch": "all", "text": "x" })));
+        assert_eq!(payload("NEAR", "x").unwrap()["ch"], "near");
+        assert_eq!(payload("team", "x"), Err("bad_channel".into()));
+        assert_eq!(payload("all", " \t "), Err("chat_empty".into()));
+        assert_eq!(payload("all", &"я".repeat(200)).map(|_| ()), Ok(()));
+        assert_eq!(payload("all", &"я".repeat(201)), Err("chat_too_long".into()));
+    }
+
+    #[test]
+    fn lines_notices_and_refusals_go_to_the_status() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        assert_eq!(status_text(false), "", "not in a lobby: nothing");
+        assert!(send("all", "привет").is_ok());
+        assert_eq!(outgoing(), vec![json!({ "ch": "all", "text": "привет" })]);
+        assert!(outgoing().is_empty());
+        heard(&json!({ "from": "u1", "name": "Ann", "ch": "all", "text": "привет", "at": 1797225158u64, "admin": false }), "u1");
+        heard(&json!({ "from": "u2", "name": "Bob\nX", "ch": "near", "text": "hi\r\nthere", "at": 1797225159u64, "admin": true }), "u1");
+        let text = status_text(true);
+        assert!(text.starts_with("[chat]\nseq=2\nmuted_until=\nerror=\n"), "{text}");
+        assert!(text.contains("[chat_line]\nn=1\nat=1797225158\nch=all\nname=Ann\nadmin=0\nmine=1\ntext=привет\n"), "{text}");
+        assert!(text.contains("[chat_line]\nn=2\nat=1797225159\nch=near\nname=Bob X\nadmin=1\nmine=0\ntext=hi there\n"), "{text}");
+
+        for i in 0..40 {
+            heard(&json!({ "from": "u2", "name": "Bob", "text": format!("m{i}") }), "u1");
+        }
+        let text = status_text(true);
+        assert_eq!(text.matches("[chat_line]").count(), LINES);
+        assert!(text.contains("seq=42\n") && text.contains("text=m39\n") && !text.contains("text=m9\n"));
+
+        notice(&json!({ "kind": "warn", "title": "Перезапуск сервера", "text": "Через 5 мин.", "message": "Через 5 мин.", "code": "warn" }));
+        notice(&json!({ "code": "info", "message": "старый сервер" }));
+        joined("Ann", &json!({ "player": {}, "count": 3 }));
+        left("Ann", &json!({ "player": {}, "count": 2 }));
+        joined("Crowd", &json!({ "count": 31 }));
+        joined("Old", &json!({}));
+        let text = status_text(true);
+        assert!(text.contains("[notice]\nn=1\nkind=warn\ntitle=Перезапуск сервера\ntext=Через 5 мин.\n"), "{text}");
+        assert!(text.contains("[notice]\nn=2\nkind=info\ntitle=\ntext=старый сервер\n"));
+        assert!(text.contains("title=Ann зашёл на сервер\ntext=Сейчас онлайн: 3\n"));
+        assert!(text.contains("title=Ann вышел\ntext=Сейчас онлайн: 2\n"));
+        assert_eq!(text.matches("[notice]").count(), 4, "no notice past 30 players or without count");
+
+        // Refusals.
+        assert!(is_refusal(&json!({ "op": "chat", "code": "rate_limited" })));
+        assert!(!is_refusal(&json!({ "op": "buy" })));
+        refused("rate_limited", &json!({ "op": "chat", "code": "rate_limited", "message": "Слишком часто: подождите 1 с.", "retry_ms": 640 }));
+        let text = status_text(true);
+        assert!(text.contains("error=rate_limited:Слишком часто: подождите 1 с.:42\n"), "{text}");
+        assert!(text.contains("error_code=rate_limited\n") && text.contains("retry_ms=640\n"));
+        refused("muted", &json!({ "op": "chat", "code": "muted", "message": "Чат закрыт для вас до 20:00.", "until": 4102444800u64 }));
+        assert!(status_text(true).contains("muted_until=4102444800\n"));
+        assert_eq!(send("all", "x"), Err("muted".into()), "closed here too");
+        notice(&json!({ "kind": "ok", "title": "Чат открыт", "text": "Вы снова можете писать в чат." }));
+        assert!(status_text(true).contains("muted_until=\nerror=\n"));
+        notice(&json!({ "kind": "warn", "title": "Чат закрыт", "text": "до 20:00" }));
+        assert!(status_text(true).contains("muted_until=perm\n"));
+        refused("muted", &json!({ "op": "chat", "code": "muted", "message": "до перезапуска", "until": null }));
+        assert!(status_text(true).contains("muted_until=perm\n"));
+        // A mute whose time has passed is over.
+        refused("muted", &json!({ "op": "chat", "code": "muted", "message": "", "until": 1u64 }));
+        assert!(status_text(true).contains("muted_until=\n"));
+        assert!(send("all", "x").is_ok());
+
+        // Out of the lobby: nothing shown; the next lobby starts clean, the numbers go on.
+        assert_eq!(status_text(false), "");
+        clear();
+        let text = status_text(true);
+        assert!(text.starts_with("[chat]\nseq=42\n") && !text.contains("[chat_line]") && !text.contains("[notice]"));
+        assert!(outgoing().is_empty(), "what was not sent is not sent in the next lobby");
+        reset();
+    }
+}

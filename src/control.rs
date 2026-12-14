@@ -60,6 +60,8 @@ pub enum Order {
     SaveCharacter,
     /// LinkoArts: sign in again with what `settings.ini` has now (a new `mur_token`).
     Login,
+    /// LinkoArts: a line of the lobby chat (`crate::chat`): `ch` all or near, `text` as typed.
+    Chat { ch: String, text: String },
 }
 
 /// One `command.ini`: its id, and the order or why it is not one.
@@ -82,12 +84,18 @@ pub fn parse(text: &str) -> Option<Request> {
     let mut save = String::new();
     let mut player = String::new();
     let mut why = String::new();
+    // LinkoArts: a chat line as typed: a `;` in it is part of it, not a note.
+    let mut said = String::new();
+    let mut ch = String::new();
     for line in text.lines() {
         let line = line.trim().trim_start_matches('\u{feff}');
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
             continue;
         }
         let Some((key, val)) = line.split_once('=') else { continue };
+        if key.trim().eq_ignore_ascii_case("text") {
+            said = val.trim().to_string();
+        }
         // A note after the value (`room=public::abc   ; from lobbies.ini`).
         let val = match val.find([' ', '\t']).and_then(|at| val[at..].find(';').map(|semi| (at, semi))) {
             Some((at, semi)) if val[at..at + semi].trim().is_empty() => &val[..at],
@@ -106,6 +114,7 @@ pub fn parse(text: &str) -> Option<Request> {
             "save" => save = val,
             "player" => player = val,
             "text" => why = val,
+            "ch" => ch = val,
             _ => {}
         }
     }
@@ -180,6 +189,7 @@ pub fn parse(text: &str) -> Option<Request> {
         "editor_cancel" => Ok(Order::EditorCancel),
         "editor_close" => Ok(Order::EditorClose),
         "login" => Ok(Order::Login),
+        "chat" => crate::chat::payload(&ch, &said).map(|_| Order::Chat { ch, text: said }),
         "" => Err("no command".to_string()),
         _ => Err("unknown command".to_string()),
     };
@@ -357,6 +367,12 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
                 return Err("busy".into());
             }
             shared.ask_account(AccountAsk::SaveCharacter { id: id.to_string() });
+        }
+        Order::Chat { ch, text } => {
+            if !shared.status().connected {
+                return Err("not_connected".into());
+            }
+            crate::chat::send(&ch, &text)?;
         }
         Order::Login => {
             if !live.config().enabled {
@@ -561,6 +577,12 @@ mod tests {
         assert_eq!(order("id=1\ncommand=buy\nitem=a b\n"), Err("bad item".into()));
         assert_eq!(order("id=1\ncommand=character_save\n"), Ok(Order::SaveCharacter));
         assert_eq!(order("id=1\ncommand=login\n"), Ok(Order::Login));
+        assert_eq!(
+            order("id=1\ncommand=chat\nch=near\ntext=привет ;) всем\n"),
+            Ok(Order::Chat { ch: "near".into(), text: "привет ;) всем".into() })
+        );
+        assert_eq!(order("id=1\ncommand=chat\ntext=\n"), Err("chat_empty".into()));
+        assert_eq!(order("id=1\ncommand=chat\nch=team\ntext=x\n"), Err("bad_channel".into()));
     }
 
     #[test]

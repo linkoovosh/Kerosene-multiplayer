@@ -91,6 +91,10 @@ fn main() {
     // LinkoArts: the car stands where it first stopped and drives its lap only while the game's
     // player sits in it, so they can walk up and get in (`--park`).
     let mut park = false;
+    // LinkoArts: a line of the lobby chat, sent once connected and once more two seconds later
+    // (the second is refused as a repeat), and the channel (`--say TEXT`, `--near`).
+    let mut say: Option<String> = None;
+    let mut near = false;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -141,6 +145,8 @@ fn main() {
             "--siren" => siren = true,
             "--police" => police = true,
             "--park" => park = true,
+            "--say" => say = Some(value()),
+            "--near" => near = true,
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -308,8 +314,27 @@ fn main() {
     let mut seen_peer = false;
     // LinkoArts: what a LinkoArts server said of the account, as `status.ini` has it.
     let mut account_last = String::new();
+    // LinkoArts: the chat and the notices, as `status.ini` has them.
+    let mut chat_last = String::new();
+    let mut said: Vec<Instant> = Vec::new();
     while Instant::now() < deadline {
         let status = shared.status();
+        if let Some(text) = &say
+            && status.connected
+            && said.len() < 2
+            && said.last().is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
+        {
+            let ch = if near { "near" } else { "all" };
+            println!("probe: chat send {ch} {text:?}: {:?}", kerosene_multi::chat::send(ch, text));
+            said.push(Instant::now());
+        }
+        let chat = kerosene_multi::chat::status_text(status.connected);
+        if chat != chat_last {
+            for line in chat.lines().filter(|l| !chat_last.lines().any(|old| old == *l) || l.starts_with('[')) {
+                println!("probe: chat {line}");
+            }
+            chat_last = chat;
+        }
         let peers = shared.peers();
         let account = kerosene_multi::account::status_text(&status.account);
         if account != account_last {

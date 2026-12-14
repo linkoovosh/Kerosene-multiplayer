@@ -475,6 +475,8 @@ fn session(
         match attach(shared, live, cfg, log, node, target, epoch) {
             Ok(mut joined) => {
                 want.rejoin = false;
+                // LinkoArts: a new lobby: the chat and notices of the last one are not shown.
+                crate::chat::clear();
                 if creates && let Some(again) = back_to(&joined) {
                     want.made = Some((again, lobby_key(&live.config())));
                 }
@@ -734,6 +736,10 @@ fn relay(
         // LinkoArts: F10's welcome page: a purchase, or the look saved as the character.
         for ask in shared.take_account_asks() {
             send_account_ask(ws, shared, ask, log)?;
+        }
+        // LinkoArts: F10's chat lines (`crate::chat`).
+        for line in crate::chat::outgoing() {
+            ws.send_text(&proto::envelope("chat", line))?;
         }
         // The host's neighbourhood: the peds and the vehicles around it, on
         // their own packet, so a client can rebuild what it would not see.
@@ -1055,6 +1061,11 @@ fn handle(
 ) -> Result<bool, String> {
     let message = Message::parse(text)?;
     if let Some((code, why)) = message.error() {
+        // LinkoArts: a chat line refused (`crate::chat`): shown in the chat, the session goes on.
+        if crate::chat::is_refusal(&message.payload) {
+            crate::chat::refused(code, &message.payload);
+            return Ok(false);
+        }
         // LinkoArts: an order of F10's refused (no tokens, MurCHAT away…): the session goes on.  A
         // LinkoArts server ends a session only by `kicked` or by closing it: none of its errors
         // does (server-core, 13.12).
@@ -1177,6 +1188,7 @@ fn handle(
             let name = player.get("username").and_then(Value::as_str).unwrap_or_default();
             let name = if name.is_empty() { short(uid) } else { name.to_string() };
             (log)(&format!("multi: {name} joined"));
+            crate::chat::joined(&name, &message.payload);
             if !name.is_empty() && !players.contains(&name) {
                 players.push(name);
             }
@@ -1188,6 +1200,7 @@ fn handle(
             let name = player.get("username").and_then(Value::as_str).unwrap_or_default();
             let name = if name.is_empty() { short(uid) } else { name.to_string() };
             (log)(&format!("multi: {name} left"));
+            crate::chat::left(&name, &message.payload);
             players.retain(|p| p != &name);
             shared.drop_peer(uid);
             shared.note_left(&name);
@@ -1262,7 +1275,13 @@ fn handle(
             }
             Ok(true)
         }
+        // LinkoArts: the lobby chat (`crate::chat`).
+        "chat" => {
+            crate::chat::heard(&message.payload, &shared.self_uid());
+            Ok(false)
+        }
         "notice" => {
+            crate::chat::notice(&message.payload);
             (log)(&format!(
                 "multi: notice {}: {}{}",
                 message.text("code"),
