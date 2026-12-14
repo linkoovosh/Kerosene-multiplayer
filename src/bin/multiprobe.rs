@@ -66,10 +66,16 @@ fn orbit_at(centre: [f32; 3], t: f32, radius: f32, turn: f32) -> ([f32; 3], f32)
 }
 
 fn main() {
-    // LinkoArts: what `hello.modules` says of this process (`crate::modules`).
-    let modules = kerosene_multi::modules::now();
-    println!("probe: modules {} (other: {})", modules.to_json(), modules.other.join(", "));
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // LinkoArts: what the probe says is loaded (a server wants Multi.asi among them): `--modules
+    // a,b,c`, else the launcher's plain set.
+    let stand_in = args
+        .windows(2)
+        .find(|w| w[0] == "--modules")
+        .map(|w| w[1].split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_else(|| vec!["ViceHook.dll".to_string(), "Kerosene.asi".to_string(), "Multi.asi".to_string()]);
+    kerosene_multi::modules::stand_in(stand_in);
+    println!("probe: modules {}", kerosene_multi::modules::now().to_json());
     let mut cfg = Config::default();
     let mut seconds = 25u64;
     let mut code: Option<String> = None;
@@ -198,6 +204,9 @@ fn main() {
             "--spawn-point" => home_spawn = true,
             "--spend" => spend = value().parse().unwrap_or(0),
             "--down" => down = true,
+            "--modules" => {
+                let _ = value();
+            }
             "--still" => still.store(true, std::sync::atomic::Ordering::Relaxed),
             "--rp" => rp_steps.push_back(value()),
             "--admin" => admin = true,

@@ -161,8 +161,20 @@ pub fn luau_scripts(paths: &[PathBuf]) -> Vec<String> {
     out
 }
 
+/// A list said instead of what is loaded: multiprobe's (a probe has no game, no mods), never the
+/// game's.
+static STAND_IN: std::sync::OnceLock<Modules> = std::sync::OnceLock::new();
+
+/// multiprobe: what it says is loaded (`--modules`, else the launcher's plain set).
+pub fn stand_in(plugins: Vec<String>) {
+    let _ = STAND_IN.set(Modules { plugins, ..Modules::default() });
+}
+
 /// What this process has loaded now (nothing off Windows).
 pub fn now() -> Modules {
+    if let Some(m) = STAND_IN.get() {
+        return m.clone();
+    }
     #[cfg(windows)]
     {
         let loaded = sys::loaded();
