@@ -132,6 +132,8 @@ pub struct Config {
     /// LinkoArts: what the Home menu sells is carried out here (`crate::perks`): a bought car, a
     /// teleport. Off: nothing of it can be bought from this game (`perks_off`).
     pub perks: bool,
+    /// LinkoArts: on a server with accounts the game's money is the server's $ (`crate::money`).
+    pub money_sync: bool,
     /// LinkoArts: MurCHAT's one-time token for a LinkoArts server's sign-in (10 minutes), written
     /// by LinkoArts Launcher; spent by the sign-in, which then clears it (`crate::account`).
     pub mur_token: String,
@@ -195,6 +197,7 @@ impl Default for Config {
             explosions: true,
             explosion_type: 0,
             perks: true,
+            money_sync: true,
             mur_token: String::new(),
             mur_token_server: String::new(),
             token: String::new(),
@@ -324,6 +327,7 @@ impl Config {
                 "reload_sync" => cfg.reload_sync = on(value),
                 "explosions" => cfg.explosions = on(value),
                 "perks" => cfg.perks = on(value),
+                "money_sync" => cfg.money_sync = on(value),
                 "explosion_type" => {
                     if let Ok(n) = value.parse::<i32>() {
                         cfg.explosion_type = n.clamp(-1, 200);
@@ -482,6 +486,9 @@ impl Config {
              # The Home menu's purchases (a car, a teleport) are carried out\n\
              # here; 0: none can be bought from this game.  The list: perks.ini.\n\
              perks={}\n\
+             # On a server with accounts the game's money is the server's $\n\
+             # (single player's does not come online).\n\
+             money_sync={}\n\
              # LinkoArts: the sign-in to a LinkoArts server that keeps accounts.\n\
              # LinkoArts Launcher writes MurCHAT's one-time token here (and the\n\
              # server it is for); the mod spends it and keeps the 30-day token\n\
@@ -537,6 +544,7 @@ impl Config {
             if c.explosions { 1 } else { 0 },
             c.explosion_type,
             if c.perks { 1 } else { 0 },
+            if c.money_sync { 1 } else { 0 },
             c.mur_token,
             c.mur_token_server,
             c.token,
@@ -779,6 +787,7 @@ mod tests {
         assert!(c.car_state && c.car_presets && c.car_wreck && c.wanted_sync && c.police_sync);
         assert!(c.reload_sync && c.explosions && c.perks);
         assert!(!Config::parse("perks=0\n").perks);
+        assert!(c.money_sync && !Config::parse("money_sync=0\n").money_sync);
         assert!(!c.host_wanted); // each player's own stars, not the host's
         assert!(c.siren_native.is_empty());
         assert_eq!((c.police_radius, c.police_most), (120.0, 8));

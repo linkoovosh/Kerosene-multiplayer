@@ -1259,6 +1259,7 @@ fn handle(
             let restore = shared.update_with(|s| s.account.signed_in(&message.payload));
             // LinkoArts: what the server kept of this player, put back once per entry (`crate::progress`).
             crate::progress::received(&progress_entry(shared, &message.payload), message.payload.get("profile").unwrap_or(&Value::Null));
+            money_of(message.payload.get("profile"));
             if let Some(character) = restore.flatten() {
                 restore_character(shared, &character, log);
             }
@@ -1285,6 +1286,7 @@ fn handle(
             Ok(false)
         }
         "profile" => {
+            money_of(Some(&message.payload));
             shared.update(|s| {
                 if let Some(p) = s.account.profile.as_mut() {
                     p.merge(&message.payload);
@@ -1357,17 +1359,36 @@ fn send_progress(ws: &mut Ws, shared: &Shared, log: &Log, say: bool) {
     if shared.status().account.signed.is_none() {
         return;
     }
-    let Some(progress) = crate::progress::payload(Instant::now()) else {
+    let Some(mut progress) = crate::progress::payload(Instant::now()) else {
         if say {
             (log)("multi: no progress to keep yet (the game has not put the player back, or no fresh one)");
         }
         return;
     };
     let weapons = progress.get("weapons").and_then(Value::as_array).map_or(0, Vec::len);
+    // What was spent in the game since the last one (`crate::money`): the server takes it off.
+    let spent = crate::money::take_spent(Instant::now());
+    if let Some(spent) = spent {
+        progress["spent"] = json!(spent);
+    }
     match ws.send_text(&proto::envelope("progress", progress)) {
-        Ok(()) if say => (log)(&format!("multi: progress sent to the server ({weapons} weapons)")),
+        Ok(()) if say || spent.is_some() => {
+            (log)(&format!("multi: progress sent to the server ({weapons} weapons, ${} spent)", spent.unwrap_or(0)))
+        }
         Ok(()) => {}
-        Err(_) => (log)("multi: the progress could not be sent"),
+        Err(_) => {
+            if let Some(spent) = spent {
+                crate::money::unsend(spent);
+            }
+            (log)("multi: the progress could not be sent");
+        }
+    }
+}
+
+/// LinkoArts: the server's `money` (a profile), which the game follows on a server with accounts.
+fn money_of(profile: Option<&Value>) {
+    if let Some(money) = profile.and_then(|p| p.get("money")).and_then(Value::as_i64) {
+        crate::money::server(money, Instant::now());
     }
 }
 
@@ -1397,6 +1418,7 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
     let Some(welcome) = welcome else {
         shared.update(|s| s.account.offline());
         crate::progress::signed_out();
+        crate::money::reset();
         return Ok(());
     };
     let key = account::welcome_key(&welcome, &cfg.nodes_url);
@@ -1412,6 +1434,7 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
     shared.update(|s| {
         s.account.sign_out();
         crate::progress::signed_out();
+        crate::money::reset();
         s.account.greet(welcome, &key);
     });
     if accounts == Accounts::Off {
@@ -1432,6 +1455,7 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
                 keep_tokens(live, kind, &ok.text("token"), &cfg.nodes_url);
                 let restore = shared.update_with(|s| s.account.signed_in(&ok.payload));
                 crate::progress::received(&progress_entry(shared, &ok.payload), ok.payload.get("profile").unwrap_or(&Value::Null));
+                money_of(ok.payload.get("profile"));
                 if let Some(character) = restore.flatten() {
                     restore_character(shared, &character, log);
                 }

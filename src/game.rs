@@ -27,6 +27,7 @@ use crate::share::{Local, Peer, Shared, Status};
 mod world_sync;
 mod perks_act;
 mod progress_act;
+mod wallet;
 
 // ---- Win32 -----------------------------------------------------------------
 
@@ -1987,7 +1988,7 @@ mod create {
     /// The game's image base, through ViceHook's own `getGameBase`: the game is
     /// not this process's main module, so the module list cannot find it.
     /// 0 when the export is not there.
-    unsafe fn game_base() -> u64 {
+    pub(super) unsafe fn game_base() -> u64 {
         let name: Vec<u16> = "ViceHook.dll".encode_utf16().chain(Some(0)).collect();
         let module = unsafe { GetModuleHandleW(name.as_ptr()) };
         if module.is_null() {

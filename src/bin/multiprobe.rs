@@ -98,6 +98,9 @@ fn main() {
     // before the end, so the last one goes out on leaving (`--progress`).
     let mut keep_progress = false;
     let mut home_spawn = false;
+    // LinkoArts: the game's money follows the server's (`crate::money`): the probe holds what it is
+    // set to and spends this much 3 s later (`--spend N`, with --progress).
+    let mut spend: i64 = 0;
     // LinkoArts: purchases of the Home menu, in turn once signed in (`--buy ITEM[:ARG]`, again
     // for more), checked as F10's order is; the probe stands in for the game: each grant is taken
     // once and said done. Lines: `probe: buy ok item=… arg=… grant=…`, `probe: buy error <code>`.
@@ -158,6 +161,7 @@ fn main() {
             "--progress" => keep_progress = true,
             // Home's «Точка появления», asked once 4 s after joining (with --progress).
             "--spawn-point" => home_spawn = true,
+            "--spend" => spend = value().parse().unwrap_or(0),
             "--buy" => {
                 let v = value();
                 let (item, arg) = v.split_once(':').unwrap_or((v.as_str(), ""));
@@ -336,6 +340,7 @@ fn main() {
     let mut said: Vec<Instant> = Vec::new();
     let mut left_lobby = false;
     let mut joined_at: Option<Instant> = None;
+    let mut money_have: Option<(i64, Instant)> = None;
     let mut next_buy = Instant::now();
     let mut grants_seen: Vec<String> = Vec::new();
     let mut tried_no_mark = false;
@@ -396,6 +401,21 @@ fn main() {
             if let Some(kept) = progress::take_restore() {
                 println!("probe: progress put back: {}", kept.value());
                 progress::restored();
+            }
+            if progress::take_strip() {
+                println!("probe: first entry: single player's weapons taken off");
+            }
+            if let Some(target) = kerosene_multi::money::take_apply(Instant::now()) {
+                println!("probe: money set to the server's ${target}");
+                kerosene_multi::money::applied(target);
+                money_have = Some((target, Instant::now()));
+            }
+            if spend > 0
+                && let Some((have, at)) = money_have
+                && at.elapsed() > Duration::from_secs(3)
+            {
+                println!("probe: spent ${spend} in the game: {:?}", kerosene_multi::money::observe(have - spend));
+                spend = 0;
             }
             if progress::take_want_spawn() {
                 println!("probe: nothing kept: asking for the spawn point ({:?})", progress::spawn().map(|s| s.name));

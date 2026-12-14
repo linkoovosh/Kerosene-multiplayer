@@ -33,7 +33,19 @@ mod nid {
     pub const ARMOUR_PROFILE: u64 = 0x3A50_3835_85BB_93AA;
     /// (ped, FALSE).
     pub const GET_ENTITY_MAX_HEALTH: u64 = 0x92E8_F3C3_EA28_A89F;
+    /// `_REMOVE_PED_WEAPONS_OF_TYPE` (ped, carry class, 0): the game's own removal of the first
+    /// weapon of that class on the body (Kerosene's loadouts, checked in game).
+    pub const REMOVE_PED_WEAPONS_OF_TYPE: u64 = 0xEA2B_B989_24C1_1E6C;
+    /// `_REMOVE_ALL_PED_AMMO` (ped).
+    pub const REMOVE_ALL_PED_AMMO: u64 = 0x1434_4DEB_E47C_3F21;
 }
+
+/// The carry classes a weapon on the body is removed by (Kerosene: 1..=3).
+const CARRY_CLASSES: [u64; 3] = [1, 2, 3];
+/// Removal rounds on a first entry (each takes one weapon of each class), a quarter second apart.
+const STRIP_ROUNDS: u8 = 8;
+/// How often the game's money is read against the server's.
+const MONEY_EVERY: Duration = Duration::from_secs(1);
 
 const ARMOUR_VITAL: u64 = 1;
 /// Kerosene's weapon list: `0xHASH|name`.
@@ -55,6 +67,8 @@ fn weapon_hashes() -> Vec<u32> {
 }
 
 enum Restore {
+    /// A first entry with nothing kept: single player's weapons taken off, one round a step.
+    Strip { round: u8, next: Instant },
     /// Waiting for the place (`perks_act`).
     Place(Progress),
     /// `spawn_point {}` asked; the server's `teleport` is waited for this long at most.
@@ -74,6 +88,11 @@ pub(super) struct ProgressAct {
     carried: Vec<Weapon>,
     next_snapshot: Instant,
     restore: Option<Restore>,
+    /// LinkoArts: the game's money (`crate::money`, `wallet`).
+    wallet: wallet::Wallet,
+    next_money: Instant,
+    money_on: bool,
+    wallet_said: bool,
 }
 
 impl ProgressAct {
@@ -86,6 +105,10 @@ impl ProgressAct {
             carried: Vec::new(),
             next_snapshot: now,
             restore: None,
+            wallet: wallet::Wallet::default(),
+            next_money: now,
+            money_on: false,
+            wallet_said: false,
         }
     }
 
@@ -102,6 +125,7 @@ impl ProgressAct {
             return;
         }
         unsafe { self.restore_step(hook, shared, spawner, perks, ped, now) };
+        unsafe { self.money_step(hook, shared, ped, now) };
         unsafe { self.scan(hook, ped) };
         if now < self.next_snapshot {
             return;
@@ -193,26 +217,25 @@ impl ProgressAct {
                     unsafe { self.go_to_spawn(hook, perks, ped, at, now) };
                     return;
                 }
+                // A first entry with nothing kept: single player's weapons go first.
+                if progress::take_strip() {
+                    log_line(hook, "progress: nothing kept here: single player's weapons taken off");
+                    self.restore = Some(Restore::Strip { round: 0, next: now });
+                    return;
+                }
+                // What was kept (or the start weapons) next; then, with no place kept, the spawn.
+                if let Some(p) = progress::take_restore() {
+                    unsafe { self.start_restore(hook, perks, ped, p, now) };
+                    return;
+                }
                 // Nothing kept, or no account: to the spawn, asked of the server (it allows the jump).
                 if progress::take_want_spawn() {
                     if progress::ask_spawn() {
-                        log_line(hook, "progress: nothing kept here: to the spawn point");
+                        log_line(hook, "progress: no place kept here: to the spawn point");
                         self.restore = Some(Restore::AskedSpawn { since: now });
                     } else {
                         progress::restored();
                     }
-                    return;
-                }
-                if !progress::restore_waiting() {
-                    return;
-                }
-                let Some(p) = progress::take_restore() else { return };
-                log_line(hook, "progress: putting the player back where they left");
-                match p.pos {
-                    Some(at) if unsafe { perks.restore_place(hook, ped, at, true, p.heading, now) } => {
-                        self.restore = Some(Restore::Place(p));
-                    }
-                    _ => self.restore = Some(Restore::Rest { p, next: 0 }),
                 }
             }
             Some(Restore::Place(p)) => match perks.take_restored() {
@@ -226,6 +249,33 @@ impl ProgressAct {
                     self.restore = Some(Restore::Rest { p, next: 0 });
                 }
             },
+            Some(Restore::Strip { round, next }) => {
+                if now < next {
+                    self.restore = Some(Restore::Strip { round, next });
+                    return;
+                }
+                let [a, b] = ped.cells();
+                if round == 0 {
+                    unsafe { call(hook, nid::REMOVE_ALL_PED_AMMO, &[a, b]) };
+                    // Health full, no armour: what a new player starts with.
+                    let most = unsafe { cell(hook, nid::GET_ENTITY_MAX_HEALTH, &[a, b, 0]) } as u32 as i32;
+                    if most > 0 {
+                        unsafe { set_health(hook, ped, most) };
+                    }
+                    unsafe { set_armour_value(hook, ped, 0.0) };
+                }
+                for class in CARRY_CLASSES {
+                    unsafe { call(hook, nid::REMOVE_PED_WEAPONS_OF_TYPE, &[a, b, class, 0]) };
+                }
+                if round + 1 < STRIP_ROUNDS {
+                    self.restore = Some(Restore::Strip { round: round + 1, next: now + Duration::from_millis(250) });
+                } else {
+                    // What is carried is looked for again from the start.
+                    self.found.clear();
+                    self.carried.clear();
+                    self.scan_at = 0;
+                }
+            }
             Some(Restore::AskedSpawn { since }) => match progress::take_spawn_to() {
                 Some(at) => unsafe { self.go_to_spawn(hook, perks, ped, at, now) },
                 None if now.duration_since(since) > SPAWN_WAIT => {
@@ -290,6 +340,18 @@ impl ProgressAct {
 }
 
 impl ProgressAct {
+    /// What was kept put back: the place first (`perks_act`'s exact teleport), then the rest; a
+    /// first sign-in's start weapons have no place.
+    unsafe fn start_restore(&mut self, hook: &Hook, perks: &mut perks_act::PerksAct, ped: Entity, p: Progress, now: Instant) {
+        match p.pos {
+            Some(at) if unsafe { perks.restore_place(hook, ped, at, true, p.heading, now) } => {
+                log_line(hook, "progress: putting the player back where they left");
+                self.restore = Some(Restore::Place(p));
+            }
+            _ => self.restore = Some(Restore::Rest { p, next: 0 }),
+        }
+    }
+
     /// To where the server sent the player: the ground found there first (`perks_act`), then a
     /// spot near it that is clear ([`spawn_spot`]).
     unsafe fn go_to_spawn(&mut self, hook: &Hook, perks: &mut perks_act::PerksAct, ped: Entity, at: SpawnAt, now: Instant) {
@@ -378,6 +440,70 @@ unsafe fn spawn_spot(hook: &Hook, ped: Entity, at: SpawnAt, spawn: Option<progre
     ([centre[0], centre[1], z + 1.0], here, "the centre: no clear spot found")
 }
 
+impl ProgressAct {
+    /// LinkoArts: on a server with accounts, the game's money is the server's $ (`crate::money`):
+    /// set when a new amount came, read once a second; spent kept to send, more put back.
+    unsafe fn money_step(&mut self, hook: &Hook, shared: &Shared, ped: Entity, now: Instant) {
+        if now < self.next_money {
+            return;
+        }
+        self.next_money = now + MONEY_EVERY;
+        let cfg = CONFIG.get();
+        let status = shared.status();
+        let accounts = status.account.welcome.as_ref().is_some_and(|w| w.accounts != crate::account::Accounts::Off);
+        let active = cfg.is_none_or(|c| c.money_sync) && status.connected && accounts && status.account.signed.is_some();
+        if !active {
+            if self.money_on {
+                self.money_on = false;
+                crate::money::reset();
+            }
+            return;
+        }
+        self.money_on = true;
+        if !status.in_world || !crate::money::following() || unsafe { dead_or_dying(hook, ped) } {
+            return;
+        }
+        if !unsafe { self.wallet.usable() } {
+            if !self.wallet_said {
+                self.wallet_said = true;
+                log_line(hook, &format!("money: the game's money cannot be set here ({})", self.wallet.why()));
+            }
+            return;
+        }
+        if let Some(target) = crate::money::take_apply(now) {
+            unsafe { self.set_money(hook, target, "the server's") };
+            return;
+        }
+        let Some(b) = (unsafe { self.wallet.balances() }) else { return };
+        match crate::money::observe(b.cash + b.bank) {
+            crate::money::Seen::Same | crate::money::Seen::Spent(_) => {}
+            crate::money::Seen::Over(back) => unsafe { self.set_money(hook, back, "more than the server's, put back to") },
+        }
+    }
+
+    /// The game's money made `target`: pocket cash up to [`crate::money::POCKET`], the rest in the
+    /// bank (no amount is cut).
+    unsafe fn set_money(&mut self, hook: &Hook, target: i64, why: &str) {
+        let (pocket, _) = crate::money::split(target);
+        let cash = match unsafe { self.wallet.set_cash(pocket) } {
+            Ok(cash) => cash,
+            Err(e) => {
+                log_line(hook, &format!("money: pocket cash not set ({e})"));
+                unsafe { self.wallet.balances() }.map_or(0, |b| b.cash)
+            }
+        };
+        let bank = match unsafe { self.wallet.set_bank((target - cash).max(0)) } {
+            Ok(bank) => bank,
+            Err(e) => {
+                log_line(hook, &format!("money: bank not set ({e})"));
+                unsafe { self.wallet.balances() }.map_or(0, |b| b.bank)
+            }
+        };
+        crate::money::applied(cash + bank);
+        log_line(hook, &format!("money: {why} ${target}: pocket ${cash}, bank ${bank}"));
+    }
+}
+
 /// The armour: vital 1, while the ped has a max for it.
 unsafe fn armour(hook: &Hook, ped: Entity) -> i32 {
     let [a, b] = ped.cells();
@@ -404,6 +530,15 @@ unsafe fn set_armour(hook: &Hook, ped: Entity, value: i32) {
     }
     let v = (value as f32).min(most);
     unsafe { call(hook, nid::VI_SET_PED_VITAL, &[a, b, u64::from(v.to_bits()), ARMOUR_VITAL]) };
+}
+
+/// The armour vital set as it is (0: none), where the ped has a max for it.
+unsafe fn set_armour_value(hook: &Hook, ped: Entity, value: f32) {
+    let [a, b] = ped.cells();
+    let max = f32::from_bits(unsafe { cell(hook, nid::VI_GET_PED_VITAL_MAX, &[a, b, ARMOUR_VITAL]) } as u32);
+    if max > 0.0 {
+        unsafe { call(hook, nid::VI_SET_PED_VITAL, &[a, b, u64::from(value.min(max).to_bits()), ARMOUR_VITAL]) };
+    }
 }
 
 /// One weapon back with its ammo (the game's own item give, as a puppet's gun is given).

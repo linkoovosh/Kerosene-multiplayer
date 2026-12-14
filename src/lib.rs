@@ -27,6 +27,7 @@ pub mod glide;
 pub mod legs;
 pub mod live;
 pub mod model;
+pub mod money;
 pub mod net;
 pub mod netio;
 pub mod outfit;

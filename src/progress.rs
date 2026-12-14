@@ -55,6 +55,12 @@ pub struct Progress {
     pub current: u32,
 }
 
+/// A first sign-in's progress (server-core: `{fresh: true, pos: null, …, weapons: <start>}`): what
+/// single player had is taken away, the start weapons given, and the player goes to the spawn.
+pub fn is_fresh(profile: &Value) -> bool {
+    profile.get("progress").and_then(|p| p.get("fresh")).and_then(Value::as_bool) == Some(true)
+}
+
 fn pos_ok(p: [f32; 3]) -> bool {
     p.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) && p[2] > LOWEST
 }
@@ -110,8 +116,10 @@ impl Progress {
                     .collect()
             })
             .unwrap_or_default();
+        // A first sign-in (`fresh`): no place, only the server's start weapons.
+        let fresh = is_fresh(profile);
         let got = Progress {
-            pos: pos_of(p.get("pos")).or_else(|| pos_of(profile.get("position"))),
+            pos: if fresh { None } else { pos_of(p.get("pos")).or_else(|| pos_of(profile.get("position"))) },
             heading: num(p, "heading").map(|h| h as f32).filter(|h| h.is_finite()),
             health: num(p, "health").map(|h| (h as i64).clamp(0, i64::from(HEALTH_MOST)) as i32).filter(|h| *h > 0),
             armor: num(p, "armor").map(|a| (a as i64).clamp(0, i64::from(ARMOR_MOST)) as i32),
@@ -170,6 +178,8 @@ struct State {
     asked_at: Option<Instant>,
     /// The server's answer: where to land.
     spawn_to: Option<SpawnAt>,
+    /// A first entry with nothing kept: what single player gave (its weapons, its health) goes.
+    strip: bool,
     /// The fiber's latest snapshot and when it was made.
     snapshot: Option<(Progress, Instant)>,
     /// What the server kept, waiting for the fiber to put it back.
@@ -198,10 +208,15 @@ pub fn received(entry: &str, profile: &Value) {
             return;
         }
         s.restored.insert(entry.to_string());
+        let fresh = is_fresh(profile);
         s.restore = Progress::from_profile(profile);
-        s.server_says = profile.get("progress").is_some_and(Value::is_object);
-        // Nothing kept: to the spawn, when the server has one; snapshots after it.
-        s.want_spawn = s.restore.is_none() && s.spawn.is_some();
+        // The server says «Вы там, где вышли» for a place it kept.
+        s.server_says = profile.get("progress").is_some_and(Value::is_object) && !fresh;
+        // Nothing kept on this server: single player's arsenal does not come online.
+        s.strip = fresh || profile.get("progress").is_none_or(Value::is_null);
+        // No place kept: to the spawn, when the server has one; snapshots after it.
+        let place = s.restore.as_ref().is_some_and(|p| p.pos.is_some());
+        s.want_spawn = !place && s.spawn.is_some();
         s.settled = s.restore.is_none() && !s.want_spawn;
         s.snapshot = None;
     });
@@ -227,6 +242,11 @@ pub fn guest(entry: &str) {
         s.restored.insert(entry);
         s.want_spawn = true;
     });
+}
+
+/// The fiber: a first entry with nothing kept: take away single player's weapons, once.
+pub fn take_strip() -> bool {
+    state(|s| std::mem::take(&mut s.strip))
 }
 
 /// The fiber: this entry is to go to the spawn now (once).
@@ -339,6 +359,7 @@ pub fn signed_out() {
         s.settled = false;
         s.want_spawn = false;
         s.spawn_to = None;
+        s.strip = false;
     });
 }
 
@@ -414,6 +435,7 @@ mod tests {
         set_spawn(Some(&json!({ "pos": [-2351.5, -5530.0, null], "radius": 5, "name": "Дом Джейсона" })));
         assert_eq!(spawn().map(|s| (s.center, s.z, s.radius)), Some(([-2351.5, -5530.0], None, 5.0)));
         received("S|4", &json!({ "progress": null }));
+        assert!(take_strip() && !take_strip(), "nothing kept: single player's weapons go, once");
         set_snapshot(kept(), now);
         assert_eq!(payload(now), None, "the spawn first");
         assert!(take_want_spawn() && !take_want_spawn());
@@ -423,6 +445,14 @@ mod tests {
         assert!(take_spawn_ask());
         assert!(spawn_teleport(&json!([-2350.0, -5531.0, null])));
         assert_eq!(take_spawn_to(), Some(SpawnAt { x: -2350.0, y: -5531.0, z: None }));
+        restored();
+        // server-core's first sign-in: fresh, the start weapons, no place.
+        received("S|5", &json!({ "position": [1.0, 2.0, 3.0], "progress": { "fresh": true, "pos": null, "heading": null,
+            "health": null, "armor": null, "weapons": [{ "id": 0x7D03_1916u32, "ammo": 60 }], "current": 0 } }));
+        assert!(take_strip() && !server_says_back());
+        let start = take_restore().unwrap();
+        assert_eq!((start.pos, start.weapons.len()), (None, 1), "the start weapons, no place");
+        assert!(take_want_spawn(), "and to the spawn");
         restored();
         guest("S");
         assert!(take_want_spawn(), "a guest goes to the spawn");
