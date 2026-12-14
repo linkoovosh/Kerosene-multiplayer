@@ -329,6 +329,19 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                 if why.starts_with("mod_outdated") || why.starts_with("pack_outdated") {
                     backoff = backoff.max(30);
                 }
+                // LinkoArts: a mod the server does not let in (`forbidden_mods`): it will say the same
+                // until the game is started again with other mods; the player is told once a dial.
+                if forbidden_mods(&why) {
+                    backoff = backoff.max(60);
+                    let text = why.split_once("forbidden_mods: ").map_or(why.as_str(), |(_, t)| t).trim_end_matches(')');
+                    crate::chat::local("bad", "Посторонние моды", text);
+                    // Shown out of a lobby too (`[account] auth_error`, `auth_message`).
+                    let text: String = text.chars().take(200).collect();
+                    shared.update(|st| {
+                        st.account.auth_error = "forbidden_mods".into();
+                        st.account.auth_message = text;
+                    });
+                }
                 // LinkoArts: a server that wants a sign-in this game has not got waits for one
                 // (a new `mur_token` from the launcher ends the wait at once); one that sent the
                 // player away is not dialled again until F10 says so.
@@ -1573,6 +1586,11 @@ fn money_of(profile: Option<&Value>) {
     }
 }
 
+/// LinkoArts: the server refused the mods loaded in this game (`crate::modules`).
+fn forbidden_mods(why: &str) -> bool {
+    why.contains("forbidden_mods")
+}
+
 /// LinkoArts: what ends a session for good until the player chooses again: the server sent
 /// this player away (`kicked`) or does not let them in (`banned`).
 fn sent_away(why: &str) -> bool {
@@ -1942,6 +1960,13 @@ fn short(uid: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refusal_of_the_mods_is_told_apart() {
+        assert!(super::forbidden_mods("no node knows lobby MODCHK (forbidden_mods: Отключите на нашем сервере: cptntrainer.dll.)"));
+        assert!(super::forbidden_mods("forbidden_mods: (нет списка модулей)"));
+        assert!(!super::forbidden_mods("mod_outdated: обновите мод"));
+    }
+
     #[test]
     fn what_is_loaded_goes_only_to_a_server_that_greeted_us() {
         let mut looked = false;
