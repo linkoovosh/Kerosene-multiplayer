@@ -25,6 +25,22 @@ const SET_MISSION_FLAG: u64 = 0xA57D_0A7C_46C5_70F5;
 const DOES_SCRIPT_WITH_NAME_HASH_EXIST: u64 = 0x609D_7D7B_5CB1_768B;
 const IS_SCREEN_FADED_IN: u64 = 0x0430_B50D_C806_5BD9;
 const EVERY: Duration = Duration::from_secs(5);
+// The RP checks (LinkoArts-RP-игра.md, section 8): natives.h's ids.
+const CUFF_PED: u64 = 0x6918_2E8B_867E_FC85;
+const UNCUFF_PED: u64 = 0x7078_03B0_98BF_90D3;
+const IS_PED_CUFFED: u64 = 0x436E_F97A_8B1A_A64C;
+const SET_ENABLE_HANDCUFFS: u64 = 0x2A9A_BD05_20E5_074A;
+const ATTACH_ENTITY_TO_ENTITY: u64 = 0x54F8_6920_9464_42C7;
+const DETACH_ENTITY: u64 = 0x4071_352C_9B32_1629;
+const RESURRECT_PED: u64 = 0x7463_9FCA_8E43_717C;
+const NETWORK_RESURRECT_LOCAL_PLAYER: u64 = 0x557C_5304_15DC_3B61;
+const SET_MAX_WANTED_LEVEL: u64 = 0x11DC_91E6_D75B_42D3;
+const SET_DISABLE_PLAYER_WANTED_LEVEL: u64 = 0xC6E0_04E4_798B_2EC7;
+const SET_POLICE_IGNORE_PLAYER: u64 = 0x3CDC_5451_252F_7504;
+const BLIP_ADD_FOR_COORDS: u64 = 0x0969_2FFD_AAB2_62AC;
+const BLIP_ADD_FOR_RADIUS: u64 = 0x15C3_45EF_BC2E_D6F4;
+const DOES_BLIP_EXIST: u64 = 0xBF7F_4C4E_327D_05E8;
+const TASK_START_SCENARIO_IN_PLACE_HASH: u64 = 0xEDD6_EAB0_ADB4_ABC9;
 
 /// The folder `debug.txt` is looked for in (`Multi\`), set at start.
 pub(super) static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -36,6 +52,8 @@ pub(super) struct StoryDebug {
     threads: Vec<u64>,
     /// "off on a server with accounts" said for this session.
     said_off: bool,
+    /// The ped the RP checks act on (`nearest`).
+    target: Entity,
 }
 
 /// Whether `debug.txt`'s orders may be obeyed: not on a server that keeps accounts.
@@ -175,6 +193,110 @@ impl StoryDebug {
                         format!("setmoney {n}: cash {cash:?} bank {bank:?}; now {:?}", unsafe { wallet.balances() })
                     }
                     None => "setmoney <n>".into(),
+                },
+                // ---- RP checks (LinkoArts-RP-игра.md, section 8) ----
+                "nearest" => match unsafe { scan_managed(hook, id::GET_PED_NEARBY_PEDS, ped, Some((-1i64) as u64)) } {
+                    Some(list) => {
+                        let here = unsafe { coords(hook, ped) };
+                        let best = list
+                            .into_iter()
+                            .filter(|e| e.valid() && *e != ped && unsafe { exists(hook, *e) })
+                            .min_by(|a, b| {
+                                apart(here, unsafe { coords(hook, *a) }).total_cmp(&apart(here, unsafe { coords(hook, *b) }))
+                            });
+                        match best {
+                            Some(e) => {
+                                self.target = e;
+                                format!("target ped at {:.1} m", apart(here, unsafe { coords(hook, e) }))
+                            }
+                            None => "no ped near".into(),
+                        }
+                    }
+                    None => "the nearby list could not be read".into(),
+                },
+                "cuff" | "uncuff" | "handcuffs" => {
+                    let who = if args.first() == Some(&"npc") { self.target } else { ped };
+                    let [a, b] = who.cells();
+                    match order {
+                        "cuff" => unsafe { call(hook, CUFF_PED, &[a, b]) },
+                        "uncuff" => unsafe { call(hook, UNCUFF_PED, &[a, b]) },
+                        _ => {
+                            let on = args.last() != Some(&"off");
+                            unsafe { call(hook, SET_ENABLE_HANDCUFFS, &[a, b, u64::from(on), 0]) }
+                        }
+                    };
+                    let cuffed = unsafe { cell(hook, IS_PED_CUFFED, &[a, b]) } & 0xFF != 0;
+                    format!("{order} {}: cuffed now {cuffed}", if who == ped { "me" } else { "npc" })
+                }
+                "attach" => {
+                    let [a, b] = self.target.cells();
+                    let [p, q] = ped.cells();
+                    let [oxy, oz] = pack([0.0, 0.6, 0.4]);
+                    let [rxy, rz] = pack([0.0, 0.0, 0.0]);
+                    unsafe { call(hook, ATTACH_ENTITY_TO_ENTITY, &[a, b, p, q, 0, oxy, oz, rxy, rz, 0, 0, 0, 0, 2]) };
+                    let t = unsafe { coords(hook, self.target) };
+                    format!("attached the npc; it is at ({:.1}, {:.1}, {:.1})", t[0], t[1], t[2])
+                }
+                "detach" => {
+                    let [a, b] = self.target.cells();
+                    unsafe { call(hook, DETACH_ENTITY, &[a, b, 1, 1]) };
+                    "detached".into()
+                }
+                "die" => {
+                    unsafe { set_health(hook, ped, 0) };
+                    format!("health set 0; dead {}", unsafe { dead_or_dying(hook, ped) })
+                }
+                "resurrect" => {
+                    let [a, b] = ped.cells();
+                    unsafe { call(hook, RESURRECT_PED, &[a, b]) };
+                    unsafe { set_health(hook, ped, 200) };
+                    format!("RESURRECT_PED; dead {} health {}", unsafe { dead_or_dying(hook, ped) }, unsafe { health(hook, ped) })
+                }
+                "netresurrect" => {
+                    let p = unsafe { coords(hook, ped) };
+                    let [xy, z] = pack(p);
+                    let h = unsafe { heading(hook, ped) };
+                    unsafe { call(hook, NETWORK_RESURRECT_LOCAL_PLAYER, &[xy, z, u64::from(h.to_bits()), 0, 0, 0, 0, 0]) };
+                    format!("NETWORK_RESURRECT_LOCAL_PLAYER; dead {} health {}", unsafe { dead_or_dying(hook, ped) }, unsafe { health(hook, ped) })
+                }
+                "neverwanted" => {
+                    let on = args.first() != Some(&"off");
+                    let [a, b] = ped.cells();
+                    unsafe {
+                        call(hook, SET_MAX_WANTED_LEVEL, &[if on { 0 } else { 5 }]);
+                        if on {
+                            call(hook, id::CLEAR_PLAYER_WANTED_LEVEL, &[a, b]);
+                        }
+                        call(hook, SET_DISABLE_PLAYER_WANTED_LEVEL, &[a, b, u64::from(on)]);
+                        call(hook, SET_POLICE_IGNORE_PLAYER, &[a, b, u64::from(on)]);
+                    }
+                    format!("never wanted {on}; stars now {}", unsafe { stars(hook) })
+                }
+                "wanted" => {
+                    let [a, b] = ped.cells();
+                    unsafe { call(hook, id::VI_RAISE_PLAYER_WANTED_LEVEL, &[a, b, num(0).unwrap_or(2.0) as u64]) };
+                    format!("stars now {}", unsafe { stars(hook) })
+                }
+                "blip" => {
+                    let p = unsafe { coords(hook, ped) };
+                    let [xy, z] = pack(p);
+                    let style = u64::from(crate::model::joaat(args.get(1).copied().unwrap_or("blip_style_store")));
+                    let id = match num(0) {
+                        Some(r) if r > 0.0 => unsafe { cell(hook, BLIP_ADD_FOR_RADIUS, &[style, xy, z, u64::from((r as f32).to_bits()), 0]) },
+                        _ => unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) },
+                    } as u32;
+                    let there = unsafe { cell(hook, DOES_BLIP_EXIST, &[u64::from(id)]) } & 0xFF != 0;
+                    format!("blip {id} exists {there}")
+                }
+                "scenario" => match args.first() {
+                    Some(name) => {
+                        let who = if args.get(1) == Some(&"npc") { self.target } else { ped };
+                        let [a, b] = who.cells();
+                        let h = u64::from(crate::model::joaat(name));
+                        unsafe { call(hook, TASK_START_SCENARIO_IN_PLACE_HASH, &[a, b, h, (-1i64) as u64, 1, 0, u64::from((-1.0f32).to_bits()), 0]) };
+                        format!("scenario {name} started")
+                    }
+                    None => "scenario <name> [npc]".into(),
                 },
                 other => format!("unknown order {other}"),
             };

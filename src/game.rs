@@ -348,6 +348,9 @@ mod id {
     pub const GET_NEXT_WEATHER_TYPE_HASH_NAME: u64 = 0x09D5_557C_AEFD_E2C9;
     pub const SET_WEATHER_TYPE: u64 = 0x01F6_A4A5_A6E8_B0E5;
     pub const GET_PLAYER_WANTED_LEVEL: u64 = 0xF674_0262_543A_CD06;
+    /// LinkoArts: the local player's index: what `GET_PLAYER_WANTED_LEVEL` takes (Kerosene's
+    /// `world::wantedLevel`). Given the ped it answered 0 with 3 stars on the HUD (14.12, in game).
+    pub const GET_PLAYER_INDEX: u64 = 0x26A8_372B_B81C_7A4F;
     pub const CLEAR_PLAYER_WANTED_LEVEL: u64 = 0x6D73_8559_B1B4_6693;
     /// Raises only: the wanted level is cleared before it is set again.
     pub const VI_RAISE_PLAYER_WANTED_LEVEL: u64 = 0x88C9_7E5E_37D8_2C5F;
@@ -7667,17 +7670,18 @@ impl Applied {
     }
 }
 
+/// LinkoArts: this player's stars, read by the player's index (not the ped).
+unsafe fn stars(hook: &Hook) -> i32 {
+    let index = unsafe { cell(hook, id::GET_PLAYER_INDEX, &[]) } as u32;
+    (unsafe { cell(hook, id::GET_PLAYER_WANTED_LEVEL, &[u64::from(index)]) } as u32 as i32).clamp(0, 6)
+}
+
 /// The world this game has, as the host sends it.
 unsafe fn world_of(hook: &Hook, ped: Entity) -> World {
     let hour = unsafe { cell(hook, id::GET_CLOCK_HOURS, &[]) } as u32 as i32;
     let minute = unsafe { cell(hook, id::GET_CLOCK_MINUTES, &[]) } as u32 as i32;
     let weather = unsafe { cell(hook, id::GET_NEXT_WEATHER_TYPE_HASH_NAME, &[]) } as u32;
-    let wanted = if ped.valid() {
-        let [a, b] = ped.cells();
-        (unsafe { cell(hook, id::GET_PLAYER_WANTED_LEVEL, &[a, b]) }) as u32 as i32
-    } else {
-        0
-    };
+    let wanted = if ped.valid() { unsafe { stars(hook) } } else { 0 };
     World::at(hour, minute, weather, wanted)
 }
 
