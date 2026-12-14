@@ -6,7 +6,9 @@
 //! * `plugins` — ViceHook, everything loaded from its folder, from any `mods` or `plugins`
 //!   folder (larp's own mod loader: `<exe>\mods`, `%LOCALAPPDATA%\larp\mods`; VISE's
 //!   `runner\plugins`), and any `.asi` wherever it came from;
-//! * `flagged` — known trainers and cheat menus, by their file's name, wherever they are.
+//! * `flagged` — known trainers and cheat menus, by their file's name, wherever they are;
+//! * VISE's live Luau scripts (`scripts\*.luau` beside `vise_core.dll`, run by `vise-luau.asi`;
+//!   not modules of the process, so not seen otherwise): their file names, as plugins.
 //!
 //! `other` (the rest that is neither Windows' nor the game's: overlays, drivers' layers) is
 //! not sent; multiprobe prints it. File names only, as on disk: no folder (a player's user
@@ -145,11 +147,37 @@ mod sys {
     }
 }
 
+/// VISE's live Luau scripts: `scripts\*.luau` beside `vise_core.dll` when `vise-luau.asi` runs
+/// them (`scripts\lib`, `examples` and `.disabled` are not run).
+pub fn luau_scripts(paths: &[PathBuf]) -> Vec<String> {
+    let named = |n: &str| paths.iter().find(|p| file_name(p).eq_ignore_ascii_case(n));
+    let (Some(core), Some(_)) = (named("vise_core.dll"), named("vise-luau.asi")) else { return Vec::new() };
+    let Some(dir) = core.parent().map(|d| d.join("scripts")) else { return Vec::new() };
+    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<String> = read
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.to_lowercase().ends_with(".luau"))
+        .collect();
+    out.sort_by_key(|n| n.to_lowercase());
+    out.truncate(32);
+    out
+}
+
 /// What this process has loaded now (nothing off Windows).
 pub fn now() -> Modules {
     #[cfg(windows)]
     {
-        classify(&sys::loaded(), sys::windows_dir().as_deref(), sys::game_dir().as_deref(), sys::hook_dir().as_deref())
+        let loaded = sys::loaded();
+        let mut m = classify(&loaded, sys::windows_dir().as_deref(), sys::game_dir().as_deref(), sys::hook_dir().as_deref());
+        for script in luau_scripts(&loaded) {
+            if is_trainer(&script) {
+                m.flagged.push(script.clone());
+            }
+            m.plugins.push(script);
+        }
+        m
     }
     #[cfg(not(windows))]
     {
@@ -188,5 +216,21 @@ mod tests {
         assert_eq!(sent, r#"["Achievements.dll","CptnTrainer.dll","Kerosene.asi","MenyooDX12.dll","Multi.asi","ViceHook.dll","vise-menu.asi","worldsmith.dll"]"#);
         assert!(!sent.contains("Someone") && !sent.contains("Discord"), "no folder, no overlay");
         assert!(is_trainer("Menyoo.asi") && is_trainer("my_cheat_menu.dll") && !is_trainer("modmee.asi") && !is_trainer("vicemon.asi"));
+    }
+
+    #[test]
+    fn vises_live_luau_scripts_are_listed() {
+        let root = std::env::temp_dir().join(format!("vise-scripts-{}", std::process::id()));
+        let scripts = root.join("scripts");
+        let _ = std::fs::create_dir_all(scripts.join("lib"));
+        let _ = std::fs::create_dir_all(scripts.join(".disabled"));
+        for f in ["freecam.luau", "perf_hud.luau", "notes.txt", "lib/game_ui.luau", ".disabled/god.luau"] {
+            std::fs::write(scripts.join(f), "").unwrap();
+        }
+        let core = root.join("vise_core.dll");
+        let luau = root.join("plugins").join("vise-luau.asi");
+        assert_eq!(luau_scripts(&[core.clone(), luau]), vec!["freecam.luau", "perf_hud.luau"]);
+        assert!(luau_scripts(&[core]).is_empty(), "no vise-luau: none run");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
