@@ -71,6 +71,8 @@ pub enum Order {
     SpawnPoint,
     /// LinkoArts: a line of the lobby chat (`crate::chat`): `ch` all or near, `text` as typed.
     Chat { ch: String, text: String },
+    /// LinkoArts: an RP server's window order (`rp_*`, `crate::rp::order`), with its fields.
+    Rp { cmd: String, fields: Vec<(String, String)> },
 }
 
 /// One `command.ini`: its id, and the order or why it is not one.
@@ -99,6 +101,8 @@ pub fn parse(text: &str) -> Option<Request> {
     let mut ch = String::new();
     let mut cmd = String::new();
     let mut uid = String::new();
+    // LinkoArts: the other fields, for an RP order.
+    let mut fields: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
         let line = line.trim().trim_start_matches('\u{feff}');
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
@@ -130,7 +134,7 @@ pub fn parse(text: &str) -> Option<Request> {
             "ch" => ch = val,
             "cmd" => cmd = val,
             "uid" => uid = val,
-            _ => {}
+            other => fields.push((other.to_string(), val)),
         }
     }
     if id.is_empty() || id.chars().count() > 64 || id.chars().any(char::is_control) {
@@ -217,6 +221,7 @@ pub fn parse(text: &str) -> Option<Request> {
         "login" => Ok(Order::Login),
         "spawn_point" => Ok(Order::SpawnPoint),
         "chat" => crate::chat::payload(&ch, &said).map(|_| Order::Chat { ch, text: said }),
+        rp if rp.starts_with("rp_") => Ok(Order::Rp { cmd: rp.to_string(), fields }),
         "" => Err("no command".to_string()),
         _ => Err("unknown command".to_string()),
     };
@@ -435,6 +440,12 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
                 return Err("not_connected".into());
             }
             crate::chat::send(&ch, &text)?;
+        }
+        Order::Rp { cmd, fields } => {
+            if !shared.status().connected {
+                return Err("not_connected".into());
+            }
+            crate::rp::order(&cmd, &fields, id, std::time::Instant::now())?;
         }
         Order::Login => {
             if !live.config().enabled {
@@ -656,6 +667,18 @@ mod tests {
         );
         assert_eq!(order("id=1\ncommand=chat\ntext=\n"), Err("chat_empty".into()));
         assert_eq!(order("id=1\ncommand=chat\nch=team\ntext=x\n"), Err("bad_channel".into()));
+        // LinkoArts: an RP window's order: its own fields kept for `crate::rp::order`.
+        assert_eq!(
+            order("id=5\ncommand=rp_offer_answer\noffer=9\nyes=1\n"),
+            Ok(Order::Rp { cmd: "rp_offer_answer".into(), fields: vec![("offer".into(), "9".into()), ("yes".into(), "1".into())] })
+        );
+        assert_eq!(
+            order("id=6\ncommand=rp_char_create\nfirst_name=Иван\nlast_name=Петров\nborn=1990-05-12\nsex=m\n"),
+            Ok(Order::Rp {
+                cmd: "rp_char_create".into(),
+                fields: vec![("first_name".into(), "Иван".into()), ("last_name".into(), "Петров".into()), ("born".into(), "1990-05-12".into()), ("sex".into(), "m".into())]
+            })
+        );
     }
 
     #[test]

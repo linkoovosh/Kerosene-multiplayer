@@ -718,6 +718,18 @@ fn relay(
                 packet = packet.with_model(local.model);
                 // LinkoArts: knocked out on an RP server: the others draw this player lying.
                 packet.dn = crate::rp::is_down();
+                // LinkoArts: who is near, for the build's «передать наличные» (`crate::rp`).
+                if crate::rp::is_rp() {
+                    let near = shared
+                        .peers()
+                        .into_iter()
+                        .map(|(uid, peer)| {
+                            let d = ((peer.p[0] - local.p[0]).powi(2) + (peer.p[1] - local.p[1]).powi(2) + (peer.p[2] - local.p[2]).powi(2)).sqrt();
+                            (uid, peer.name, d)
+                        })
+                        .collect();
+                    crate::rp::set_near(near);
+                }
                 // The host's game owns the clock, the weather and the police;
                 // the other clients copy them (see `game::follow`).
                 if role == HOST
@@ -756,6 +768,11 @@ fn relay(
         // LinkoArts: F10's welcome page: a purchase, or the look saved as the character.
         for ask in shared.take_account_asks() {
             send_account_ask(ws, shared, ask, log)?;
+        }
+        // LinkoArts: the build's RP orders (`crate::rp`).
+        while let Some((op, payload)) = crate::rp::take_outgoing() {
+            (log)(&format!("multi: rp {op}"));
+            ws.send_text(&proto::envelope(op, payload))?;
         }
         // LinkoArts: knocked out on an RP server (`crate::rp`).
         if crate::rp::take_downed() {
@@ -1099,6 +1116,11 @@ fn handle(
 ) -> Result<bool, String> {
     let message = Message::parse(text)?;
     if let Some((code, why)) = message.error() {
+        // LinkoArts: an RP order of the build's refused (`crate::rp`): `answer=` says why.
+        if crate::rp::answered(&message.payload, Some(code)) {
+            (log)(&format!("multi: the server refused {}: {code}", message.text("op")));
+            return Ok(false);
+        }
         // LinkoArts: the spawn point refused (too soon, none here): shown as a notice.
         if message.payload.get("op").and_then(Value::as_str) == Some("spawn_point") {
             (log)(&format!("multi: no spawn point now: {code}"));
@@ -1293,6 +1315,8 @@ fn handle(
             // LinkoArts: what the server kept of this player, put back once per entry (`crate::progress`).
             crate::progress::received(&progress_entry(shared, &message.payload), message.payload.get("profile").unwrap_or(&Value::Null));
             money_of(message.payload.get("profile"));
+            // LinkoArts: an RP server: the account's characters (`crate::rp`).
+            crate::rp::signed_in();
             if let Some(character) = restore.flatten() {
                 restore_character(shared, &character, log);
             }
@@ -1338,6 +1362,8 @@ fn handle(
         }
         "ok" => {
             (log)(&format!("multi: the server did {}", message.text("op")));
+            // LinkoArts: an RP order of the build's (`crate::rp`).
+            crate::rp::answered(&message.payload, None);
             // A change of look bought to be saved: saved now.
             if let Some(id) = shared.update_with(|s| s.account.done(&message.payload)).flatten() {
                 shared.ask_account(AccountAsk::SaveCharacter { id });
@@ -1380,11 +1406,29 @@ fn handle(
             Ok(false)
         }
         "char" => {
+            crate::rp::character(&message.payload);
             rp_char(&message.payload);
+            Ok(false)
+        }
+        "characters" => {
+            crate::rp::characters(&message.payload);
+            Ok(false)
+        }
+        "money_log" => {
+            crate::rp::money_log(&message.payload);
+            Ok(false)
+        }
+        "offer" => {
+            crate::rp::offer(&message.payload, true);
+            Ok(false)
+        }
+        "offer_closed" => {
+            crate::rp::offer(&message.payload, false);
             Ok(false)
         }
         "life" => {
             let p = &message.payload;
+            crate::rp::life_payload(p);
             let word = p.get("state").and_then(Value::as_str).unwrap_or_default();
             (log)(&format!("multi: life {word}"));
             crate::rp::life(word, p.get("left_s").and_then(Value::as_u64), p.get("can_hospital").and_then(Value::as_bool) == Some(true), Instant::now());

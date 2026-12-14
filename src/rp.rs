@@ -10,11 +10,16 @@
 //!   `effect {kind: "revive"}` raises them; `teleport {p, hospital: true}` takes them to a
 //!   hospital, healed. Others see them lying (`dn` in the state packet).
 //! * 0.4 Admin jail: `jail {p, r, left_s}` keeps the player within `r` of `p`; out of it, back.
-//! * `status.ini` `[rp]`: `mode`, `down`, `down_left`, `can_hospital`, `jail_left`.
+//! * The character, the money, its log, an offer, the players near (`char`, `characters`,
+//!   `money_log`, `offer`) for the build's windows, and their orders (`rp_*` of `command.ini`,
+//!   [`order`]) to the server with `rid` = the order's id; the server's `ok`/`error` for it is
+//!   `answer=<id>:<cmd>:ok|error:<code>`.
+//! * `status.ini`: `[rp]`, `[rp_log]`, `[rp_near]`, `[rp_offer]` (the plan, «(14.12)
+//!   welcome-ingame: РП-0, окна билда»).
 //!
 //! No natives here: the state the net thread and the game's fiber share.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -30,9 +35,70 @@ pub struct Jail {
     pub until: Instant,
 }
 
+/// This player's RP character, as the server last said.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Char {
+    pub first_name: String,
+    pub last_name: String,
+    pub born: String,
+    pub sex: String,
+    pub passport: String,
+    pub cash: Option<i64>,
+    pub bank: Option<i64>,
+    pub transfer_left: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LogLine {
+    at: u64,
+    acct: String,
+    delta: i64,
+    after: i64,
+    reason: String,
+    other: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Offer {
+    id: String,
+    kind: String,
+    from: String,
+    amount: i64,
+}
+
+/// How many money log lines are kept.
+const LOG_MOST: usize = 20;
+/// How near another player is listed in `[rp_near]`, metres.
+pub const NEAR: f32 = 10.0;
+/// An order the server has not answered in this long: `timeout`.
+const ANSWER_WAIT: Duration = Duration::from_secs(15);
+/// The orders the build may send.
+const ORDERS: [&str; 7] = ["rp_char_create", "rp_give_cash", "rp_transfer", "rp_offer_answer", "rp_medic", "rp_hospital", "rp_refresh"];
+
 #[derive(Default)]
 struct State {
     rp: bool,
+    /// The character (`None`: none chosen yet) and whether the account has none at all.
+    me: Option<Char>,
+    need_char: bool,
+    medic_called: bool,
+    medic_price: Option<i64>,
+    hospital_price: Option<i64>,
+    /// The last way out of a knockout: its number (grows), how, what it cost.
+    life_end: Option<(u64, String, i64)>,
+    life_ends: u64,
+    jail_kind: String,
+    jail_reason: String,
+    /// The last order answered, and the server's words for it.
+    answer: String,
+    answer_text: String,
+    /// Orders sent, waiting for the server: rid, the order, since.
+    waiting: Vec<(String, String, Instant)>,
+    log: VecDeque<LogLine>,
+    near: Vec<(String, String, f32)>,
+    offer: Option<Offer>,
+    /// Ops for the net thread to send.
+    outbox: VecDeque<(&'static str, Value)>,
     /// uid -> the text over their head.
     tags: HashMap<String, String>,
     /// This player is down, until (the server's clock), and may go to a hospital.
@@ -119,6 +185,7 @@ pub fn life(state_word: &str, left_s: Option<u64>, can_hospital: bool, now: Inst
                     s.raise = true;
                 }
                 s.can_hospital = false;
+                s.medic_called = false;
             }
             _ => {}
         }
@@ -153,11 +220,14 @@ pub fn jail(payload: &Value, now: Instant) {
     let left = payload.get("left_s").and_then(Value::as_u64).unwrap_or(0);
     let at = pos(payload.get("p"));
     let r = payload.get("r").and_then(Value::as_f64).unwrap_or(15.0).clamp(3.0, 500.0) as f32;
+    let (kind, reason) = (text_of(payload, "kind"), text_of(payload, "reason"));
     state(|s| {
         s.jail = match at {
             Some(p) if s.rp && left > 0 => Some(Jail { p, r, until: now + Duration::from_secs(left) }),
             _ => None,
         };
+        s.jail_kind = if kind.is_empty() { "admin".into() } else { kind };
+        s.jail_reason = reason;
     });
 }
 
@@ -221,20 +291,374 @@ pub fn is_peer_down(uid: &str) -> bool {
     state(|s| s.peers_down.contains(uid))
 }
 
-/// `status.ini`'s `[rp]`: nothing off an RP server.
+/// `status.ini`'s `[rp]`, `[rp_log]`, `[rp_near]`, `[rp_offer]`: nothing off an RP server.
 pub fn status_text(now: Instant) -> String {
     state(|s| {
         if !s.rp {
             return String::new();
         }
-        let left = |t: Option<Instant>| t.map_or(String::new(), |t| t.saturating_duration_since(now).as_secs().to_string());
-        format!(
-            "[rp]\nmode=rp\ndown={}\ndown_left={}\ncan_hospital={}\njail_left={}\n",
-            u8::from(s.down_until.is_some()),
+        expire(s, now);
+        let left = |t: Option<Instant>| t.map_or(0, |t| t.saturating_duration_since(now).as_secs());
+        let num = |v: Option<i64>| v.map_or(String::new(), |v| v.to_string());
+        let me = s.me.clone().unwrap_or_default();
+        let jail = s.jail.as_ref().map(|j| j.until);
+        let mut t = String::from("[rp]\nmode=rp\n");
+        t.push_str(&format!("need_char={}\n", u8::from(s.need_char && s.me.is_none())));
+        for (k, v) in [("first_name", &me.first_name), ("last_name", &me.last_name), ("born", &me.born), ("sex", &me.sex), ("passport", &me.passport)] {
+            t.push_str(&format!("{k}={}\n", line(v)));
+        }
+        t.push_str(&format!("cash={}\nbank={}\ntransfer_left={}\n", num(me.cash), num(me.bank), num(me.transfer_left)));
+        t.push_str(&format!(
+            "life={}\nlife_left_s={}\ncan_hospital={}\nmedic_called={}\nmedic_price={}\nhospital_price={}\n",
+            if s.down_until.is_some() { "downed" } else { "alive" },
             left(s.down_until),
             u8::from(s.can_hospital),
-            left(s.jail.as_ref().map(|j| j.until)),
-        )
+            u8::from(s.medic_called),
+            num(s.medic_price),
+            num(s.hospital_price),
+        ));
+        t.push_str(&format!("life_end={}\n", s.life_end.as_ref().map_or(String::new(), |(n, how, paid)| format!("{n}:{how}:{paid}"))));
+        t.push_str(&format!(
+            "jail_left_s={}\njail_kind={}\njail_reason={}\n",
+            left(jail),
+            if jail.is_some() { line(&s.jail_kind) } else { String::new() },
+            if jail.is_some() { line(&s.jail_reason) } else { String::new() },
+        ));
+        t.push_str(&format!("answer={}\nanswer_text={}\n", line(&s.answer), line(&s.answer_text)));
+        for l in &s.log {
+            t.push_str(&format!("[rp_log]\nat={}\nacct={}\ndelta={}\nafter={}\nreason={}\nother={}\n", l.at, line(&l.acct), l.delta, l.after, line(&l.reason), line(&l.other)));
+        }
+        for (uid, name, d) in &s.near {
+            t.push_str(&format!("[rp_near]\nuid={}\nname={}\ndist={d:.1}\n", line(uid), line(name)));
+        }
+        if let Some(o) = &s.offer {
+            t.push_str(&format!("[rp_offer]\nid={}\nkind={}\nfrom={}\namount={}\n", line(&o.id), line(&o.kind), line(&o.from), o.amount));
+        }
+        t
+    })
+}
+
+/// A value on one line of the INI: no line breaks, no control characters.
+fn line(v: &str) -> String {
+    v.chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
+fn text_of(v: &Value, k: &str) -> String {
+    match v.get(k) {
+        Some(Value::String(t)) => line(t),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Orders the server left unanswered too long: `timeout`.
+fn expire(s: &mut State, now: Instant) {
+    if let Some(at) = s.waiting.iter().position(|(_, _, since)| now >= *since + ANSWER_WAIT) {
+        let (rid, cmd, _) = s.waiting.remove(at);
+        s.answer = format!("{rid}:{cmd}:error:timeout");
+        s.answer_text.clear();
+    }
+}
+
+/// After signing in on an RP server: the account's characters asked for.
+pub fn signed_in() {
+    state(|s| {
+        if s.rp {
+            s.outbox.push_back(("character_list", serde_json::json!({})));
+        }
+    });
+}
+
+/// `characters {list: [{id, …}], slots}`: none — one must be made (`need_char`); else the first
+/// is played (RP-0 has one a player).
+pub fn characters(payload: &Value) {
+    let first = payload.get("list").and_then(Value::as_array).and_then(|l| l.first()).and_then(|c| c.get("id")).cloned();
+    state(|s| {
+        if !s.rp {
+            return;
+        }
+        match first {
+            None => {
+                s.need_char = true;
+                s.me = None;
+            }
+            Some(id) => {
+                s.need_char = false;
+                if s.me.is_none() {
+                    s.outbox.push_back(("character_select", serde_json::json!({ "id": id })));
+                }
+            }
+        }
+    });
+}
+
+/// `char {first_name, last_name, born, sex, passport, cash, bank, transfer_left, …}` (`name`
+/// split when the parts are not given): this player's character now. Its `life`, `jail` and
+/// `cash` in the game are the net thread's (`net::rp_char`).
+pub fn character(c: &Value) {
+    if c.is_null() {
+        state(|s| {
+            s.me = None;
+            s.need_char = true;
+        });
+        return;
+    }
+    let mut me = Char {
+        first_name: text_of(c, "first_name"),
+        last_name: text_of(c, "last_name"),
+        born: text_of(c, "born"),
+        sex: text_of(c, "sex"),
+        passport: text_of(c, "passport"),
+        cash: c.get("cash").and_then(Value::as_i64),
+        bank: c.get("bank").and_then(Value::as_i64),
+        transfer_left: c.get("transfer_left").and_then(Value::as_i64),
+    };
+    if me.first_name.is_empty() {
+        let name = text_of(c, "name");
+        let mut parts = name.splitn(2, ' ');
+        me.first_name = parts.next().unwrap_or_default().to_string();
+        me.last_name = parts.next().unwrap_or_default().trim().to_string();
+    }
+    let log = c.get("log").cloned();
+    state(|s| {
+        if !s.rp {
+            return;
+        }
+        // A `char` with only some fields (the money changed) keeps the rest.
+        if let Some(old) = &s.me {
+            for (new, old) in [(&mut me.first_name, &old.first_name), (&mut me.last_name, &old.last_name), (&mut me.born, &old.born), (&mut me.sex, &old.sex), (&mut me.passport, &old.passport)] {
+                if new.is_empty() {
+                    *new = old.clone();
+                }
+            }
+            me.cash = me.cash.or(old.cash);
+            me.bank = me.bank.or(old.bank);
+            me.transfer_left = me.transfer_left.or(old.transfer_left);
+        }
+        s.me = Some(me);
+        s.need_char = false;
+    });
+    if let Some(log) = log {
+        money_log(&serde_json::json!({ "list": log }));
+    }
+}
+
+/// `money_log {list: [{at, acct, delta, after, reason, other}]}`: the last [`LOG_MOST`], oldest first.
+pub fn money_log(payload: &Value) {
+    let mut lines: Vec<LogLine> = payload
+        .get("list")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|l| LogLine {
+            at: l.get("at").and_then(Value::as_u64).unwrap_or(0),
+            acct: text_of(l, "acct"),
+            delta: l.get("delta").and_then(Value::as_i64).unwrap_or(0),
+            after: l.get("after").and_then(Value::as_i64).unwrap_or(0),
+            reason: text_of(l, "reason"),
+            other: text_of(l, "other"),
+        })
+        .collect();
+    lines.sort_by_key(|l| l.at);
+    let skip = lines.len().saturating_sub(LOG_MOST);
+    state(|s| {
+        if s.rp {
+            s.log = lines.into_iter().skip(skip).collect();
+        }
+    });
+}
+
+/// `offer {id, kind, from, amount}`: someone offers this player something; `offer_closed {id}`
+/// (or an `offer` with no id): no longer.
+pub fn offer(payload: &Value, open: bool) {
+    let id = text_of(payload, "id");
+    state(|s| {
+        if !s.rp {
+            return;
+        }
+        if open && !id.is_empty() {
+            s.offer = Some(Offer { id, kind: text_of(payload, "kind"), from: text_of(payload, "from"), amount: payload.get("amount").and_then(Value::as_i64).unwrap_or(0) });
+        } else if s.offer.as_ref().is_some_and(|o| id.is_empty() || o.id == id) {
+            s.offer = None;
+        }
+    });
+}
+
+/// The players near this one: (uid, their RP name or nickname, metres), nearest first.
+pub fn set_near(mut near: Vec<(String, String, f32)>) {
+    near.retain(|(_, _, d)| d.is_finite() && *d <= NEAR);
+    near.sort_by(|a, b| a.2.total_cmp(&b.2));
+    near.truncate(8);
+    state(|s| {
+        s.near = if s.rp {
+            near.into_iter().map(|(uid, name, d)| {
+                let name = s.tags.get(&uid).map(|t| t.split(" · ").next().unwrap_or_default().to_string()).unwrap_or(name);
+                (uid, name, d)
+            }).collect()
+        } else {
+            Vec::new()
+        };
+    });
+}
+
+/// The extra fields of `life` (`medic_called`, prices, how the last knockout ended).
+fn life_extra(s: &mut State, p: &Value) {
+    if let Some(v) = p.get("medic_called").and_then(Value::as_bool) {
+        s.medic_called = v;
+    }
+    if let Some(v) = p.get("medic_price").and_then(Value::as_i64) {
+        s.medic_price = Some(v);
+    }
+    if let Some(v) = p.get("hospital_price").and_then(Value::as_i64) {
+        s.hospital_price = Some(v);
+    }
+    if let Some(how) = p.get("end").and_then(Value::as_str) {
+        s.life_ends += 1;
+        s.life_end = Some((s.life_ends, line(how), p.get("charged").and_then(Value::as_i64).unwrap_or(0)));
+    }
+}
+
+/// `life {…}`'s fields beyond the state (the net thread calls [`life`] for that).
+pub fn life_payload(p: &Value) {
+    state(|s| {
+        if s.rp {
+            life_extra(s, p);
+            if s.down_until.is_none() {
+                s.medic_called = false;
+            }
+        }
+    });
+}
+
+/// A `command.ini` order of the build's (`rp_*`), with the order's other fields: checked here,
+/// sent with `rid` = `id`. `Err`: refused at once (`command=<id>:error:<code>`).
+pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> Result<(), String> {
+    let get = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+    let amount = || get("amount").parse::<i64>().ok().filter(|a| (1..=100_000_000).contains(a)).ok_or_else(|| "bad_amount".to_string());
+    if !ORDERS.contains(&cmd) {
+        return Err("unknown command".into());
+    }
+    state(|s| {
+        if !s.rp {
+            return Err("not_rp".to_string());
+        }
+        expire(s, now);
+        if s.waiting.iter().any(|(_, c, _)| c == cmd) {
+            return Err("busy".to_string());
+        }
+        let me = s.me.clone();
+        let (op, mut payload) = match cmd {
+            "rp_char_create" => {
+                if me.is_some() {
+                    return Err("has_char".into());
+                }
+                let (first, last) = (get("first_name"), get("last_name"));
+                if !good_name(&first) || !good_name(&last) {
+                    return Err("bad_name".into());
+                }
+                let born = get("born");
+                if !good_born(&born) {
+                    return Err("bad_born".into());
+                }
+                let sex = get("sex").to_ascii_lowercase();
+                if sex != "m" && sex != "f" {
+                    return Err("bad_sex".into());
+                }
+                ("character_create", serde_json::json!({ "first_name": first, "last_name": last, "born": born, "sex": sex }))
+            }
+            "rp_give_cash" => {
+                let (to, amount) = (get("to"), amount()?);
+                if to.is_empty() || to.len() > 64 {
+                    return Err("too_far".into());
+                }
+                if me.as_ref().and_then(|m| m.cash).is_some_and(|c| amount > c) {
+                    return Err("not_enough".into());
+                }
+                ("give_cash", serde_json::json!({ "to": to, "amount": amount }))
+            }
+            "rp_transfer" => {
+                let (to, amount) = (get("to_passport"), amount()?);
+                if to.is_empty() || to.len() > 16 || !to.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                    return Err("no_passport".into());
+                }
+                if me.as_ref().is_some_and(|m| m.passport == to) {
+                    return Err("self".into());
+                }
+                if me.as_ref().and_then(|m| m.bank).is_some_and(|b| amount > b) {
+                    return Err("not_enough".into());
+                }
+                ("transfer", serde_json::json!({ "to_passport": to, "amount": amount }))
+            }
+            "rp_offer_answer" => {
+                let offer = get("offer");
+                if s.offer.as_ref().is_none_or(|o| o.id != offer) {
+                    return Err("offer_gone".into());
+                }
+                let yes = matches!(get("yes").as_str(), "1" | "yes" | "true" | "on");
+                let id: Value = offer.parse::<u64>().map(Value::from).unwrap_or(Value::from(offer.clone()));
+                s.offer = None;
+                ("offer_answer", serde_json::json!({ "id": id, "yes": yes }))
+            }
+            "rp_medic" => {
+                if s.down_until.is_none() {
+                    return Err("not_downed".into());
+                }
+                ("medic_call", serde_json::json!({}))
+            }
+            "rp_hospital" => {
+                if s.down_until.is_none() {
+                    return Err("not_downed".into());
+                }
+                if !s.can_hospital {
+                    return Err("too_soon".into());
+                }
+                ("hospital", serde_json::json!({}))
+            }
+            _ => ("money_log", serde_json::json!({})),
+        };
+        payload["rid"] = Value::from(id);
+        s.outbox.push_back((op, payload));
+        s.waiting.push((id.to_string(), cmd.to_string(), now));
+        Ok(())
+    })
+}
+
+fn good_name(n: &str) -> bool {
+    let count = n.chars().count();
+    (2..=20).contains(&count) && n.chars().all(|c| c.is_alphabetic() || c == '-' || c == '\'')
+}
+
+fn good_born(b: &str) -> bool {
+    let parts: Vec<&str> = b.split('-').collect();
+    let [y, m, d] = parts.as_slice() else { return false };
+    let (Ok(y), Ok(m), Ok(d)) = (y.parse::<u32>(), m.parse::<u32>(), d.parse::<u32>()) else { return false };
+    y.to_string().len() == 4 && (1900..=2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d)
+}
+
+/// The net thread: the next op to send.
+pub fn take_outgoing() -> Option<(&'static str, Value)> {
+    state(|s| s.outbox.pop_front())
+}
+
+/// The server's `ok {op, rid, …}` or `error {op, rid, code, message}`: `true` when it answers an
+/// order of the build's (then `answer=` says it).
+pub fn answered(payload: &Value, error: Option<&str>) -> bool {
+    let rid = text_of(payload, "rid");
+    if rid.is_empty() {
+        return false;
+    }
+    state(|s| {
+        let Some(at) = s.waiting.iter().position(|(r, _, _)| *r == rid) else { return false };
+        let (rid, cmd, _) = s.waiting.remove(at);
+        s.answer = match error {
+            None => format!("{rid}:{cmd}:ok"),
+            Some(code) => format!("{rid}:{cmd}:error:{}", line(code)),
+        };
+        s.answer_text = text_of(payload, "message");
+        if error.is_none() && cmd == "rp_medic" {
+            s.medic_called = true;
+        }
+        true
     })
 }
 
@@ -285,7 +709,7 @@ mod tests {
         assert!(fell(now), "still down: not told again");
         assert!(!take_downed());
         life("downed", Some(120), true, now);
-        assert!(status_text(now).contains("down=1\ndown_left=120\ncan_hospital=1\n"));
+        assert!(status_text(now).contains("life=downed\nlife_left_s=120\ncan_hospital=1\n"));
         assert_eq!(crate::perks::check("x", "").unwrap_err(), "downed");
         // Revived.
         life("alive", None, false, now);
@@ -299,7 +723,7 @@ mod tests {
         // The jail, until its time is up.
         jail(&json!({ "p": [1, 2, 3], "r": 10, "left_s": 60 }), now);
         assert_eq!(jail_now(now).map(|j| (j.p, j.r)), Some(([1.0, 2.0, 3.0], 10.0)));
-        assert!(status_text(now).contains("jail_left=60\n"));
+        assert!(status_text(now).contains("jail_left_s=60\njail_kind=admin\n"));
         assert_eq!(crate::perks::check("x", "").unwrap_err(), "jailed");
         assert_eq!(jail_now(now + Duration::from_secs(61)), None);
         jail(&json!({}), now);
@@ -309,6 +733,89 @@ mod tests {
         assert!(is_peer_down("u2"));
         peer_down("u2", false);
         assert!(!is_peer_down("u2"));
+        reset();
+    }
+
+    fn f(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn the_windows_orders_the_character_the_money_and_the_answers() {
+        let _perks = crate::perks::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        reset();
+        assert_eq!(order("rp_refresh", &[], "1", now), Err("not_rp".into()));
+        welcome(Some(&json!({ "mode": "rp" })));
+        // Signed in: the characters asked for; none: one to make.
+        signed_in();
+        assert_eq!(take_outgoing().map(|(op, _)| op), Some("character_list"));
+        characters(&json!({ "list": [], "slots": 1 }));
+        assert!(status_text(now).contains("need_char=1\n"));
+        let make = |born: &str, sex: &str| order("rp_char_create", &f(&[("first_name", "Иван"), ("last_name", "Петров"), ("born", born), ("sex", sex)]), "10", now);
+        assert_eq!(make("1990-13-01", "m"), Err("bad_born".into()));
+        assert_eq!(make("1990-05-12", "x"), Err("bad_sex".into()));
+        assert_eq!(order("rp_char_create", &f(&[("first_name", "И"), ("last_name", "Петров"), ("born", "1990-05-12"), ("sex", "m")]), "10", now), Err("bad_name".into()));
+        assert_eq!(make("1990-05-12", "m"), Ok(()));
+        let (op, p) = take_outgoing().unwrap();
+        assert_eq!((op, p["rid"].as_str(), p["first_name"].as_str(), p["sex"].as_str()), ("character_create", Some("10"), Some("Иван"), Some("m")));
+        assert_eq!(make("1990-05-12", "m"), Err("busy".into()), "one at a time");
+        // Done: the server's ok and the character.
+        assert!(answered(&json!({ "op": "character_create", "rid": "10" }), None));
+        assert!(!answered(&json!({ "op": "buy", "rid": "77" }), None), "not one of these");
+        character(&json!({ "first_name": "Иван", "last_name": "Петров", "born": "1990-05-12", "sex": "m", "passport": "123456", "cash": 1200, "bank": 45000 }));
+        let t = status_text(now);
+        assert!(t.contains("need_char=0\nfirst_name=Иван\nlast_name=Петров\nborn=1990-05-12\nsex=m\npassport=123456\ncash=1200\nbank=45000\ntransfer_left=\n"), "{t}");
+        assert!(t.contains("answer=10:rp_char_create:ok\n"));
+        assert_eq!(make("1990-05-12", "m"), Err("has_char".into()));
+        // Only the money changed: the rest kept.
+        character(&json!({ "cash": 900 }));
+        assert!(status_text(now).contains("passport=123456\ncash=900\nbank=45000\n"));
+        // Money orders.
+        assert_eq!(order("rp_transfer", &f(&[("to_passport", "654321"), ("amount", "0")]), "11", now), Err("bad_amount".into()));
+        assert_eq!(order("rp_transfer", &f(&[("to_passport", "654321"), ("amount", "50000")]), "11", now), Err("not_enough".into()));
+        assert_eq!(order("rp_transfer", &f(&[("to_passport", "123456"), ("amount", "5")]), "11", now), Err("self".into()));
+        assert_eq!(order("rp_give_cash", &f(&[("to", "u2"), ("amount", "901")]), "12", now), Err("not_enough".into()));
+        assert_eq!(order("rp_transfer", &f(&[("to_passport", "654321"), ("amount", "500")]), "11", now), Ok(()));
+        assert_eq!(take_outgoing().map(|(op, p)| (op, p["amount"].as_i64())), Some(("transfer", Some(500))));
+        assert!(answered(&json!({ "op": "transfer", "rid": "11", "code": "daily_limit", "message": "Лимит на сегодня" }), Some("daily_limit")));
+        let t = status_text(now);
+        assert!(t.contains("answer=11:rp_transfer:error:daily_limit\nanswer_text=Лимит на сегодня\n"), "{t}");
+        // Unanswered: a timeout.
+        assert_eq!(order("rp_refresh", &[], "13", now), Ok(()));
+        assert_eq!(take_outgoing().map(|(op, _)| op), Some("money_log"));
+        assert!(status_text(now + Duration::from_secs(16)).contains("answer=13:rp_refresh:error:timeout\n"));
+        // The log: the last twenty, oldest first.
+        let list: Vec<Value> = (0..25).map(|i| json!({ "at": 1000 + i, "acct": "bank", "delta": -1, "after": i, "reason": "transfer", "other": "654321" })).collect();
+        money_log(&json!({ "list": list }));
+        let t = status_text(now);
+        assert_eq!(t.matches("[rp_log]").count(), 20);
+        assert!(t.contains("[rp_log]\nat=1005\nacct=bank\ndelta=-1\nafter=5\nreason=transfer\nother=654321\n"));
+        // An offer, answered.
+        offer(&json!({ "id": 9, "kind": "cash", "from": "Анна Смирнова", "amount": 500 }), true);
+        assert!(status_text(now).contains("[rp_offer]\nid=9\nkind=cash\nfrom=Анна Смирнова\namount=500\n"));
+        assert_eq!(order("rp_offer_answer", &f(&[("offer", "8"), ("yes", "1")]), "14", now), Err("offer_gone".into()));
+        assert_eq!(order("rp_offer_answer", &f(&[("offer", "9"), ("yes", "1")]), "14", now), Ok(()));
+        assert_eq!(take_outgoing().map(|(op, p)| (op, p["id"].as_u64(), p["yes"].as_bool())), Some(("offer_answer", Some(9), Some(true))));
+        assert!(!status_text(now).contains("[rp_offer]"));
+        // Knockout orders.
+        assert_eq!(order("rp_medic", &[], "15", now), Err("not_downed".into()));
+        assert!(fell(now));
+        life("downed", Some(100), false, now);
+        life_payload(&json!({ "state": "downed", "medic_price": 300, "hospital_price": 600 }));
+        assert_eq!(order("rp_hospital", &[], "16", now), Err("too_soon".into()));
+        assert_eq!(order("rp_medic", &[], "15", now), Ok(()));
+        assert!(answered(&json!({ "op": "medic_call", "rid": "15" }), None));
+        assert!(status_text(now).contains("life=downed\nlife_left_s=100\ncan_hospital=0\nmedic_called=1\nmedic_price=300\nhospital_price=600\nlife_end=\n"));
+        life_payload(&json!({ "state": "alive", "end": "medic", "charged": 300 }));
+        life("alive", None, false, now);
+        assert!(status_text(now).contains("life=alive\nlife_left_s=0\ncan_hospital=0\nmedic_called=0\nmedic_price=300\nhospital_price=600\nlife_end=1:medic:300\n"));
+        // The players near: RP names, nearest first, none beyond NEAR.
+        tags(&json!({ "tags": [{ "uid": "u2", "name": "Анна Смирнова", "passport": "654321" }] }));
+        set_near(vec![("u3".into(), "Bob".into(), 30.0), ("u4".into(), "Cid".into(), 4.0), ("u2".into(), "ann".into(), 2.1)]);
+        assert!(status_text(now).contains("[rp_near]\nuid=u2\nname=Анна Смирнова\ndist=2.1\n[rp_near]\nuid=u4\nname=Cid\ndist=4.0\n"));
+        assert!(!status_text(now).contains("Bob"));
         reset();
     }
 }

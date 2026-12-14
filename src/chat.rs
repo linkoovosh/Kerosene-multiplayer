@@ -31,6 +31,8 @@ const OUTBOX_MOST: usize = 8;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Line {
+    /// LinkoArts: `try`'s outcome, as the server decided it.
+    pub ok: Option<bool>,
     pub n: u64,
     pub at: u64,
     pub ch: String,
@@ -110,10 +112,17 @@ fn one_line(text: &str, most: usize) -> String {
 
 /// A message to send, checked as the server would: `ch` all or near, one line, not empty, at
 /// most 200 characters. The `chat` payload, or the code the server would refuse it with.
+/// An RP server's chat channels: said aloud (15 m), shouted (40 m), whispered (3 m), the
+/// character's acts (`me`, `do`, `try`, whose outcome the server decides) and out of character.
+pub const RP_CHANNELS: [&str; 7] = ["say", "shout", "whisper", "me", "do", "try", "ooc"];
+
 pub fn payload(ch: &str, text: &str) -> Result<Value, String> {
-    let ch = match ch.trim().to_ascii_lowercase().as_str() {
+    let lower = ch.trim().to_ascii_lowercase();
+    let ch = match lower.as_str() {
         "" | "all" => "all",
         "near" => "near",
+        // LinkoArts: an RP server's channels (`crate::rp`), only there.
+        rp if RP_CHANNELS.contains(&rp) && crate::rp::is_rp() => rp,
         _ => return Err("bad_channel".into()),
     };
     let text = one_line(text, usize::MAX);
@@ -159,7 +168,12 @@ pub fn heard(payload: &Value, me: &str) {
     let line = Line {
         n: 0,
         at: payload.get("at").and_then(Value::as_u64).unwrap_or_else(unix_now),
-        ch: if payload.get("ch").and_then(Value::as_str) == Some("near") { "near" } else { "all" }.into(),
+        ch: match payload.get("ch").and_then(Value::as_str) {
+            Some(ch) if ch == "near" || RP_CHANNELS.contains(&ch) => ch,
+            _ => "all",
+        }
+        .into(),
+        ok: payload.get("ok").and_then(Value::as_bool),
         name: if name.is_empty() { one_line(from, 12) } else { name },
         admin: payload.get("admin").and_then(Value::as_bool).unwrap_or(false),
         mine: !me.is_empty() && from == me,
@@ -306,14 +320,16 @@ pub fn status_text(connected: bool) -> String {
         }
         for l in &s.lines {
             text.push_str(&format!(
-                "[chat_line]\nn={}\nat={}\nch={}\nname={}\nadmin={}\nmine={}\ntext={}\n",
+                "[chat_line]\nn={}\nat={}\nch={}\nname={}\nadmin={}\nmine={}\ntext={}\n{}",
                 l.n,
                 l.at,
                 l.ch,
                 l.name,
                 u8::from(l.admin),
                 u8::from(l.mine),
-                l.text
+                l.text,
+                // LinkoArts: `try`'s outcome, only on such a line.
+                l.ok.map_or(String::new(), |ok| format!("ok={}\n", u8::from(ok)))
             ));
         }
         for n in &s.notices {
@@ -361,13 +377,16 @@ mod tests {
         assert!(text.starts_with("[chat]\nseq=2\nmuted_until=\nerror=\n"), "{text}");
         assert!(text.contains("[chat_line]\nn=1\nat=1797225158\nch=all\nname=Ann\nadmin=0\nmine=1\ntext=привет\n"), "{text}");
         assert!(text.contains("[chat_line]\nn=2\nat=1797225159\nch=near\nname=Bob X\nadmin=1\nmine=0\ntext=hi there\n"), "{text}");
+        // LinkoArts: an RP server's `try`, its outcome after the text.
+        heard(&json!({ "from": "u2", "name": "Анна Смирнова", "ch": "try", "text": "открыть дверь", "ok": false, "at": 1797225160u64 }), "u1");
+        assert!(status_text(true).contains("ch=try\nname=Анна Смирнова\nadmin=0\nmine=0\ntext=открыть дверь\nok=0\n"));
 
         for i in 0..40 {
             heard(&json!({ "from": "u2", "name": "Bob", "text": format!("m{i}") }), "u1");
         }
         let text = status_text(true);
         assert_eq!(text.matches("[chat_line]").count(), LINES);
-        assert!(text.contains("seq=42\n") && text.contains("text=m39\n") && !text.contains("text=m9\n"));
+        assert!(text.contains("seq=43\n") && text.contains("text=m39\n") && !text.contains("text=m9\n"));
 
         notice(&json!({ "kind": "warn", "title": "Перезапуск сервера", "text": "Через 5 мин.", "message": "Через 5 мин.", "code": "warn" }));
         notice(&json!({ "code": "info", "message": "старый сервер" }));
@@ -387,7 +406,7 @@ mod tests {
         assert!(!is_refusal(&json!({ "op": "buy" })));
         refused("rate_limited", &json!({ "op": "chat", "code": "rate_limited", "message": "Слишком часто: подождите 1 с.", "retry_ms": 640 }));
         let text = status_text(true);
-        assert!(text.contains("error=rate_limited:Слишком часто: подождите 1 с.:42\n"), "{text}");
+        assert!(text.contains("error=rate_limited:Слишком часто: подождите 1 с.:43\n"), "{text}");
         assert!(text.contains("error_code=rate_limited\n") && text.contains("retry_ms=640\n"));
         refused("muted", &json!({ "op": "chat", "code": "muted", "message": "Чат закрыт для вас до 20:00.", "until": 4102444800u64 }));
         assert!(status_text(true).contains("muted_until=4102444800\n"));
@@ -407,7 +426,7 @@ mod tests {
         assert_eq!(status_text(false), "");
         clear();
         let text = status_text(true);
-        assert!(text.starts_with("[chat]\nseq=42\n") && !text.contains("[chat_line]") && !text.contains("[notice]"));
+        assert!(text.starts_with("[chat]\nseq=43\n") && !text.contains("[chat_line]") && !text.contains("[notice]"));
         assert!(outgoing().is_empty(), "what was not sent is not sent in the next lobby");
         reset();
     }
