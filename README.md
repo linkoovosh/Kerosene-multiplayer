@@ -10,6 +10,15 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.11: no shapes stutter, money without a bank item
+
+- The body of one's own character was read with one memory check per body control (171 system calls a
+  second, 130-220 ms passes); now one check per list. The search for Modmee's copies (seconds, every 5 s, with
+  other players in the lobby) is one check per section.
+- A save with no bank item (the shared online start): the wallet holds up to $20 000 and is topped up from the
+  server after each spend; the rest stays on the server (`money_game=` beside `money=` in `[account]`).
+- Research orders (`story_debug`, `Multi\debug.txt`) are never obeyed on a server with accounts.
+
 ### linkoarts.10: no crash when the plugins are reloaded
 
 - Reloading the plugins (ViceHook's reload key, Insert by default, or Kerosene after a language change)
