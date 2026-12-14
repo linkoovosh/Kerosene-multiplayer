@@ -105,6 +105,9 @@ const ORDERS: [&str; 10] = [
     "rp_revive",
     "rp_refresh",
 ];
+/// How often `money_log` is asked for: the server reads it once in 3 s a player
+/// (`READ_EVERY_MS`), a sooner one is refused (`rate_limited`).
+const LOG_EVERY: Duration = Duration::from_millis(3500);
 /// How long after a knockout ends a `char` still tells what it cost.
 const CHARGE_WAIT: Duration = Duration::from_secs(10);
 
@@ -133,6 +136,10 @@ struct State {
     /// Orders sent, waiting for the server: rid, the order, since, the op it went as.
     waiting: Vec<(String, String, Instant, &'static str)>,
     log: VecDeque<LogLine>,
+    /// The money log to be asked for again (the money changed, the build asked), and when it last
+    /// was: no sooner than [`LOG_EVERY`] after.
+    log_want: bool,
+    log_sent: Option<Instant>,
     near: Vec<(String, String, f32)>,
     offer: Option<Offer>,
     /// Ops for the net thread to send.
@@ -522,6 +529,10 @@ pub fn character(c: &Value) {
         if !s.rp {
             return;
         }
+        // The first character, or its money changed (any operation: this player's, another's
+        // gift, a charge): the log is asked for again, `[rp_log]` written from it whole.
+        let money = |c: &Char| (c.cash, c.bank);
+        let before = s.me.as_ref().map(money);
         // A `char` with only some fields (the money changed) keeps the rest.
         if let Some(old) = &s.me {
             for (new, old) in [(&mut me.first_name, &old.first_name), (&mut me.last_name, &old.last_name), (&mut me.born, &old.born), (&mut me.sex, &old.sex), (&mut me.passport, &old.passport)] {
@@ -532,6 +543,9 @@ pub fn character(c: &Value) {
             me.cash = me.cash.or(old.cash);
             me.bank = me.bank.or(old.bank);
             me.transfer_left = me.transfer_left.or(old.transfer_left);
+        }
+        if before.is_none_or(|b| b != money(&me)) {
+            s.log_want = true;
         }
         s.me = Some(me);
         s.need_char = false;
@@ -564,11 +578,21 @@ pub fn money_log(payload: &Value) {
             other_name: text_of(l, "other_name"),
         })
         .collect();
+    // The server's list is newest first: turned over, so lines of the same second (a deposit's
+    // two) stay in the order they were made.
+    lines.reverse();
     lines.sort_by_key(|l| l.at);
     let skip = lines.len().saturating_sub(LOG_MOST);
     state(|s| {
         if s.rp {
             s.log = lines.into_iter().skip(skip).collect();
+            // The build's «обновить» (`rp_refresh`) is answered by the list itself: the server's
+            // carries no rid.
+            if let Some(at) = s.waiting.iter().position(|(_, _, _, op)| *op == "money_log") {
+                let (rid, cmd, _, _) = s.waiting.remove(at);
+                s.answer = format!("{rid}:{cmd}:ok");
+                s.answer_text.clear();
+            }
         }
     });
 }
@@ -680,6 +704,14 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
             return Err("not_rp".to_string());
         }
         expire(s, now);
+        // «Обновить»: one at a time to the server, paced (`LOG_EVERY`); a second while one is
+        // waiting takes its place, the newest is the one answered.
+        if cmd == "rp_refresh" {
+            s.log_want = true;
+            s.waiting.retain(|(_, c, _, _)| c != cmd);
+            s.waiting.push((id.to_string(), cmd.to_string(), now, "money_log"));
+            return Ok(());
+        }
         if s.waiting.iter().any(|(_, c, _, _)| c == cmd) {
             return Err("busy".to_string());
         }
@@ -769,7 +801,7 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
                 }
                 ("hospital", serde_json::json!({}))
             }
-            _ => ("money_log", serde_json::json!({})),
+            _ => return Err("unknown command".into()),
         };
         payload["rid"] = Value::from(id);
         s.outbox.push_back((op, payload));
@@ -798,7 +830,23 @@ fn good_born(b: &str) -> bool {
 
 /// The net thread: the next op to send.
 pub fn take_outgoing() -> Option<(&'static str, Value)> {
-    state(|s| s.outbox.pop_front())
+    take_outgoing_at(Instant::now())
+}
+
+/// [`take_outgoing`] at `now`: the orders first, then the money log when it is wanted and the
+/// server will read it.
+fn take_outgoing_at(now: Instant) -> Option<(&'static str, Value)> {
+    state(|s| {
+        if let Some(next) = s.outbox.pop_front() {
+            return Some(next);
+        }
+        if s.rp && s.log_want && s.me.is_some() && s.log_sent.is_none_or(|t| now >= t + LOG_EVERY) {
+            s.log_want = false;
+            s.log_sent = Some(now);
+            return Some(("money_log", serde_json::json!({})));
+        }
+        None
+    })
 }
 
 /// The server's `ok {op, rid, …}` or `error {op, rid, code, message}`: `true` when it answers an
@@ -811,6 +859,12 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
     }
     state(|s| {
         // By `rid`; an answer without one (`offer_answer`'s, 14.12) by its op.
+        // The money log asked for too soon (`rate_limited`): asked again [`LOG_EVERY`] after the
+        // refused one, the build's refresh still waiting for it.
+        if op == "money_log" && rid.is_empty() && error == Some("rate_limited") {
+            s.log_want = true;
+            return true;
+        }
         let at = if rid.is_empty() { s.waiting.iter().position(|(_, _, _, o)| *o == op) } else { s.waiting.iter().position(|(r, _, _, _)| *r == rid) };
         let Some(at) = at else { return false };
         let (rid, cmd, _, _) = s.waiting.remove(at);
@@ -821,6 +875,11 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
         s.answer_text = text_of(payload, "message");
         if error.is_none() && cmd == "rp_medic" {
             s.medic_called = true;
+        }
+        // Money moved: its lines read again (a `char` with the new sums asks too; this, when the
+        // server sends none).
+        if error.is_none() && matches!(cmd.as_str(), "rp_give_cash" | "rp_transfer" | "rp_deposit" | "rp_withdraw" | "rp_offer_answer" | "rp_revive" | "rp_hospital") {
+            s.log_want = true;
         }
         true
     })
@@ -924,6 +983,60 @@ mod tests {
 
     fn f(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn the_money_log_is_read_again_after_every_operation_whole() {
+        let _perks = crate::perks::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_millis(s);
+        reset();
+        welcome(Some(&json!({ "mode": "rp" })));
+        // The character: its log asked for once.
+        character(&json!({ "first_name": "Иван", "last_name": "Петров", "passport": "123456", "cash": 1000, "bank": 0 }));
+        assert_eq!(take_outgoing_at(at(0)).map(|(op, _)| op), Some("money_log"));
+        assert_eq!(take_outgoing_at(at(10)), None);
+        let first = json!({ "list": [{ "at": 100, "acct": "cash", "delta": 1000, "after": 1000, "reason": "from_account" }] });
+        money_log(&first);
+        // Home opened: «обновить»; the server answers its money_log with no rid.
+        assert_eq!(order("rp_refresh", &[], "1", at(500)), Ok(()));
+        assert_eq!(take_outgoing_at(at(600)), None, "not sooner than the server reads it");
+        assert_eq!(take_outgoing_at(at(3500)).map(|(op, _)| op), Some("money_log"));
+        money_log(&first);
+        assert!(status_text(at(3600)).contains("answer=1:rp_refresh:ok
+"), "the list itself answers it");
+        // «Положить на счёт» $300, then «обновить» at once (the owner's test): not `busy`.
+        assert_eq!(order("rp_deposit", &f(&[("amount", "300")]), "2", at(4000)), Ok(()));
+        assert_eq!(take_outgoing_at(at(4000)).map(|(op, _)| op), Some("deposit"));
+        assert_eq!(order("rp_refresh", &[], "3", at(4100)), Ok(()));
+        assert_eq!(order("rp_refresh", &[], "4", at(4200)), Ok(()), "a second takes the first's place");
+        assert!(answered(&json!({ "op": "deposit", "rid": "2" }), None));
+        character(&json!({ "cash": 700, "bank": 300 }));
+        // Asked again too soon after all (another's clock): `rate_limited`, asked once more later.
+        assert_eq!(take_outgoing_at(at(7000)).map(|(op, _)| op), Some("money_log"));
+        assert!(answered(&json!({ "op": "money_log", "code": "rate_limited" }), Some("rate_limited")));
+        assert!(!status_text(at(7100)).contains("rp_refresh:error"), "still waiting, not refused");
+        assert_eq!(take_outgoing_at(at(7100)), None);
+        assert_eq!(take_outgoing_at(at(10_500)).map(|(op, _)| op), Some("money_log"));
+        // The server's list, newest first: the deposit's two lines of one second, in order.
+        money_log(&json!({ "list": [
+            { "at": 200, "acct": "bank", "delta": 300, "after": 300, "reason": "deposit" },
+            { "at": 200, "acct": "cash", "delta": -300, "after": 700, "reason": "deposit" },
+            { "at": 100, "acct": "cash", "delta": 1000, "after": 1000, "reason": "from_account" },
+        ] }));
+        let t = status_text(at(7200));
+        assert_eq!(t.matches("[rp_log]").count(), 3, "{t}");
+        let order_of = |needle: &str| t.find(needle).unwrap();
+        assert!(order_of("delta=1000") < order_of("acct=cash\ndelta=-300") && order_of("acct=cash\ndelta=-300") < order_of("acct=bank\ndelta=300"), "{t}");
+        assert!(t.contains("answer=4:rp_refresh:ok\n"), "{t}");
+        // Money from someone else (a `char` with new sums only): the log read again too.
+        character(&json!({ "cash": 800 }));
+        assert_eq!(take_outgoing_at(at(14_000)).map(|(op, _)| op), Some("money_log"));
+        // A `char` with nothing changed asks for nothing (the server sends one with each log).
+        character(&json!({ "cash": 800 }));
+        assert_eq!(take_outgoing_at(at(30_000)), None);
+        reset();
     }
 
     #[test]
