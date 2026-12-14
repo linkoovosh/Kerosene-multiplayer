@@ -5264,7 +5264,7 @@ unsafe fn tick(
     made.extend(sync.police_entities());
     part_done(16, &mut part_at);
     // LinkoArts: what the Home menu sold (`crate::perks`): a car, a teleport.
-    unsafe { perks.tick(hook, cfg, spawner, ped, now) };
+    unsafe { perks.tick(hook, shared, cfg, spawner, ped, now) };
     part_done(18, &mut part_at);
     // The world's peds and vehicles: ours out when we are the host, the host's
     // in when we are a client.

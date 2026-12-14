@@ -339,6 +339,10 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
         Order::Buy { item, arg, save } => {
             let status = shared.status();
             crate::shop::check_buy(&status.account, status.connected, &item, &arg, shared.waypoint())?;
+            // LinkoArts: what this game can carry out (`crate::perks`): in perks.ini, perks=1, not busy.
+            if crate::perks::is_perk(&item) {
+                crate::perks::check(&item, &arg)?;
+            }
             shared.ask_account(AccountAsk::Buy { id: id.to_string(), item, arg, save });
         }
         Order::AdminMode(on) => {
