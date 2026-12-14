@@ -10,6 +10,13 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.10: no crash when the plugins are reloaded
+
+- Reloading the plugins (ViceHook's reload key, Insert by default, or Kerosene after a language change)
+  crashed the game a moment later: a thread of the old `Multi.asi` woke up in the unloaded image. Now
+  `Multi.asi` stays pinned in memory; the old copy leaves the lobby, lets the connection go and goes quiet,
+  and the new copy takes over (one connection at any moment). The log says «hot reload: copy N …».
+
 ### linkoarts.9: LinkoArts Online stage 2 - purchases, chat, progress, admin panel
 
 - **Purchases for Mur tokens** from the build's Home menu: a car, bike or boat (`spawn_car`), a helicopter
