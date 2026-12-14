@@ -778,9 +778,15 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
     })
 }
 
+/// The server's rule (server-core, 14.12): 2–16 letters of one alphabet, at most one hyphen and
+/// only between letters.
 fn good_name(n: &str) -> bool {
-    let count = n.chars().count();
-    (2..=20).contains(&count) && n.chars().all(|c| c.is_alphabetic() || c == '-' || c == '\'')
+    let letters = n.chars().filter(|c| *c != '-').count();
+    let cyrillic = |c: char| ('\u{0400}'..='\u{04FF}').contains(&c);
+    let all_cyr = n.chars().filter(|c| *c != '-').all(cyrillic);
+    let all_lat = n.chars().filter(|c| *c != '-').all(|c| c.is_ascii_alphabetic());
+    let hyphens = n.matches('-').count();
+    (2..=16).contains(&letters) && (all_cyr || all_lat) && hyphens <= 1 && !n.starts_with('-') && !n.ends_with('-')
 }
 
 fn good_born(b: &str) -> bool {
@@ -937,6 +943,7 @@ mod tests {
         assert_eq!(make("1990-13-01", "m"), Err("bad_born".into()));
         assert_eq!(make("1990-05-12", "x"), Err("bad_sex".into()));
         assert_eq!(order("rp_char_create", &f(&[("first_name", "И"), ("last_name", "Петров"), ("born", "1990-05-12"), ("sex", "m")]), "10", now), Err("bad_name".into()));
+        assert!(good_name("Петров-Водкин") && good_name("Anna") && !good_name("Anнa") && !good_name("О'Нил") && !good_name("-Ан") && !good_name("А-Б-В") && !good_name("Абвгдеёжзийклмнопр"));
         assert_eq!(make("1990-05-12", "m"), Ok(()));
         let (op, p) = take_outgoing().unwrap();
         assert_eq!((op, p["rid"].as_str(), p["first_name"].as_str(), p["sex"].as_str()), ("character_create", Some("10"), Some("Иван"), Some("m")));

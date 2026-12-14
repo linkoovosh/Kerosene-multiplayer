@@ -178,7 +178,15 @@ impl RpAct {
                         let _ = unsafe { perks.restore_place(hook, ped, exit, false, None, now) };
                         log_line(hook, "rp: out of the jail, at its exit");
                     }
-                    None => log_line(hook, "rp: out of the jail (the pack gives no exit point)"),
+                    // No exit point: the server's spawn, never left in the yard.
+                    None => match crate::progress::spawn() {
+                        Some(spawn) => {
+                            let p = [spawn.center[0], spawn.center[1], spawn.z.unwrap_or(0.0)];
+                            let _ = unsafe { perks.restore_place(hook, ped, p, false, None, now) };
+                            log_line(hook, "rp: out of the jail, at the spawn (no exit point)");
+                        }
+                        None => log_line(hook, "rp: out of the jail (no exit point, no spawn)"),
+                    },
                 }
             }
             return;
