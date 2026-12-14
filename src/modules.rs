@@ -1,13 +1,16 @@
 //! LinkoArts: what is loaded in the game's process, for a server that lets in only our mods
-//! (the owner, 14.12: «на наших серверах никаких чит-меню»). Sent as `hello.modules`:
+//! (the owner, 14.12: «на наших серверах никаких чит-меню»). Sent as `hello.modules`, a list
+//! of file names (server-core's format, 14.12), what the server's allow list judges
+//! (`forbidden_mods`):
 //!
-//! * `plugins` — ViceHook and everything loaded from its folder (`mods\`), and any `.asi`
-//!   wherever it came from: what the server's allow list judges (`forbidden_mods`);
-//! * `flagged` — known trainers and cheat menus, by their file's name, wherever they are;
-//! * `other` — the rest that is not Windows' own nor the game's (overlays, drivers' layers:
-//!   Discord, Steam, RivaTuner…), for the server's log only, at most [`OTHER_MOST`].
+//! * `plugins` — ViceHook, everything loaded from its folder, from any `mods` or `plugins`
+//!   folder (larp's own mod loader: `<exe>\mods`, `%LOCALAPPDATA%\larp\mods`; VISE's
+//!   `runner\plugins`), and any `.asi` wherever it came from;
+//! * `flagged` — known trainers and cheat menus, by their file's name, wherever they are.
 //!
-//! File names only, lower case: no folder (a player's user name is in it).
+//! `other` (the rest that is neither Windows' nor the game's: overlays, drivers' layers) is
+//! not sent; multiprobe prints it. File names only, as on disk: no folder (a player's user
+//! name is in it).
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -29,13 +32,22 @@ pub struct Modules {
 }
 
 impl Modules {
+    /// `hello.modules`: the plugins and the flagged, once each.
     pub fn to_json(&self) -> Value {
-        json!({ "plugins": self.plugins, "flagged": self.flagged, "other": self.other })
+        let mut names: Vec<&String> = self.plugins.iter().chain(&self.flagged).collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        names.dedup_by_key(|n| n.to_lowercase());
+        json!(names)
     }
 }
 
 fn file_name(p: &Path) -> String {
-    p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// In a `mods` or `plugins` folder, at any depth.
+fn in_mods_folder(p: &Path) -> bool {
+    p.parent().is_some_and(|d| d.components().any(|c| matches!(c.as_os_str().to_string_lossy().to_lowercase().as_str(), "mods" | "plugins")))
 }
 
 fn under(p: &Path, dir: Option<&Path>) -> bool {
@@ -64,7 +76,8 @@ pub fn classify(paths: &[PathBuf], windows: Option<&Path>, game: Option<&Path>, 
         if is_trainer(&name) {
             m.flagged.push(name.clone());
         }
-        let plugin = under(p, hook) || name.ends_with(".asi") || name == "vicehook.dll";
+        let lower = name.to_lowercase();
+        let plugin = under(p, hook) || in_mods_folder(p) || lower.ends_with(".asi") || lower == "vicehook.dll";
         if plugin {
             m.plugins.push(name);
         } else if !under(p, windows) && !under(p, game) && !is_trainer(&name) {
@@ -72,8 +85,8 @@ pub fn classify(paths: &[PathBuf], windows: Option<&Path>, game: Option<&Path>, 
         }
     }
     for list in [&mut m.plugins, &mut m.flagged, &mut m.other] {
-        list.sort();
-        list.dedup();
+        list.sort_by_key(|n| n.to_lowercase());
+        list.dedup_by_key(|n| n.to_lowercase());
     }
     m.other.truncate(OTHER_MOST);
     m
@@ -156,19 +169,24 @@ mod tests {
             p(r"C:\Windows\System32\DriverStore\FileRepository\nv\nvwgf2umx.dll"),
             p(r"C:\Games\LA\runner\LinkoArts-VI.exe"),
             p(r"C:\Games\LA\runner\larp-image-b99f.dll"),
+            p(r"C:\Games\LA\runner\winmm.dll"),
+            p(r"C:\Games\LA\runner\mods\Achievements.dll"),
+            p(r"C:\Games\LA\runner\plugins\vise-menu.asi"),
             p(r"C:\Games\LA\mods\ViceHook.dll"),
             p(r"C:\Games\LA\mods\Kerosene.asi"),
             p(r"C:\Games\LA\mods\Multi.asi"),
-            p(r"C:\Games\LA\mods\vise_core.dll"),
+            p(r"C:\Games\LA\mods\MenyooDX12.dll"),
+            p(r"C:\Users\Someone\AppData\Local\larp\mods\worldsmith.dll"),
             p(r"C:\Users\Someone\Downloads\CptnTrainer.dll"),
-            p(r"C:\Games\LA\runner\VImenu.asi"),
             p(r"C:\Program Files\Discord\DiscordHook64.dll"),
         ];
         let m = classify(&paths, Some(Path::new(r"C:\Windows")), Some(Path::new(r"C:\Games\LA\runner")), Some(Path::new(r"C:\Games\LA\mods\")));
-        assert_eq!(m.plugins, vec!["kerosene.asi", "multi.asi", "vicehook.dll", "vimenu.asi", "vise_core.dll"]);
-        assert_eq!(m.flagged, vec!["cptntrainer.dll", "vimenu.asi"]);
-        assert_eq!(m.other, vec!["discordhook64.dll"], "no folder, nothing of Windows' or the game's");
-        assert!(!m.to_json().to_string().contains("Someone"), "no user name goes out");
+        assert_eq!(m.plugins, vec!["Achievements.dll", "Kerosene.asi", "MenyooDX12.dll", "Multi.asi", "ViceHook.dll", "vise-menu.asi", "worldsmith.dll"]);
+        assert_eq!(m.flagged, vec!["CptnTrainer.dll", "MenyooDX12.dll", "vise-menu.asi"]);
+        assert_eq!(m.other, vec!["DiscordHook64.dll"], "nothing of Windows' or the game's");
+        let sent = m.to_json().to_string();
+        assert_eq!(sent, r#"["Achievements.dll","CptnTrainer.dll","Kerosene.asi","MenyooDX12.dll","Multi.asi","ViceHook.dll","vise-menu.asi","worldsmith.dll"]"#);
+        assert!(!sent.contains("Someone") && !sent.contains("Discord"), "no folder, no overlay");
         assert!(is_trainer("Menyoo.asi") && is_trainer("my_cheat_menu.dll") && !is_trainer("modmee.asi") && !is_trainer("vicemon.asi"));
     }
 }

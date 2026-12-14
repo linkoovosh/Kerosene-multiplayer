@@ -33,6 +33,8 @@ const OUTBOX_MOST: usize = 8;
 pub struct Line {
     /// LinkoArts: `try`'s outcome, as the server decided it.
     pub ok: Option<bool>,
+    /// LinkoArts: an RP server's line as it is shown («* Имя кивает»), when it sends one.
+    pub line: String,
     pub n: u64,
     pub at: u64,
     pub ch: String,
@@ -174,6 +176,7 @@ pub fn heard(payload: &Value, me: &str) {
         }
         .into(),
         ok: payload.get("ok").and_then(Value::as_bool),
+        line: one_line(payload.get("line").and_then(Value::as_str).unwrap_or_default(), MAX_CHARS * 2 + 60),
         name: if name.is_empty() { one_line(from, 12) } else { name },
         admin: payload.get("admin").and_then(Value::as_bool).unwrap_or(false),
         mine: !me.is_empty() && from == me,
@@ -320,7 +323,7 @@ pub fn status_text(connected: bool) -> String {
         }
         for l in &s.lines {
             text.push_str(&format!(
-                "[chat_line]\nn={}\nat={}\nch={}\nname={}\nadmin={}\nmine={}\ntext={}\n{}",
+                "[chat_line]\nn={}\nat={}\nch={}\nname={}\nadmin={}\nmine={}\ntext={}\n{}{}",
                 l.n,
                 l.at,
                 l.ch,
@@ -328,8 +331,9 @@ pub fn status_text(connected: bool) -> String {
                 u8::from(l.admin),
                 u8::from(l.mine),
                 l.text,
-                // LinkoArts: `try`'s outcome, only on such a line.
-                l.ok.map_or(String::new(), |ok| format!("ok={}\n", u8::from(ok)))
+                // LinkoArts: `try`'s outcome, and the RP server's shown line, only when there are.
+                l.ok.map_or(String::new(), |ok| format!("ok={}\n", u8::from(ok))),
+                if l.line.is_empty() { String::new() } else { format!("line={}\n", l.line) }
             ));
         }
         for n in &s.notices {
@@ -378,8 +382,8 @@ mod tests {
         assert!(text.contains("[chat_line]\nn=1\nat=1797225158\nch=all\nname=Ann\nadmin=0\nmine=1\ntext=привет\n"), "{text}");
         assert!(text.contains("[chat_line]\nn=2\nat=1797225159\nch=near\nname=Bob X\nadmin=1\nmine=0\ntext=hi there\n"), "{text}");
         // LinkoArts: an RP server's `try`, its outcome after the text.
-        heard(&json!({ "from": "u2", "name": "Анна Смирнова", "ch": "try", "text": "открыть дверь", "ok": false, "at": 1797225160u64 }), "u1");
-        assert!(status_text(true).contains("ch=try\nname=Анна Смирнова\nadmin=0\nmine=0\ntext=открыть дверь\nok=0\n"));
+        heard(&json!({ "from": "u2", "name": "Анна Смирнова", "ch": "try", "text": "открыть дверь", "ok": false, "line": "* Анна Смирнова открыть дверь — неудачно", "at": 1797225160u64 }), "u1");
+        assert!(status_text(true).contains("ch=try\nname=Анна Смирнова\nadmin=0\nmine=0\ntext=открыть дверь\nok=0\nline=* Анна Смирнова открыть дверь — неудачно\n"));
 
         for i in 0..40 {
             heard(&json!({ "from": "u2", "name": "Bob", "text": format!("m{i}") }), "u1");

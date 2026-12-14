@@ -67,7 +67,8 @@ fn orbit_at(centre: [f32; 3], t: f32, radius: f32, turn: f32) -> ([f32; 3], f32)
 
 fn main() {
     // LinkoArts: what `hello.modules` says of this process (`crate::modules`).
-    println!("probe: modules {}", kerosene_multi::modules::now().to_json());
+    let modules = kerosene_multi::modules::now();
+    println!("probe: modules {} (other: {})", modules.to_json(), modules.other.join(", "));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg = Config::default();
     let mut seconds = 25u64;
@@ -387,6 +388,10 @@ fn main() {
     }
     if settings.is_some() {
         live.reload();
+        // `--join` wins over the file's `lobby_code` (empty in a fresh probe folder).
+        if let Some(code) = code.clone() {
+            shared.ask(kerosene_multi::share::Command::JoinCode(code));
+        }
         let watched = Arc::clone(&live);
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(1000));
@@ -559,7 +564,9 @@ fn main() {
             let n = get("n").parse::<u64>().unwrap_or(0);
             if n > chat_seen {
                 chat_seen = n;
-                println!("probe: chat ch={} name={} line={} ok={}", get("ch"), get("name"), get("text"), get("ok"));
+                // The server's shown line («* Имя кивает») when it sends one, else the text.
+                let shown = if get("line").is_empty() { get("text") } else { get("line") };
+                println!("probe: chat ch={} name={} line={} ok={}", get("ch"), get("name"), shown, get("ok"));
             }
         }
         if chat != chat_last {
