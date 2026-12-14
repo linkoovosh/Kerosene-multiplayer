@@ -542,15 +542,28 @@ impl ProgressAct {
                 unsafe { self.wallet.balances() }.map_or(0, |b| b.cash)
             }
         };
-        let bank = match unsafe { self.wallet.set_bank((target - cash).max(0)) } {
-            Ok(bank) => bank,
+        let (cash, bank) = match unsafe { self.wallet.set_bank((target - cash).max(0)) } {
+            Ok(bank) => (cash, bank),
+            Err("no_bank_item") => {
+                // No BuckMe in this save (the online base has none): the pocket holds up to its
+                // limit, the rest stays on the server and tops the pocket up after each spend.
+                let cash = unsafe { self.wallet.set_cash(target.clamp(1, wallet::WALLET_CAP)) }.unwrap_or(cash);
+                (cash, 0)
+            }
             Err(e) => {
                 log_line(hook, &format!("money: bank not set ({e})"));
-                unsafe { self.wallet.balances() }.map_or(0, |b| b.bank)
+                (cash, unsafe { self.wallet.balances() }.map_or(0, |b| b.bank))
             }
         };
         crate::money::applied(cash + bank);
-        log_line(hook, &format!("money: {why} ${target}: pocket ${cash}, bank ${bank}"));
+        let kept = (target - cash - bank).max(0);
+        log_line(
+            hook,
+            &format!(
+                "money: {why} ${target}: pocket ${cash}, bank ${bank}{}",
+                if kept > 0 { format!(", ${kept} kept on the server (tops the pocket up)") } else { String::new() }
+            ),
+        );
     }
 }
 

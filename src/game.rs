@@ -6030,7 +6030,10 @@ unsafe fn body_controls(store: u64) -> Vec<(u32, f32)> {
     if list == 0 || values == 0 || n == 0 || n > 50_000 || !unsafe { readable(list, n as usize * 12) } {
         return Vec::new();
     }
-    let mut out = Vec::new();
+    // LinkoArts: the slots first, then one check of the values they point into: a check (a system
+    // call) per control made the once-a-second read of this player's body cost far too much.
+    let mut found = Vec::new();
+    let mut most = 0u64;
     for k in 0..n {
         let e = list + k * 12;
         let (id, kind) = unsafe { ((e as *const u32).read_unaligned(), ((e + 4) as *const u32).read_unaligned()) };
@@ -6038,13 +6041,19 @@ unsafe fn body_controls(store: u64) -> Vec<(u32, f32)> {
             continue;
         }
         let slot = unsafe { ((e + 0xA) as *const u16).read_unaligned() } as u64;
-        if let Some([v]) = unsafe { rd_f32s::<1>(values + slot * 4) }
-            && v.is_finite()
-        {
-            out.push((id, v));
-        }
+        most = most.max(slot);
+        found.push((id, slot));
     }
-    out
+    if found.is_empty() || !unsafe { readable(values, (most as usize + 1) * 4) } {
+        return Vec::new();
+    }
+    found
+        .into_iter()
+        .filter_map(|(id, slot)| {
+            let v = unsafe { ((values + slot * 4) as *const f32).read_unaligned() };
+            v.is_finite().then_some((id, v))
+        })
+        .collect()
 }
 
 /// The matrices of `ped` that carry its size: its own, and the copies the game moves it by,
@@ -6166,6 +6175,8 @@ struct Shaper {
     /// The faces, on the same copies, and Modmee's own copies kept off them.
     facer: Facer,
     quiet: EditorQuiet,
+    /// LinkoArts: when a slow pass was last said (its parts, in the log).
+    slow_said: Option<Instant>,
 }
 
 /// A copy's controls are looked at this often; a control written this many times within
@@ -6191,6 +6202,7 @@ impl Shaper {
             found
         });
         let Some(fns) = fns else { return };
+        let t0 = Instant::now();
         // Ours, about once a second.
         if self.read_at.is_none_or(|at| now >= at) {
             self.read_at = Some(now + Duration::from_secs(1));
@@ -6224,6 +6236,7 @@ impl Shaper {
                 }
             }
         }
+        let t1 = Instant::now();
         self.copies.retain(|uid, _| peers.iter().any(|(u, _)| u == uid));
         let mut walked = false;
         for (uid, peer) in peers {
@@ -6299,10 +6312,28 @@ impl Shaper {
                 log_line(hook, &format!("shape: {uid}'s copy given their body ({wrote} of {} controls)", shape.controls.len()));
             }
         }
+        let t2 = Instant::now();
         let copies: Vec<(String, u64)> = self.copies.iter().filter(|(_, c)| c.ped != 0).map(|(u, c)| (u.clone(), c.ped)).collect();
         let me = unsafe { rd64(fns.base + PLAYER_PED_RVA) };
         unsafe { self.facer.tick(hook, shared, fns.base, me, &copies, now) };
+        let t3 = Instant::now();
         unsafe { self.quiet.tick(hook, !peers.is_empty(), now) };
+        let t4 = Instant::now();
+        // LinkoArts: a slow pass says which part, at most once in 10 s.
+        if t4.duration_since(t0) > Duration::from_millis(30) && self.slow_said.is_none_or(|at| now >= at + LOAD_EVERY) {
+            self.slow_said = Some(now);
+            let ms = |a: Instant, b: Instant| b.duration_since(a).as_secs_f32() * 1000.0;
+            log_line(
+                hook,
+                &format!(
+                    "shape: a slow pass: ours {:.1} ms, copies {:.1} ms, faces {:.1} ms, editor {:.1} ms",
+                    ms(t0, t1),
+                    ms(t1, t2),
+                    ms(t2, t3),
+                    ms(t3, t4)
+                ),
+            );
+        }
     }
 }
 
@@ -7063,7 +7094,11 @@ unsafe fn find_copy_models() -> Option<u64> {
             let mut off = 0;
             while off + 24 <= vsize {
                 let at = base + va + off;
-                let (b, e, c) = unsafe { (rd64(at), rd64(at + 8), rd64(at + 16)) };
+                // LinkoArts: the section is checked once above; a check per read here (three
+                // system calls every 8 bytes of up to 64 MB) froze the game for seconds.
+                let (b, e, c) = unsafe {
+                    ((at as *const u64).read_unaligned(), ((at + 8) as *const u64).read_unaligned(), ((at + 16) as *const u64).read_unaligned())
+                };
                 off += 8;
                 if b < 0x1_0000 || e <= b || c < e || (e - b) % 8 != 0 || !(2..=16).contains(&((e - b) / 8)) {
                     continue;

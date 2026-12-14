@@ -57,6 +57,12 @@ struct State {
     baseline: Option<i64>,
 }
 
+/// What the game holds now, as last set or read (`status.ini`'s `money_game`); `None` while the
+/// game does not follow the server.
+pub fn in_game() -> Option<i64> {
+    state(|s| s.baseline)
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {

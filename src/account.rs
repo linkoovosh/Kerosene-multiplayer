@@ -574,6 +574,9 @@ pub fn status_text(state: &AccountState) -> String {
     line(&mut text, "account_role", state.signed.as_ref().map_or("", |s| s.role.as_str()));
     let profile = state.profile.as_ref();
     line(&mut text, "money", &profile.map_or(String::new(), |p| p.money.to_string()));
+    // World-sync's: what the game holds of it (the pocket, and BuckMe when the save has one); the
+    // rest stays on the server and tops the pocket up.
+    line(&mut text, "money_game", &crate::money::in_game().map_or(String::new(), |m| m.to_string()));
     line(&mut text, "mur_tokens", &profile.and_then(|p| p.mur_tokens).map_or(String::new(), |t| t.to_string()));
     line(&mut text, "need_login", if state.need_login { "1" } else { "0" });
     line(&mut text, "auth_error", &state.auth_error);
