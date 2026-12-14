@@ -42,6 +42,7 @@ pub mod share;
 pub mod perks;
 pub mod progress;
 pub mod sync;
+pub mod unload;
 pub mod ws;
 
 #[cfg(windows)]
@@ -84,7 +85,12 @@ pub extern "system" fn DllMain(module: *mut core::ffi::c_void, reason: u32, _res
     // Nothing is done under the loader lock: the thread does the work, and the
     // fiber is unregistered before this code can be unmapped.
     match reason {
-        1 => game::start(module),  // DLL_PROCESS_ATTACH
+        // DLL_PROCESS_ATTACH. LinkoArts: pinned and numbered first (`unload`): a hot reload
+        // never unmaps this code, and the copy it loads retires this one.
+        1 => {
+            unload::claim();
+            game::start(module)
+        }
         0 => game::stop(module),   // DLL_PROCESS_DETACH
         _ => {}
     }
