@@ -36,6 +36,7 @@ pub mod face;
 pub mod fight;
 pub mod proto;
 pub mod share;
+pub mod perks;
 pub mod sync;
 pub mod ws;
 

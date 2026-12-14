@@ -129,6 +129,9 @@ pub struct Config {
     pub explosions: bool,
     /// The explosion type that is set off (`ADD_EXPLOSION`'s; 0 is a grenade's in the earlier games).
     pub explosion_type: i32,
+    /// LinkoArts: what the Home menu sells is carried out here (`crate::perks`): a bought car, a
+    /// teleport. Off: nothing of it can be bought from this game (`perks_off`).
+    pub perks: bool,
     /// LinkoArts: MurCHAT's one-time token for a LinkoArts server's sign-in (10 minutes), written
     /// by LinkoArts Launcher; spent by the sign-in, which then clears it (`crate::account`).
     pub mur_token: String,
@@ -191,6 +194,7 @@ impl Default for Config {
             reload_sync: true,
             explosions: true,
             explosion_type: 0,
+            perks: true,
             mur_token: String::new(),
             mur_token_server: String::new(),
             token: String::new(),
@@ -319,6 +323,7 @@ impl Config {
                 "police_groups" => cfg.police_groups = value.to_ascii_uppercase(),
                 "reload_sync" => cfg.reload_sync = on(value),
                 "explosions" => cfg.explosions = on(value),
+                "perks" => cfg.perks = on(value),
                 "explosion_type" => {
                     if let Ok(n) = value.parse::<i32>() {
                         cfg.explosion_type = n.clamp(-1, 200);
@@ -474,6 +479,9 @@ impl Config {
              # this explosion type.\n\
              explosions={}\n\
              explosion_type={}\n\
+             # The Home menu's purchases (a car, a teleport) are carried out\n\
+             # here; 0: none can be bought from this game.  The list: perks.ini.\n\
+             perks={}\n\
              # LinkoArts: the sign-in to a LinkoArts server that keeps accounts.\n\
              # LinkoArts Launcher writes MurCHAT's one-time token here (and the\n\
              # server it is for); the mod spends it and keeps the 30-day token\n\
@@ -528,6 +536,7 @@ impl Config {
             if c.reload_sync { 1 } else { 0 },
             if c.explosions { 1 } else { 0 },
             c.explosion_type,
+            if c.perks { 1 } else { 0 },
             c.mur_token,
             c.mur_token_server,
             c.token,
@@ -768,7 +777,8 @@ mod tests {
     fn the_world_sync_settings_are_read_clamped_and_kept() {
         let c = Config::default();
         assert!(c.car_state && c.car_presets && c.car_wreck && c.wanted_sync && c.police_sync);
-        assert!(c.reload_sync && c.explosions);
+        assert!(c.reload_sync && c.explosions && c.perks);
+        assert!(!Config::parse("perks=0\n").perks);
         assert!(!c.host_wanted); // each player's own stars, not the host's
         assert!(c.siren_native.is_empty());
         assert_eq!((c.police_radius, c.police_most), (120.0, 8));

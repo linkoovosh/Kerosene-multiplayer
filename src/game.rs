@@ -25,6 +25,7 @@ use crate::share::{Local, Peer, Shared, Status};
 
 // LinkoArts: cars, stars, police and grenades the same on every screen.
 mod world_sync;
+mod perks_act;
 
 // ---- Win32 -----------------------------------------------------------------
 
@@ -4605,7 +4606,19 @@ impl Spawns {
     /// LinkoArts: `police` (the police around a player with stars, see `world_sync`) goes on the
     /// same packet, whatever this player's role: the host's street leaves it out.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn publish(&mut self, hook: &Hook, shared: &Shared, ped: Entity, cfg: &Config, now: Instant, police: &[entities::Seen]) {
+    ///
+    /// LinkoArts: `bought`, the last vehicle bought in the Home menu (`perks_act`), is one of
+    /// this player's own spawns as well: made by this mod, not Kerosene, so not in its list.
+    unsafe fn publish(
+        &mut self,
+        hook: &Hook,
+        shared: &Shared,
+        ped: Entity,
+        cfg: &Config,
+        now: Instant,
+        police: &[entities::Seen],
+        bought: Option<Entity>,
+    ) {
         let took = crate::addon::subscribed();
         if took.is_some() && took != self.said {
             self.said = took;
@@ -4625,7 +4638,15 @@ impl Spawns {
         self.next_read = now + Duration::from_millis(1000 / cfg.ent_hz.clamp(1, 10) as u64);
         // The host's own spawns are in its street already; its police is not.
         let host = shared.status().role == "host";
-        let mine = if host { Vec::new() } else { crate::addon::spawned() };
+        let mut mine = if host { Vec::new() } else { crate::addon::spawned() };
+        if !host
+            && let Some(car) = bought
+            && !mine.iter().any(|s| s.entity == [car.a, car.b])
+            && unsafe { exists(hook, car) }
+        {
+            let model = unsafe { cell(hook, id::GET_ENTITY_MODEL, &car.cells()) };
+            mine.push(crate::addon::Spawned { entity: [car.a, car.b], model, vehicle: true });
+        }
         if !ped.valid() || (mine.is_empty() && police.is_empty() && shared.local_spawns().is_none()) {
             shared.set_local_spawns(None);
             return;
@@ -4896,6 +4917,14 @@ unsafe fn boot(module: Module) {
         );
     }
 
+    // LinkoArts: what the Home menu sells (`crate::perks`), beside settings.ini.
+    if let Some((settings, _)) = config_files(module)
+        && let Some(folder) = settings.parent()
+    {
+        let (car, air, place) = crate::perks::load(folder);
+        log_line(hook, &format!("perks: {car} vehicles, {air} aircraft, {place} places (perks.ini)"));
+    }
+
     let shared = Arc::new(Shared::new());
     shared.update(|s| s.enabled = cfg.enabled);
     let _ = SHARED.set(Arc::clone(&shared));
@@ -4992,11 +5021,12 @@ const LOAD_EVERY: Duration = Duration::from_secs(10);
 
 /// LinkoArts: the parts of a pass, each one's longest since the last load line (ns), so the
 /// line says which part a long pass spent its time in.
-const PART_NAMES: [&str; 18] = [
+const PART_NAMES: [&str; 19] = [
     "own player", "world", "shots out", "street out", "street in", "spawns out", "spawns in", "sweep",
     "models", "players", "shots in", "fight", "names", "hud", "outfits", "shapes", "police out", "car state",
+    "perks",
 ];
-static PART_WORST: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+static PART_WORST: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 
 /// LinkoArts: the time since `*last` goes to part `i`'s longest; `*last` moves on.
 fn part_done(i: usize, last: &mut Instant) {
@@ -5084,6 +5114,7 @@ unsafe extern "system" fn script_main() {
     let mut dresser = Dresser::default();
     let mut load = Load::new(Instant::now());
     let mut sync = world_sync::WorldSync::new(Instant::now());
+    let mut perks = perks_act::PerksAct::new(Instant::now());
     let mut last = Instant::now();
     loop {
         let now = Instant::now();
@@ -5105,6 +5136,7 @@ unsafe extern "system" fn script_main() {
                 &mut legs_test,
                 &mut dresser,
                 &mut sync,
+                &mut perks,
                 dt,
                 now,
             )
@@ -5134,6 +5166,7 @@ unsafe fn tick(
     legs_test: &mut LegsTest,
     dresser: &mut Dresser,
     sync: &mut world_sync::WorldSync,
+    perks: &mut perks_act::PerksAct,
     dt: f32,
     now: Instant,
 ) {
@@ -5230,6 +5263,9 @@ unsafe fn tick(
     unsafe { sync.police(hook, cfg, shared, ped, wanted, &made, now) };
     made.extend(sync.police_entities());
     part_done(16, &mut part_at);
+    // LinkoArts: what the Home menu sold (`crate::perks`): a car, a teleport.
+    unsafe { perks.tick(hook, cfg, spawner, ped, now) };
+    part_done(18, &mut part_at);
     // The world's peds and vehicles: ours out when we are the host, the host's
     // in when we are a client.
     unsafe { neighbourhood.publish(hook, shared, ped, cfg, now, &made) };
@@ -5237,7 +5273,7 @@ unsafe fn tick(
     unsafe { neighbourhood.follow(hook, spawner, shared, cfg, dt, now) };
     part_done(4, &mut part_at);
     // What the players' mods spawned: ours out when we are a client, the others' in.
-    unsafe { spawns.publish(hook, shared, ped, cfg, now, &sync.police_seen()) };
+    unsafe { spawns.publish(hook, shared, ped, cfg, now, &sync.police_seen(), perks.bought()) };
     part_done(5, &mut part_at);
     unsafe { spawns.follow(hook, spawner, shared, cfg, dt, now) };
     part_done(6, &mut part_at);
