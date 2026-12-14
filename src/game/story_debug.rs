@@ -11,7 +11,9 @@
 //! * `script <name>` — whether a script of that name exists (`DOES_SCRIPT_WITH_NAME_HASH_EXIST`);
 //! * `money` — the game's four balances (`wallet`); `setmoney <n>` — set as the server's would be.
 //!
-//! Off by default: nothing here runs on a player's game.
+//! Off by default: nothing here runs on a player's game. On a server with accounts (the official
+//! one) the orders are never obeyed, whatever settings.ini says: they would get round F5's locks
+//! (a free teleport) and the server's money. Only in single player and on a host's own server.
 
 use super::*;
 
@@ -32,6 +34,13 @@ pub(super) struct StoryDebug {
     next: Option<Instant>,
     next_threads: Option<Instant>,
     threads: Vec<u64>,
+    /// "off on a server with accounts" said for this session.
+    said_off: bool,
+}
+
+/// Whether `debug.txt`'s orders may be obeyed: not on a server that keeps accounts.
+pub(crate) fn orders_allowed(accounts: Option<crate::account::Accounts>) -> bool {
+    accounts.is_none_or(|a| a == crate::account::Accounts::Off)
 }
 
 impl StoryDebug {
@@ -51,6 +60,7 @@ impl StoryDebug {
     pub(super) unsafe fn tick(
         &mut self,
         hook: &Hook,
+        shared: &Shared,
         perks: &mut perks_act::PerksAct,
         wallet: &mut wallet::Wallet,
         ped: Entity,
@@ -86,6 +96,15 @@ impl StoryDebug {
         let Some(file) = DIR.get().map(|d| d.join("debug.txt")) else { return };
         let Ok(text) = std::fs::read_to_string(&file) else { return };
         let _ = std::fs::remove_file(&file);
+        let accounts = shared.status().account.welcome.as_ref().map(|w| w.accounts);
+        if !orders_allowed(accounts) {
+            if !self.said_off {
+                self.said_off = true;
+                log_line(hook, "story_debug: off on a server with accounts");
+            }
+            return;
+        }
+        self.said_off = false;
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
             let mut words = line.split_whitespace();
             let order = words.next().unwrap_or_default();
@@ -161,5 +180,19 @@ impl StoryDebug {
             };
             log_line(hook, &format!("story: {line} -> {said}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::Accounts;
+
+    #[test]
+    fn the_orders_are_never_obeyed_on_a_server_with_accounts() {
+        assert!(orders_allowed(None), "single player, or a server that greets nobody");
+        assert!(orders_allowed(Some(Accounts::Off)), "a host's own server");
+        assert!(!orders_allowed(Some(Accounts::Optional)));
+        assert!(!orders_allowed(Some(Accounts::Required)));
     }
 }

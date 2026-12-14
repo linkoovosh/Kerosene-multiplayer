@@ -144,7 +144,7 @@ impl ProgressAct {
         unsafe { self.restore_step(hook, shared, spawner, perks, ped, now) };
         unsafe { self.money_step(hook, shared, ped, now) };
         unsafe { self.reveal_step(hook, shared, now) };
-        unsafe { self.debug.tick(hook, perks, &mut self.wallet, ped, now) };
+        unsafe { self.debug.tick(hook, shared, perks, &mut self.wallet, ped, now) };
         unsafe { self.scan(hook, ped) };
         if now < self.next_snapshot {
             return;
