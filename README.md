@@ -40,8 +40,8 @@ The owner's test on the RP server (15.12, rp-law 1a98dde, build 0.48.30):
   when it came while the mod waited for the lobby's answer it was dropped (`[account] mur_tokens=` empty,
   «Mur-токены —» in Home). What comes in that wait (`profile`, `notice`, `places`, `char`, `homes`, `chat`) is now
   handled as the session starts.
-- Checked with a bot against server-core 1a98dde and a MurCHAT stand-in: the balance there after each of 6 sign-ins
-  by the server's token. The rest is the game's: to check in game.
+- Checked with a bot against server-core 1a98dde and a MurCHAT stand-in: the balance there after 12 of 12 sign-ins
+  by the server's token (.25: 4 of 6). The rest is the game's: to check in game.
 
 ### linkoarts.25: «Нет входа на сервер» once, and a wait for the launcher's token
 
