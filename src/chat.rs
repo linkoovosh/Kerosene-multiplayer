@@ -166,7 +166,8 @@ pub const HELP: &str = "/s — крикнуть, /w — шёпотом, /me — 
 /sms <паспорт> <текст>, /911 <текст> — полиция, /ems <текст> — медики, /taxi — вызвать такси; \
 задержанному: /lawyer — потребовать адвоката, /silent — право молчать; \
 полиция на службе: /cuff [имя], /uncuff [имя], /escort [имя] — вести за собой, /seat [имя] — посадить в свою машину, \
-/unseat [имя] — высадить, /fine <паспорт> <сумма> <причина>";
+/unseat [имя] — высадить, /fine <паспорт> <сумма> <причина>, /frisk [имя] — обыскать задержанного; \
+/mask — надеть или снять маску, /surrender — сдаться при ограблении, /gang — банда и вещи";
 
 static CHAT_ORDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -200,6 +201,18 @@ pub fn command(rest: &str) -> Result<(), String> {
         "unescort" => return rp_order("rp_escort", &[("name", arg), ("on", "0")]),
         "seat" => return rp_order("rp_seat", &[("name", arg)]),
         "unseat" => return rp_order("rp_unseat", &[("name", arg)]),
+        // LinkoArts: the criminal world (`crate::crime`).
+        "frisk" | "обыск" => return rp_order("rp_frisk", &[("name", arg)]),
+        // `/mask` alone: the server turns it over.
+        "mask" | "маска" => {
+            return match arg.trim().to_lowercase().as_str() {
+                "off" | "0" | "снять" => rp_order("rp_mask", &[("on", "0")]),
+                "on" | "1" | "надеть" => rp_order("rp_mask", &[("on", "1")]),
+                _ => rp_order("rp_mask", &[]),
+            };
+        }
+        "surrender" | "сдаюсь" => return rp_order("rp_heist_surrender", &[]),
+        "gang" | "банда" => return rp_order("rp_crime", &[]),
         "lawyer" | "адвокат" => return rp_order("rp_lawyer_ask", &[]),
         "silent" | "молчу" => return rp_order("rp_silent", &[("on", "1")]),
         "fine" => {

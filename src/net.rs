@@ -1573,6 +1573,11 @@ fn handle(
             crate::rppanel::car_shop(&message.payload);
             Ok(false)
         }
+        // LinkoArts: the black market's weapons this character carries (`crate::crime`).
+        "crime_gear" => {
+            crate::crime::gear(&message.payload);
+            Ok(false)
+        }
         // LinkoArts: a hospital's care (server-core's places): the fiber restores the health.
         "heal" => {
             crate::rp::heal_now();
