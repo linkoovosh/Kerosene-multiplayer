@@ -17,7 +17,7 @@ use std::sync::Mutex;
 
 /// The most parts, entries of a section and marks kept.
 /// (40 to the city, the elections and the police of 15.12; the services, departments, complaints,
-/// crime, businesses, jobs and the city's life of the merge make ~45 more possible.)
+/// crime, businesses, jobs, the city's life and the state of the merge make ~50 more possible.)
 const MOST_PARTS: usize = 96;
 const MOST_ROWS: usize = 100;
 const MOST_MARKS: usize = 50;
@@ -284,7 +284,7 @@ pub fn find(id: &str) -> Option<([f32; 2], String)> {
 
 /// F10's orders sent through as they are (0.48.26: property, garage; 0.48.27: elections, the
 /// licence test, applications, the arrest and the lawyer; the police's convoy): `rp_<op>` → `<op>`.
-pub const THROUGH: [&str; 55] = [
+pub const THROUGH: [&str; 58] = [
     "rp_property_buy",
     "rp_property_sell",
     "rp_property_tax",
@@ -306,6 +306,11 @@ pub const THROUGH: [&str; 55] = [
     "rp_faction_apply",
     "rp_application_accept",
     "rp_application_reject",
+    // The newcomer's catalog (server `careers.rs`, `apply.rs`): «Кем быть», an interview, an
+    // application taken back.
+    "rp_services",
+    "rp_application_interview",
+    "rp_application_withdraw",
     "rp_lawyer_ask",
     "rp_silent",
     "rp_bail_pay",
@@ -360,6 +365,46 @@ pub const COMPLAINTS: [&str; 9] = [
     "rp_complaint_court",
 ];
 
+/// The state (server `gov/`, «РП-государство-договор-15.12.md»): offices and the treasury, laws, the court,
+/// documents. Sent through as they are; a list of their own, so other pages' orders do not move with them.
+/// The server reads their numbers from strings too (`id`, `value`, `min`, `term_min`, `fine`, `ok`, `yes`).
+pub const GOV: [&str; 34] = [
+    "rp_gov",
+    "rp_gov_budget",
+    "rp_gov_rate",
+    "rp_gov_appoint",
+    "rp_gov_dismiss",
+    "rp_gov_resign",
+    "rp_gov_bonus",
+    "rp_gov_spend",
+    "rp_benefit_claim",
+    "rp_law_propose",
+    "rp_law_vote",
+    "rp_law_ticket",
+    "rp_court",
+    "rp_court_case",
+    "rp_court_file",
+    "rp_court_claim",
+    "rp_court_appeal",
+    "rp_court_take",
+    "rp_court_schedule",
+    "rp_court_join",
+    "rp_court_open",
+    "rp_court_say",
+    "rp_court_evidence",
+    "rp_court_bail",
+    "rp_court_verdict",
+    "rp_court_drop",
+    "rp_court_warrant_ask",
+    "rp_court_warrant_decide",
+    "rp_doc_business",
+    "rp_doc_business_close",
+    "rp_doc_permit",
+    "rp_doc_permit_decide",
+    "rp_doc_gun",
+    "rp_doc_gun_decide",
+];
+
 /// Keys that are numbers to the server.
 const NUMBERS: [&str; 6] = ["days", "tax", "q", "rank", "amount", "seat"];
 
@@ -368,6 +413,7 @@ pub fn request(cmd: &str, fields: &[(String, String)]) -> Option<(&'static str, 
     let op = THROUGH
         .iter()
         .chain(COMPLAINTS.iter())
+        .chain(GOV.iter())
         .chain(crate::rpems::THROUGH.iter())
         .chain(crate::depts::THROUGH.iter())
         .find(|c| **c == cmd)?
@@ -396,6 +442,7 @@ pub fn is_list(op: &str) -> bool {
     matches!(
         op,
         "properties" | "vehicles" | "car_shop" | "complaints" | "complaint_stats" | "news" | "news_desk" | "bank_info" | "events" | "calls" | "nav"
+            | "services"
     )
 }
 
@@ -476,11 +523,25 @@ mod tests {
         assert_eq!(request("rp_case_book", &f(&[("uid", "u2"), ("charges", "1.1,2.3")])), Some(("case_book", json!({ "uid": "u2", "charges": "1.1,2.3" }))));
         assert_eq!(request("rp_exam_answer", &f(&[("q", "2"), ("id", "b")])), Some(("exam_answer", json!({ "q": 2, "id": "b" }))));
         assert_eq!(request("rp_nothing", &[]), None);
+        // The state's: every order of the server's `gov::OPS`, numbers as the server reads them.
+        assert_eq!(GOV.len(), 34);
+        assert!(GOV.iter().all(|c| c.starts_with("rp_") && !THROUGH.contains(c)));
+        assert_eq!(request("rp_gov_rate", &f(&[("what", "income"), ("value", "5")])), Some(("gov_rate", json!({ "what": "income", "value": "5" }))));
+        assert_eq!(request("rp_court_claim", &f(&[("passport", "123456"), ("amount", "100"), ("text", "Долг")])), Some(("court_claim", json!({ "passport": "123456", "amount": 100, "text": "Долг" }))));
+        // (`ok` a boolean since the city's life; the state's `gov::flag` reads it so.)
+        assert_eq!(request("rp_doc_permit_decide", &f(&[("id", "3"), ("ok", "1")])), Some(("doc_permit_decide", json!({ "id": "3", "ok": true }))));
     }
 
     #[test]
     fn the_services_orders_go_through() {
         let f = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        // The newcomer's catalog: answered by its part; an interview and an application taken back.
+        assert_eq!(request("rp_services", &[]), Some(("services", json!({}))));
+        assert!(is_list("services"));
+        assert_eq!(request("rp_application_interview", &f(&[("id", "7"), ("in_min", "30"), ("place", "vcpd_tequesta")])), Some(("application_interview", json!({ "id": "7", "in_min": "30", "place": "vcpd_tequesta" }))));
+        assert_eq!(request("rp_application_withdraw", &[]), Some(("application_withdraw", json!({}))));
+        // The state's go through after the complaints'.
+        assert_eq!(request("rp_court_verdict", &f(&[("id", "4"), ("text", "Виновен")])), Some(("court_verdict", json!({ "id": "4", "text": "Виновен" }))));
         assert_eq!(request("rp_unit_set", &f(&[("unit", "rescue")])), Some(("unit_set", json!({ "unit": "rescue" }))));
         assert_eq!(request("rp_fleet_take", &f(&[("kind", "engine"), ("rid", "x")])), Some(("fleet_take", json!({ "kind": "engine" }))));
         assert_eq!(request("rp_call_take", &f(&[("id", "c12")])), Some(("call_take", json!({ "id": "c12" }))));

@@ -62,6 +62,10 @@ shows comes as `rp_panel` parts, written without the mod knowing them.
   detective of CIU and an unmarked car show nothing; `[rp] rank_line, rank_board`.
 - **The city's life**: 18 orders (news and ads, the bank's loans and savings, events, calls taken by a
   service, the navigator); `ok`, `here` as booleans; ATMs look like banks, events like jobs.
+- **The state** (`rppanel::GOV`; the server's `gov/`): 34 orders of the city and its treasury, laws, the court,
+  the mayor's documents (`rp_gov*`, `rp_benefit_claim`, `rp_law_*`, `rp_court*`, `rp_doc_*`); its parts `city`,
+  `budget`, `docs`, `court`, `court_case` as any. **The newcomer's catalog**: `rp_services` (answered by its
+  part), `rp_application_interview`, `rp_application_withdraw`.
 - **Uniform by department**: the server's `uniform` names its `look` (`police:<dept>:<division>`, …): another
   look of the same job (the division changed) is put on over the first, the player's own look kept to come
   back to; refused by Modmee, the first stays until the duty ends.
@@ -70,7 +74,7 @@ shows comes as `rp_panel` parts, written without the mod knowing them.
   has one look on the map; `zone`, `police_parking`, `police_dock` the police's. `multiprobe --load`: the RP's
   calls of a fiber's pass on a server's data, 60 a second, and `[rp]` four times a second, a line `probe:
   load: …` every 5 s (the mod's share of the script thread without the game).
-- Checked: 331 unit tests (each branch's, on its contract's messages), the release build; every one of the mod's 173
+- Checked: 331 unit tests (each branch's, on its contract's messages), the release build; every one of the mod's 210
   RP orders is an op of the merged server (LinkoArts-Server `claude/rp-merge-all-32d6cf` 06be57e). Three bots
   with `--load` on that server (310 places, 260 marks, `[rp]` 88 KB): the RP's share of a pass 0.04–0.05 ms, the
   longest 0.5–1.2 ms; `[rp]` 0.6–0.7 ms (once, all three bots at once, a pass of 27 ms and `[rp]` of 53 ms: the
