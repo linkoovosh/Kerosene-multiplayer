@@ -40,6 +40,8 @@ const SIGN_HEIGHT: f32 = 1.0;
 /// close in height.
 const ACT_RADIUS: f32 = 3.0;
 const ACT_HEIGHT: f32 = 2.5;
+/// A place this near the shift's point is the same spot.
+const SAME_SPOT: f32 = 2.0;
 /// Nearer than this the ground is asked for at the player's own level (and asked again once).
 const GROUND_NEAR: f32 = 60.0;
 /// How often each sign's line of sight is probed, and at most how many probes a pass.
@@ -187,6 +189,23 @@ fn flat2(a: [f32; 2], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
 
+/// Whether the shift's point `job` is at the spot of the business `p` (within [`SAME_SPOT`]): then
+/// only the shift's point is drawn and used there (a supply is handed in, the shop's page is not
+/// opened instead).
+fn stands_for(job: &Place, p: &Place) -> bool {
+    p.kind == "business" && (job.at[0] - p.at[0]).hypot(job.at[1] - p.at[1]) <= SAME_SPOT
+}
+
+/// Of two places the player stands in, whose key it is: the nearer's; of the shift's point and a
+/// business (a supply's point a few steps from its sign), the shift's.
+fn nearer(p: &Place, d: f32, than: &Place, dd: f32) -> bool {
+    match (p.id == "job" && than.kind == "business", than.id == "job" && p.kind == "business") {
+        (true, _) => true,
+        (_, true) => false,
+        _ => d < dd,
+    }
+}
+
 impl PlacesAct {
     fn clear(&mut self) {
         *self = PlacesAct::default();
@@ -299,6 +318,11 @@ impl PlacesAct {
         let mut probes = 0;
         let mut inside: Option<(f32, Place)> = None;
         for (d, p) in &near {
+            // LinkoArts: the shift's point at a business's own spot (a supply hauled to its sign)
+            // stands for the business while the shift lasts: one sign, and the shift's key.
+            if job.as_ref().is_some_and(|j| stands_for(j, p)) {
+                continue;
+            }
             let Some(z) = (unsafe { self.height(hook, p, me, now) }) else { continue };
             let colour = tint(&p.kind);
             let lift = SIGN_HEIGHT + d * 0.01;
@@ -342,7 +366,7 @@ impl PlacesAct {
             } else {
                 sight.alpha = 0.0;
             }
-            if p.use_.is_some() && *d <= p.radius.min(ACT_RADIUS) && (me[2] - z).abs() < ACT_HEIGHT && inside.as_ref().is_none_or(|(dd, _)| d < dd) {
+            if p.use_.is_some() && *d <= p.radius.min(ACT_RADIUS) && (me[2] - z).abs() < ACT_HEIGHT && inside.as_ref().is_none_or(|(dd, q)| nearer(p, *d, q, *dd)) {
                 inside = Some((*d, p.clone()));
             }
         }
@@ -459,6 +483,20 @@ mod tests {
         assert!(a > 0.0 && a < 0.2);
         assert_eq!(faded(0.95, 1.0, 0.1), 1.0);
         assert!(faded(1.0, 0.0, 1.0 / 60.0) > 0.8);
+    }
+
+    #[test]
+    fn the_shifts_point_at_a_places_spot_stands_for_it() {
+        let place = |id: &str, kind: &str, at: [f32; 2]| Place { id: id.into(), kind: kind.into(), name: String::new(), sign: String::new(), at, z: None, radius: 10.0, kind_title: String::new(), use_: None };
+        // A supply hauled to a business's sign: the shift's point is the one drawn and used.
+        let (job, shop, bar) = (place("job", "supply", [10.0, 0.0]), place("shop_ocean", "business", [10.5, 0.5]), place("bar_1", "business", [20.0, 0.0]));
+        let depot = place("trucker_depot", "trucker", [10.0, 0.0]);
+        assert!(stands_for(&job, &shop) && !stands_for(&job, &bar) && !stands_for(&job, &job) && !stands_for(&job, &depot));
+        // Standing in the rings of the point and of a business apart: the shift's key.
+        assert!(nearer(&job, 2.5, &bar, 1.0) && !nearer(&bar, 1.0, &job, 2.5));
+        // Any other two: the nearer's, as before.
+        assert!(nearer(&shop, 1.0, &bar, 2.0) && !nearer(&shop, 2.0, &bar, 1.0));
+        assert!(nearer(&depot, 1.0, &job, 2.0) && !nearer(&job, 2.0, &depot, 1.0));
     }
 
     #[test]

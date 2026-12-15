@@ -16,6 +16,8 @@
 //!   `answer=<id>:<cmd>:ok|error:<code>`.
 //! * `status.ini`: `[rp]`, `[rp_log]`, `[rp_near]`, `[rp_offer]` (the plan, «(14.12)
 //!   welcome-ingame: РП-0, окна билда»).
+//! * The businesses (`crate::rpbiz`): their keys and sections, their orders, a supply's haul as a
+//!   shift (`job: "supply"`).
 //!
 //! No natives here: the state the net thread and the game's fiber share.
 
@@ -237,6 +239,7 @@ pub fn welcome(payload: Option<&Value>) {
     // The places (`crate::places`): the server's list, or none off an RP server.
     crate::places::set_list(if rp { prices.as_ref().and_then(|p| p.get("places")) } else { None });
     crate::rppanel::welcome(if rp { prices.as_ref() } else { None });
+    crate::rpbiz::welcome();
     state(|s| {
         if !rp {
             *s = State::default();
@@ -530,6 +533,8 @@ pub fn status_text(now: Instant) -> String {
         t.push_str(&crate::rppanel::rp_keys());
         // The city's (`crate::rpcity`): the faction and the duty, cuffs, the home, the taxi.
         t.push_str(&crate::rpcity::rp_keys());
+        // The businesses' (`crate::rpbiz`): where this player works, a robbery, the inventory.
+        t.push_str(&crate::rpbiz::rp_keys(now));
 
         t.push_str(&format!(
             "life={}\nlife_left_s={}\ncan_hospital={}\nmedic_called={}\nmedic_price={}\nhospital_price={}\n",
@@ -563,6 +568,7 @@ pub fn status_text(now: Instant) -> String {
         t.push_str(&crate::rpcity::sections());
         t.push_str(&crate::places::sections(job_place));
         t.push_str(&crate::rppanel::sections(crate::places::me()));
+        t.push_str(&crate::rpbiz::sections(crate::places::me(), now));
         for (id, title) in &s.job_kinds {
             t.push_str(&format!("[rp_job_kind]\nid={}\ntitle={}\n", line(id), line(title)));
         }
@@ -740,6 +746,8 @@ pub fn character(c: &Value) {
         // Home's «Недвижимость» and «Гараж» (`crate::rppanel`): their lists, once.
         if s.rp {
             s.outbox.extend(crate::rppanel::first_asks());
+            // The businesses and the inventory (`crate::rpbiz`), on a server that has them.
+            s.outbox.extend(crate::rpbiz::first_asks());
         }
         if before.is_none_or(|b| b != money(&me)) {
             s.log_want = true;
@@ -788,11 +796,26 @@ pub fn money_log(payload: &Value) {
             s.log = lines.into_iter().skip(skip).collect();
             // The build's «обновить» (`rp_refresh`) is answered by the list itself: the server's
             // carries no rid.
-            if let Some(at) = s.waiting.iter().position(|(_, _, _, op)| *op == "money_log") {
-                let (rid, cmd, _, _) = s.waiting.remove(at);
-                s.answer = format!("{rid}:{cmd}:ok");
-                s.answer_text.clear();
-            }
+            list_came(s, "money_log");
+        }
+    });
+}
+
+/// A list an order of the build's waits for came: the order is answered `ok`.
+fn list_came(s: &mut State, op: &str) {
+    if let Some(at) = s.waiting.iter().position(|(_, _, _, o)| *o == op) {
+        let (rid, cmd, _, _) = s.waiting.remove(at);
+        s.answer = format!("{rid}:{cmd}:ok");
+        s.answer_text.clear();
+    }
+}
+
+/// A list of the businesses (`crate::rpbiz`: `biz`, `biz_manage`, …) came: the build's order that
+/// asked for it is answered by it (the server's carries no rid; a refusal does, and answers too).
+pub fn listed(op: &str) {
+    state(|s| {
+        if s.rp {
+            list_came(s, op);
         }
     });
 }
@@ -925,7 +948,8 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
             s.waiting.push((id.to_string(), cmd.to_string(), now, "money_log"));
             return Ok(());
         }
-        if s.waiting.iter().any(|(_, c, _, _)| c == cmd) {
+        // A list of the businesses asked for again takes the first one's place (below).
+        if !crate::rpbiz::is_list_order(cmd) && s.waiting.iter().any(|(_, c, _, _)| c == cmd) {
             return Err("busy".to_string());
         }
         let me = s.me.clone();
@@ -1056,15 +1080,26 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
             }
             other => match crate::rpcity::request(other, &get, &s.near, &s.tags) {
                 Some(r) => r?,
-                // F10's orders sent through as they are (`crate::rppanel`).
-                None => match crate::rppanel::request(other, fields) {
-                    Some(r) => r,
-                    None => return Err("unknown command".into()),
+                // The businesses' (`crate::rpbiz`), then F10's orders sent through as they are
+                // (`crate::rppanel`).
+                None => match crate::rpbiz::request(other, fields) {
+                    Some(r) => r?,
+                    None => match crate::rppanel::request(other, fields) {
+                        Some(r) => r,
+                        None => return Err("unknown command".into()),
+                    },
                 },
             },
         };
         payload["rid"] = Value::from(id);
         s.outbox.push_back((op, payload));
+        // A list of the businesses is answered by the list itself too, but may be refused
+        // (`not_owner`, `too_far`): waited for, the last one asked.
+        if crate::rpbiz::is_list_order(cmd) {
+            s.waiting.retain(|(_, c, _, _)| c != cmd);
+            s.waiting.push((id.to_string(), cmd.to_string(), now, op));
+            return Ok(());
+        }
         // A list asked for (homes, contacts, the faction) is answered by the list itself, no `ok`.
         if matches!(op, "homes" | "contacts" | "faction") || crate::rppanel::is_list(op) {
             s.answer = format!("{id}:{cmd}:ok");
@@ -1171,6 +1206,7 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
         };
         s.answer_text = text_of(payload, "message");
         crate::rpcity::answered(&cmd, error.is_none());
+        crate::rpbiz::answered(&cmd, payload, error.is_none());
         // An order typed in the chat (`/pass`, `/pay`, `/give`): its refusal said there.
         if rid.starts_with("chat")
             && let Some(code) = error
@@ -1213,6 +1249,7 @@ pub fn reset() {
     crate::rpcity::reset();
     crate::places::reset();
     crate::rppanel::reset();
+    crate::rpbiz::reset();
     *CONVOY.lock().unwrap_or_else(|e| e.into_inner()) = (None, None);
     job_moved();
 }
@@ -1222,15 +1259,31 @@ pub fn reset() {
 pub fn job(payload: &Value) {
     let active = payload.get("active").and_then(Value::as_bool) == Some(true);
     let point = payload.get("point");
+    // A supply hauled to a business (`crate::rpbiz`): an ordinary shift with `job: "supply"`, its
+    // point's key sends `supply_deliver` (the point's `action`).
+    let supply = active && payload.get("job").and_then(Value::as_str) == Some("supply");
+    crate::rpbiz::haul(supply.then(|| text_of(payload, "order")));
     let now = active.then(|| {
         let at = pos(point.and_then(|p| p.get("pos"))).map_or([0.0; 2], |p| [p[0], p[1]]);
         let z = crate::places::at_of(point.and_then(|p| p.get("pos"))).and_then(|(_, z)| z);
         let num = |k: &str| payload.get(k).and_then(Value::as_i64);
+        // The key at the point: its `action`; a supply's point that names none is delivered as a
+        // shift's is (`job_deliver`, which the server takes for `supply_deliver` during a haul).
+        let use_ = point.and_then(|p| {
+            crate::places::use_of(p, "доставить заказ").or_else(|| {
+                if !supply || !p.is_object() {
+                    return None;
+                }
+                let mut p = p.clone();
+                p["action"] = Value::from("job_deliver");
+                crate::places::use_of(&p, "доставить заказ")
+            })
+        });
         JobNow {
             step: text_of(payload, "step"),
             hint: text_of(payload, "hint"),
             z,
-            use_: point.and_then(|p| crate::places::use_of(p, "доставить заказ")),
+            use_,
             job: text_of(payload, "job"),
             title: text_of(payload, "title"),
             point: point.map_or(String::new(), |p| text_of(p, "name")),
@@ -1318,6 +1371,8 @@ pub fn marks(now: Instant) -> Vec<(&'static str, [f32; 2], String)> {
     }
     let mut out: Vec<_> = job_point().1.into_iter().map(|(at, name)| ("job", at, name)).collect();
     out.extend(crate::rpcity::marks(now));
+    // A robbery's alarm (`crate::rpbiz`).
+    out.extend(crate::rpbiz::marks(now));
     out.extend(crate::places::map_marks());
     // A panel's marks (`crate::rppanel`) that are places; its areas are the fiber's own.
     out.extend(crate::rppanel::marks().into_iter().filter(|m| m.radius.is_none()).map(|m| (crate::places::map_kind(&m.kind), m.at, m.name)));
@@ -1612,6 +1667,84 @@ mod tests {
         crate::chat::clear();
         assert_eq!(crate::chat::send("near", "/me машет"), Ok(()));
         assert_eq!(crate::chat::outgoing(), vec![json!({ "ch": "near", "text": "/me машет" })]);
+    }
+
+    #[test]
+    fn a_business_its_sign_its_orders_and_a_supplys_haul() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _chat = crate::chat::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let drain = || std::iter::from_fn(|| take_outgoing_at(now)).filter(|(op, _)| *op != "money_log").collect::<Vec<_>>();
+        reset();
+        welcome(Some(&json!({ "mode": "rp", "rp": { "places": [{ "id": "shop_ocean", "kind": "business", "btype": "shop", "name": "Магазин 24/7",
+            "pos": [10.0, 0.0, 5.0], "radius": 10, "label": "Магазин 24/7 — зажмите E", "action": "biz", "menu": true, "price": 250000 }] } })));
+        character(&json!({ "first_name": "Иван", "last_name": "Петров", "passport": "123456", "cash": 1000 }));
+        // A server with businesses: the list and the inventory asked for once, `business=1`, on the map.
+        assert_eq!(drain(), vec![("biz_list", json!({})), ("inventory", json!({}))]);
+        assert!(status_text(now).contains("business=1\n"));
+        assert!(marks(now).iter().any(|m| m.0 == "shop" && m.2 == "Магазин 24/7"));
+        // E held at its sign: the page opens, the card is asked for (a refusal is said in the chat).
+        let shop = crate::places::all().into_iter().find(|p| p.id == "shop_ocean").unwrap();
+        assert_eq!(shop.use_.as_ref().map(|u| (u.action, u.menu)), Some(("biz", true)));
+        crate::places::used(shop.use_.as_ref().unwrap(), &shop.id);
+        assert_eq!(drain(), vec![("biz", json!({ "id": "shop_ocean", "rid": "chat-place-1" }))]);
+        assert!(status_text(now).contains("open=biz\nopen_seq=1\nopen_id=shop_ocean\n"));
+        assert!(answered(&json!({ "op": "biz", "rid": "chat-place-1", "code": "closed", "message": "Закрыто." }), Some("closed")));
+        assert!(crate::rpbiz::received("biz", &json!({ "id": "shop_ocean", "name": "Магазин 24/7", "goods": [{ "good": "medkit", "title": "Аптечка", "price": 400 }] }), now));
+        listed("biz");
+        assert!(status_text(now).contains("[rp_biz_card]\nid=shop_ocean\nname=Магазин 24/7\n"));
+
+        // F10's order: the op without `rp_`, the same keys, the numbers as numbers; answered as any.
+        let buy = f(&[("id", "shop_ocean"), ("good", "medkit"), ("qty", "2")]);
+        assert_eq!(order("rp_goods_buy", &buy, "b1", now), Ok(()));
+        assert_eq!(drain(), vec![("goods_buy", json!({ "id": "shop_ocean", "good": "medkit", "qty": 2, "rid": "b1" }))]);
+        assert_eq!(order("rp_goods_buy", &buy, "b2", now), Err("busy".into()), "one at a time");
+        assert!(answered(&json!({ "op": "goods_buy", "rid": "b1", "code": "no_room", "message": "Инвентарь полон." }), Some("no_room")));
+        assert!(status_text(now).contains("answer=b1:rp_goods_buy:error:no_room\nanswer_text=Инвентарь полон.\n"));
+        assert_eq!(order("rp_biz_price", &f(&[("id", "shop_ocean"), ("good", "water")]), "b3", now), Err("bad_price".into()), "refused at once");
+        assert!(drain().is_empty());
+        // A list is answered by the list itself; asked again, the last one waits; refused, it says why.
+        assert_eq!(order("rp_biz_manage", &f(&[("id", "shop_ocean")]), "m1", now), Ok(()));
+        assert_eq!(order("rp_biz_manage", &f(&[("id", "shop_ocean")]), "m2", now), Ok(()), "not busy");
+        assert_eq!(drain().len(), 2);
+        assert!(crate::rpbiz::received("biz_manage", &json!({ "id": "shop_ocean", "role": "owner", "till": 1800 }), now));
+        listed("biz_manage");
+        let st = status_text(now);
+        assert!(st.contains("answer=m2:rp_biz_manage:ok\n") && st.contains("[rp_biz_manage]\nid=shop_ocean\n"), "{st}");
+        assert_eq!(order("rp_biz_manage", &f(&[("id", "bar_1")]), "m3", now), Ok(()));
+        assert_eq!(drain(), vec![("biz_manage", json!({ "id": "bar_1", "rid": "m3" }))]);
+        assert!(answered(&json!({ "op": "biz_manage", "rid": "m3", "code": "not_owner" }), Some("not_owner")));
+        assert!(status_text(now).contains("answer=m3:rp_biz_manage:error:not_owner\n"));
+        // The shift: `on` a boolean, `biz_shift=1` once the server says so.
+        assert_eq!(order("rp_biz_shift", &f(&[("on", "1")]), "s1", now), Ok(()));
+        assert_eq!(drain(), vec![("biz_shift", json!({ "on": true, "rid": "s1" }))]);
+        assert!(status_text(now).contains("biz_shift=0\n"));
+        assert!(answered(&json!({ "op": "biz_shift", "rid": "s1" }), None));
+        assert!(status_text(now).contains("biz_shift=1\n"));
+        // F10's mark on a business: by the places, else by the list.
+        assert_eq!(order("rp_mark", &f(&[("what", "biz"), ("id", "shop_ocean")]), "k1", now), Ok(()));
+        assert_eq!(crate::places::take_mark(), Some(([10.0, 0.0], Some(5.0), "Магазин 24/7".to_string())));
+        assert!(crate::rpbiz::received("biz_list", &json!({ "list": [{ "id": "bar_1", "name": "Бар", "btype": "bar", "pos": [30.0, 40.0, null] }], "max": 2, "job": null }), now));
+        assert_eq!(order("rp_mark", &f(&[("what", "biz"), ("id", "bar_1")]), "k2", now), Ok(()));
+        assert_eq!(crate::places::take_mark(), Some(([30.0, 40.0], None, "Бар".to_string())));
+        assert_eq!(order("rp_mark", &f(&[("what", "biz"), ("id", "nope")]), "k3", now), Err("no_place".into()));
+
+        // A supply hauled: an ordinary shift, its point's key sends the point's own op.
+        let haul = |point: Value| json!({ "job": "supply", "title": "Поставка", "active": true, "order": 12, "pay": 380, "here": false, "step": "go", "hint": "Везите товар.", "point": point });
+        job(&haul(json!({ "id": "shop_ocean", "name": "Магазин 24/7", "pos": [10.0, 0.0, null], "radius": 10, "label": "Сдать поставку — зажмите E",
+            "action": "supply_deliver", "key": "E", "hold_ms": 1000 })));
+        let p = job_place().unwrap();
+        assert_eq!((p.kind.as_str(), crate::places::map_kind(&p.kind), p.sign.as_str()), ("supply", "job", "Поставка: доставка по клавише — $380"));
+        let st = status_text(now);
+        assert!(st.contains("job=supply\njob_title=Поставка\njob_active=1\njob_point=Магазин 24/7\n") && st.contains("supply_mine=12\n"), "{st}");
+        crate::places::used(p.use_.as_ref().unwrap(), &p.id);
+        assert_eq!(drain(), vec![("supply_deliver", json!({ "rid": "chat-place-2" }))], "the mod's own id of the point is not the server's");
+        // A haul's point that names no op: delivered as a shift's is.
+        job(&haul(json!({ "name": "Магазин 24/7", "pos": [10.0, 0.0, null], "radius": 10 })));
+        assert_eq!(job_place().unwrap().use_.map(|u| u.action), Some("job_deliver"));
+        job(&json!({ "active": false, "earned": 380, "deliveries": 1 }));
+        assert!(status_text(now).contains("supply_mine=\n"));
+        reset();
     }
 
     #[test]

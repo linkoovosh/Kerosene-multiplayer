@@ -12,7 +12,9 @@
 //!   z|null], radius, sign, action, args, key, hold_ms, prompt}`;
 //! * the shift's point (`job.point`, `crate::rp`), with the same `action`, `key`, `hold_ms`,
 //!   `prompt` when its delivery is made by a key (`job_deliver`);
-//! * the homes to rent (`homes`, `crate::rpcity`) and the one rented.
+//! * the homes to rent (`homes`, `crate::rpcity`) and the one rented;
+//! * the businesses (`kind: "business"`, `action: "biz"`, `menu: true`; `crate::rpbiz`): E held at
+//!   one opens its page in Home / F10 (`[rp] open=biz`, `open_id`) and asks the server for its card.
 
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -36,7 +38,7 @@ pub struct Use {
     pub hold_ms: u32,
     pub prompt: String,
     /// A page of Home / F10 opened rather than an op sent (server-core's `menu`: `bank`,
-    /// `licenses`, `car_shop`).
+    /// `licenses`, `car_shop`; a business's `biz`, whose card is asked for with it).
     pub menu: bool,
 }
 
@@ -66,8 +68,10 @@ struct State {
     /// A key held to its end, for the net thread to send: (op, payload).
     used: Vec<(&'static str, Value)>,
     used_seq: u64,
-    /// A page for Home / F10 to open (`[rp] open`), and how many were asked for.
+    /// A page for Home / F10 to open (`[rp] open`), the place it was opened at, and how many were
+    /// asked for.
     open: String,
+    open_id: String,
     open_seq: u64,
 }
 
@@ -201,7 +205,7 @@ fn joined(server: Vec<Place>, job: Option<Place>, homes: Vec<Place>) -> Vec<Plac
 /// A place's kind as the map draws it (`game::rp_act`'s styles and icons).
 pub fn map_kind(kind: &str) -> &'static str {
     match kind {
-        "job" | "courier" | "trucker" => "job",
+        "job" | "courier" | "trucker" | "supply" => "job",
         "taxi" => "taxi",
         "police" | "search" | "suspect" => "police",
         "jail" => "jail",
@@ -211,7 +215,7 @@ pub fn map_kind(kind: &str) -> &'static str {
         "property" => "property",
         "garage" | "dealer" => "garage",
         "bank" => "bank",
-        "shop" | "license" | "exam" => "shop",
+        "shop" | "license" | "exam" | "business" => "shop",
         "apply" | "court" => "place",
         _ => "place",
     }
@@ -233,6 +237,12 @@ pub fn map_marks() -> Vec<(&'static str, [f32; 2], String)> {
         .filter(|p| p.kind != "property")
         .map(|p| (map_kind(&p.kind), p.at, p.name))
         .collect()
+}
+
+/// Whether the server's places have one of this kind (`business`: the server has businesses,
+/// `crate::rpbiz`).
+pub fn has_kind(kind: &str) -> bool {
+    state(|s| s.server.iter().any(|p| p.kind == kind))
 }
 
 /// Where this player stood last (the fiber says).
@@ -293,16 +303,20 @@ pub fn job_keys(job: Option<&Place>, server: Option<(&str, &str)>) -> String {
 /// F10's `rp_mark` (`what=place`, `id`): the place marked as the game's waypoint (the game draws
 /// the route). `no_place` when there is no such place.
 pub fn mark(what: &str, id: &str) -> Result<(), String> {
-    if !matches!(what, "" | "place" | "property" | "vehicle") {
+    if !matches!(what, "" | "place" | "property" | "vehicle" | "biz") {
         return Err("no_place".into());
     }
     // A flat, a house or a garage of the server's lists (`crate::rppanel`), else a place.
-    if let Some((at, name)) = crate::rppanel::find(id).filter(|_| what != "place") {
+    if let Some((at, name)) = crate::rppanel::find(id).filter(|_| !matches!(what, "place" | "biz")) {
         state(|s| s.mark = Some((at, None, name)));
         return Ok(());
     }
-    let found = all().into_iter().find(|p| p.id == id).ok_or_else(|| "no_place".to_string())?;
-    state(|s| s.mark = Some((found.at, found.z, found.name)));
+    let found = match all().into_iter().find(|p| p.id == id) {
+        Some(p) => (p.at, p.z, p.name),
+        // A business (`what=biz`) is a place; one the places lack, by the list's position.
+        None => crate::rpbiz::find(id).filter(|_| what == "biz").map(|(at, name)| (at, None, name)).ok_or_else(|| "no_place".to_string())?,
+    };
+    state(|s| s.mark = Some(found));
     Ok(())
 }
 
@@ -317,9 +331,10 @@ pub fn prompt_line(u: &Use) -> String {
     if u.prompt.to_lowercase().contains("зажмите") { u.prompt.clone() } else { format!("Зажмите {} — {}", u.key, u.prompt) }
 }
 
-/// `[rp]`'s `open` (a page Home / F10 opens: `bank`, `licenses`, `car_shop`) and `open_seq`.
+/// `[rp]`'s `open` (a page Home / F10 opens: `bank`, `licenses`, `car_shop`, `biz`), `open_seq`,
+/// and `open_id`: the place it was opened at (a business: whose card `[rp_biz_card]` is to be).
 pub fn rp_keys() -> String {
-    state(|s| format!("open={}\nopen_seq={}\n", s.open, s.open_seq))
+    state(|s| format!("open={}\nopen_seq={}\nopen_id={}\n", s.open, s.open_seq, s.open_id))
 }
 
 /// A refusal `too_far` with the place to go to (server-core): marked as the waypoint.
@@ -333,9 +348,19 @@ pub fn mark_at(v: &Value) {
 /// The fiber: a place's key was held to its end; its op goes to the server (or its page opens).
 pub fn used(u: &Use, id: &str) {
     if u.menu {
+        // A business's page (`crate::rpbiz`) shows its card: asked for with the page.
+        let biz = u.action == "biz";
+        if biz {
+            crate::rpbiz::opened(id);
+        }
         state(|s| {
             s.open = u.action.to_string();
+            s.open_id = id.to_string();
             s.open_seq += 1;
+            if biz {
+                s.used_seq += 1;
+                s.used.push(("biz", json!({ "id": id, "rid": format!("chat-place-{}", s.used_seq) })));
+            }
         });
         return;
     }
@@ -343,7 +368,10 @@ pub fn used(u: &Use, id: &str) {
     if !payload.is_object() {
         payload = json!({});
     }
-    payload["id"] = json!(id);
+    // The shift's point is this mod's own place (`crate::rp`): its id is none of the server's.
+    if id != "job" {
+        payload["id"] = json!(id);
+    }
     state(|s| {
         s.used_seq += 1;
         payload["rid"] = json!(format!("chat-place-{}", s.used_seq));
@@ -434,7 +462,7 @@ mod tests {
         // A menu: the page opens, nothing is sent.
         used(list[1].use_.as_ref().unwrap(), "bank_ocean");
         assert_eq!(take_used(), None);
-        assert_eq!(rp_keys(), "open=bank\nopen_seq=1\n");
+        assert_eq!(rp_keys(), "open=bank\nopen_seq=1\nopen_id=bank_ocean\n");
         // A refusal `too_far` with the place: its waypoint.
         mark_at(&json!({ "id": "courier_ocean", "name": "Почта", "pos": [1.0, 2.0, null] }));
         assert_eq!(take_mark(), Some(([1.0, 2.0], None, "Почта".to_string())));

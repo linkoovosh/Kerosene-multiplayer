@@ -1595,6 +1595,20 @@ fn handle(
             crate::rpcity::dispatch(&message.payload, Instant::now());
             Ok(false)
         }
+        // LinkoArts: an RP server's businesses (`crate::rpbiz`): the list, a business's card and its
+        // owner's page, the inventory, a trucker's supplies, a robbery and its alarm, what a thing
+        // bought does in the game. A list answers the build's order that asked for it.
+        op @ ("biz_list" | "biz" | "biz_manage" | "biz_log" | "inventory" | "supply_orders" | "biz_rob" | "biz_alarm" | "item_effect") => {
+            crate::rpbiz::received(op, &message.payload, Instant::now());
+            if crate::rpbiz::is_list(op) {
+                crate::rp::listed(op);
+            } else {
+                // A robbery's state, an alarm's business, an effect and its thing.
+                let said = [message.text("state"), message.text("effect"), message.text("item"), message.text("id")];
+                (log)(&format!("multi: {op} {}", said.iter().filter(|t| !t.is_empty()).cloned().collect::<Vec<_>>().join(" ")));
+            }
+            Ok(false)
+        }
         // LinkoArts: the RP character's fines unpaid (`crate::rp`).
         "fines" => {
             crate::rp::fines(&message.payload);
