@@ -147,7 +147,8 @@ pub fn at_of(v: Option<&Value>) -> Option<([f32; 2], Option<f32>)> {
 fn parse(v: &Value) -> Option<Place> {
     let id = text_of(v, "id", 64);
     let (at, z) = at_of(v.get("pos"))?;
-    if id.is_empty() {
+    // server-core's delivery points (`step: "deliver"`): only the shift's own is shown, from `job`.
+    if id.is_empty() || v.get("step").and_then(Value::as_str) == Some("deliver") {
         return None;
     }
     // `sign`, else server-core's `label`.
@@ -208,9 +209,10 @@ pub fn map_kind(kind: &str) -> &'static str {
         "ems" | "hospital" => "ems",
         "home" => "rent",
         "property" => "property",
-        "garage" => "garage",
+        "garage" | "dealer" => "garage",
         "bank" => "bank",
-        "shop" | "license" => "shop",
+        "shop" | "license" | "exam" => "shop",
+        "apply" | "court" => "place",
         _ => "place",
     }
 }
@@ -373,6 +375,7 @@ mod tests {
               "sign": "Курьер: возьмите заказ", "action": "job_start", "args": { "job": "courier" }, "key": "e", "hold_ms": 800, "prompt": "начать смену" },
             { "id": "hospital", "kind": "hospital", "name": "Больница", "pos": [5.0, 6.0, 7.0], "action": "Bad Op!" },
             { "id": "", "pos": [0.0, 0.0] },
+            { "id": "courier_7", "kind": "courier", "step": "deliver", "pos": [9.0, 9.0], "action": "job_deliver" },
             { "id": "nowhere" }
         ])));
         let list = state(|s| s.server.clone());

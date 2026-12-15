@@ -51,6 +51,7 @@ fn tint(kind: &str) -> u32 {
         "police" | "jail" => 0x5C_86_FF_00,
         "taxi" => 0xFF_D2_3F_00,
         "bank" | "shop" | "garage" => 0x7B_E0_7B_00,
+        "place" => 0xC8_A8_FF_00,
         _ => 0xE9_EE_F7_00,
     }
 }

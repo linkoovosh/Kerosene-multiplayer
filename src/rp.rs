@@ -1135,7 +1135,10 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
         && op == "vehicle_spawn"
         && let Some(model) = payload.get("model").and_then(Value::as_str)
     {
-        crate::perks::granted(&serde_json::json!({ "item": "spawn_car", "arg": model, "grant": format!("garage-{rid}") }));
+        // An aircraft (server-core: `item: "spawn_air"`, `air: true`) is made as a bought one is.
+        let air = payload.get("air").and_then(Value::as_bool) == Some(true) || text_of(payload, "item") == "spawn_air";
+        let item = if air { "spawn_air" } else { "spawn_car" };
+        crate::perks::granted(&serde_json::json!({ "item": item, "arg": model, "grant": format!("garage-{rid}") }));
     }
     // A refusal `too_far` with the place to go (server-core's places): its waypoint.
     if error == Some("too_far")

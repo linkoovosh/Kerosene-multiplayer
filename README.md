@@ -10,6 +10,15 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.24: with server-core's law (1a98dde): the car shop, its places, aircraft from the garage
+
+- `car_shop {list}` as `[rp_car]` (F10 0.48.28's «Автосалон»).
+- server-core's new places (`exam`, `apply`, `court`, `dealer`) with their marks and colours; its delivery
+  points (`step: "deliver"`) only as the shift's own point, not a map full.
+- A garage's aircraft (`ok vehicle_spawn {item: "spawn_air", air: true}`) made as a bought one is.
+- Checked with a bot against server-core 1a98dde: the places, `property`/`garage`, `[rp_property]`, the election
+  started from the console (`election=nominate`, the fee, the time left), the car shop.
+
 ### linkoarts.23: no «Задержан» of the game's, the stars to the server, the convoy, the panel
 
 world-sync's contract «РП-полиция-выборы-панель-мод-договор»:
