@@ -501,6 +501,10 @@ pub fn status_text(now: Instant) -> String {
         let me = s.me.clone().unwrap_or_default();
         let jail = s.jail.as_ref().map(|j| j.until);
         let mut t = String::from("[rp]\nmode=rp\n");
+        // LinkoArts: the profession's uniform worn (`crate::uniform`).
+        for (k, v) in crate::uniform::status_keys().into_iter().chain(crate::nitro::status_keys()) {
+            t.push_str(&format!("{k}={}\n", line(&v)));
+        }
         t.push_str(&format!("need_char={}\n", u8::from(s.need_char && s.me.is_none())));
         for (k, v) in [("first_name", &me.first_name), ("last_name", &me.last_name), ("born", &me.born), ("sex", &me.sex), ("passport", &me.passport)] {
             t.push_str(&format!("{k}={}\n", line(v)));
@@ -1151,6 +1155,8 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
         && op == "vehicle_spawn"
         && let Some(model) = payload.get("model").and_then(Value::as_str)
     {
+        // Its nitro, if the server fitted one (`crate::nitro`): the car made next carries it.
+        crate::nitro::spawned(payload);
         // An aircraft (server-core: `item: "spawn_air"`, `air: true`) is made as a bought one is.
         let air = payload.get("air").and_then(Value::as_bool) == Some(true) || text_of(payload, "item") == "spawn_air";
         let item = if air { "spawn_air" } else { "spawn_car" };

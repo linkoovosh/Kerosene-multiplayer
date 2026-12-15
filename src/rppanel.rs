@@ -197,7 +197,10 @@ pub fn properties(payload: &Value) {
 pub fn vehicles(payload: &Value) {
     let mut part = Part::default();
     for v in payload.get("list").and_then(Value::as_array).into_iter().flatten().take(MOST_ROWS) {
-        let kv = ["id", "name", "plate", "state", "fee", "model", "sell_price"].iter().map(|k| (k.to_string(), num(v, k))).collect();
+        let mut kv: Vec<(String, String)> = ["id", "name", "plate", "state", "fee", "model", "sell_price"].iter().map(|k| (k.to_string(), num(v, k))).collect();
+        // LinkoArts: its nitro's charges (`crate::nitro`), empty: none fitted.
+        let nitro = crate::nitro::Spec::parse(v.get("nitro")).map_or(String::new(), |n| n.charges.to_string());
+        kv.push(("nitro".into(), nitro));
         part.sections.push(("rp_vehicle".into(), kv, None));
     }
     for k in ["slots", "used"] {
@@ -370,7 +373,7 @@ mod tests {
         let t = sections(None);
         assert!(t.contains("[rp_property]\nid=flat1\nname=Квартира\nkind=flat\nprice=90000\ntax_day=90\narea=Даунтаун\nsold=1\n"), "{t}");
         assert!(t.contains("[rp_owned]\nid=g1\nname=Бокс\nkind=garage\ntax_day=20\ntax_left_s=86400\ntax_due=0\nsell_price=15000\n"), "{t}");
-        assert!(t.contains("[rp_vehicle]\nid=7\nname=Pegassi\nplate=LA123\nstate=garage\nfee=0\nmodel=pegassi\nsell_price=\n"), "{t}");
+        assert!(t.contains("[rp_vehicle]\nid=7\nname=Pegassi\nplate=LA123\nstate=garage\nfee=0\nmodel=pegassi\nsell_price=\nnitro=\n"), "{t}");
         assert_eq!(find("flat1"), Some(([1.0, 1.0], "Квартира".to_string())));
         car_shop(&json!({ "list": [{ "model": "pegassi", "name": "Pegassi Zentorno", "group": "super", "price": 250000 }] }));
         assert!(sections(None).contains("[rp_car]\nmodel=pegassi\nname=Pegassi Zentorno\ngroup=super\nprice=250000\n"));

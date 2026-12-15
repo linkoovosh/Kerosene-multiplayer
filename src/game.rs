@@ -30,6 +30,7 @@ mod progress_act;
 mod wallet;
 mod story_debug;
 mod rp_act;
+mod nitro_act;
 mod places_act;
 mod convoy_act;
 mod look_act;
@@ -2881,6 +2882,8 @@ static FIGHT: Mutex<Option<Fight>> = Mutex::new(None);
 static PLACES: Mutex<Option<places_act::PlacesAct>> = Mutex::new(None);
 /// LinkoArts: the RP convoy, led and seated by the police (`convoy_act`).
 static CONVOY: Mutex<Option<convoy_act::ConvoyAct>> = Mutex::new(None);
+/// LinkoArts: a car's nitro (`nitro_act`).
+static NITRO: Mutex<Option<nitro_act::NitroAct>> = Mutex::new(None);
 
 /// The copies made hurtable, the last hit on us (who, when), whether we were dead.
 #[derive(Default)]
@@ -5265,6 +5268,7 @@ unsafe fn boot(module: Module) {
     {
         let _ = story_debug::DIR.set(folder.to_path_buf());
         crate::pack::set_dir(folder);
+        crate::uniform::set_dir(folder);
         let (car, air, place) = crate::perks::load(folder);
         log_line(hook, &format!("perks: {car} vehicles, {air} aircraft, {place} places (perks.ini)"));
     }
@@ -5719,6 +5723,10 @@ unsafe fn tick(
     unsafe { progress.tick(hook, shared, spawner, perks, ped, now) };
     // LinkoArts: an RP server's knockout, hospital and jail (`crate::rp`).
     unsafe { rp.tick(hook, perks, ped, now) };
+    // LinkoArts: a car's nitro on an RP server (`crate::nitro`).
+    if let Ok(mut nitro) = NITRO.lock() {
+        unsafe { nitro.get_or_insert_with(Default::default).tick(hook, cfg, ped, perks.bought(), now) };
+    }
     unsafe { lead_tick(hook, shared, ped, now) };
     part_done(19, &mut part_at);
     // The world's peds and vehicles: ours out when we are the host, the host's

@@ -53,6 +53,8 @@ pub mod perks;
 pub mod progress;
 pub mod sync;
 pub mod unload;
+pub mod uniform;
+pub mod nitro;
 pub mod ws;
 
 #[cfg(windows)]

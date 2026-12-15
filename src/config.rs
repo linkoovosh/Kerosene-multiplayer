@@ -153,6 +153,8 @@ pub struct Config {
     /// The camera type it is made with (`0`: the one Kerosene's freecam found, then
     /// `DEFAULT_SCRIPTED_CAMERA`).
     pub preview_cam_hash: u32,
+    /// LinkoArts: the key of a car's nitro on an RP server (`crate::nitro`), held in the car.
+    pub nitro_key: String,
 }
 
 impl Default for Config {
@@ -208,6 +210,7 @@ impl Default for Config {
             token_server: String::new(),
             preview_camera: false,
             preview_cam_hash: 0,
+            nitro_key: "lshift".into(),
         }
     }
 }
@@ -305,6 +308,7 @@ impl Config {
                     let digits = value.trim_start_matches("0x").trim_start_matches("0X");
                     cfg.preview_cam_hash = u32::from_str_radix(digits, 16).unwrap_or(0);
                 }
+                "nitro_key" => cfg.nitro_key = value.to_ascii_lowercase(),
                 "legs_test" => {
                     if let Ok(n) = value.parse::<u8>() {
                         cfg.legs_test = n.min(2);
@@ -508,6 +512,9 @@ impl Config {
              preview_camera={}\n\
              # The camera type for it (hex); 0: the one Kerosene's freecam uses.\n\
              preview_cam_hash=0x{:08X}\n\
+             # LinkoArts: on an RP server, the key of a car's nitro (bought at the car shop):\n\
+             # lshift, x, a letter, 0x.. (not e: e is the places' key).  0: none.\n\
+             nitro_key={}\n\
 ",
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
@@ -556,6 +563,7 @@ impl Config {
             c.token_server,
             if c.preview_camera { 1 } else { 0 },
             c.preview_cam_hash,
+            c.nitro_key,
         )
     }
 }
@@ -592,6 +600,10 @@ pub fn key_code(name: &str) -> u32 {
     let named = match name.as_str() {
         "alt" | "menu" => 0x12,
         "shift" => 0x10,
+        "lshift" | "leftshift" => 0xA0,
+        "rshift" | "rightshift" => 0xA1,
+        "lctrl" | "leftctrl" => 0xA2,
+        "rctrl" | "rightctrl" => 0xA3,
         "ctrl" | "control" => 0x11,
         "tab" => 0x09,
         "space" => 0x20,

@@ -466,6 +466,10 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
             if status.account.waiting.iter().any(|(_, op)| op == "character_save") {
                 return Err("busy".into());
             }
+            // LinkoArts: a uniform is not the player's look (`crate::uniform`).
+            if crate::uniform::on() {
+                return Err("uniform_on".into());
+            }
             shared.ask_account(AccountAsk::SaveCharacter { id: id.to_string() });
         }
         Order::LookUse { look } => {
@@ -481,6 +485,10 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
             }
             if crate::rp::jail_now(std::time::Instant::now()).is_some() {
                 return Err("jailed".into());
+            }
+            // LinkoArts: in uniform, the shift's end puts the look back (`crate::uniform`).
+            if crate::uniform::on() {
+                return Err("uniform_on".into());
             }
             if shared.local().is_some_and(|l| l.vehicle.is_some() || l.seat.is_some()) {
                 return Err("in_vehicle".into());

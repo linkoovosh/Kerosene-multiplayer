@@ -5,6 +5,13 @@
 
 use super::*;
 use crate::lookbook::{self, Ask};
+use crate::uniform::{self, Do};
+
+/// What a ticket of Modmee's is for: a look of «Мои облики» or the shift's uniform.
+enum Job {
+    Look(Ask),
+    Uniform(Do),
+}
 
 /// The longest text taken from Modmee (its own limit).
 const TEXT_MOST: usize = 256 * 1024;
@@ -14,7 +21,7 @@ const EVERY: Duration = Duration::from_millis(250);
 pub(super) struct LookAct {
     next: Option<Instant>,
     /// A ticket of Modmee's: what it was for, and since when.
-    ticket: Option<(i32, Ask, Instant)>,
+    ticket: Option<(i32, Job, Instant)>,
     seen: Option<bool>,
 }
 
@@ -39,41 +46,68 @@ impl LookAct {
             lookbook::api_seen(api.is_some());
             log_line(hook, if api.is_some() { "looks: Modmee's look entry is there" } else { "looks: no Modmee look entry (looks are put on the mod's way)" });
         }
+        if let Some(note) = uniform::take_note() {
+            log_line(hook, &note);
+        }
         let Some((wear, current, poll)) = api else {
             // Gone while a ticket was out: it ends as Modmee's own limit would end it.
-            if let Some((_, ask, _)) = self.ticket.take() {
-                self.done(hook, shared, &ask, -3, None);
+            if let Some((_, job, _)) = self.ticket.take() {
+                self.done(hook, shared, &job, -3, None);
             }
             return;
         };
-        if let Some((ticket, ask, since)) = self.ticket.take() {
+        if let Some((ticket, job, since)) = self.ticket.take() {
             let state = unsafe { poll(ticket, std::ptr::null_mut(), 0, std::ptr::null_mut()) };
             if state == 0 && now < since + lookbook::WEAR_WAIT {
-                self.ticket = Some((ticket, ask, since));
+                self.ticket = Some((ticket, job, since));
                 return;
             }
             // Taken (a non-null `len`), with its text when it was one.
-            let mut buf = vec![0u8; if matches!(ask, Ask::Current { .. }) { TEXT_MOST } else { 0 }];
+            let reads = matches!(job, Job::Look(Ask::Current { .. }) | Job::Uniform(Do::Read(_)));
+            let mut buf = vec![0u8; if reads { TEXT_MOST } else { 0 }];
             let mut len = 0u32;
             let taken = unsafe { poll(ticket, buf.as_mut_ptr(), buf.len() as u32, &mut len) };
             let state = if state == 0 { -3 } else { taken };
             let text = (state == 1 && (len as usize) <= buf.len()).then(|| String::from_utf8_lossy(&buf[..len as usize]).into_owned());
-            self.done(hook, shared, &ask, state, text);
+            self.done(hook, shared, &job, state, text);
             return;
         }
-        let Some(ask) = lookbook::take_ask() else { return };
-        let ticket = match &ask {
-            Ask::Wear { who, text } => unsafe { wear(*who, text.as_ptr(), text.len() as u32) },
-            Ask::Current { who } => unsafe { current(*who) },
+        // «Мои облики» first; then the shift's uniform (`crate::uniform`).
+        let rp = crate::rp::is_rp() && crate::rp::has_char();
+        let job = match lookbook::take_ask() {
+            Some(ask) => Job::Look(ask),
+            None => match uniform::take_dress().or_else(|| uniform::step(crate::lead::now(), true, true, rp, now)) {
+                Some(step) => Job::Uniform(step),
+                None => return,
+            },
+        };
+        let ticket = match &job {
+            Job::Look(Ask::Wear { who, text }) => unsafe { wear(*who, text.as_ptr(), text.len() as u32) },
+            Job::Look(Ask::Current { who }) => unsafe { current(*who) },
+            Job::Uniform(Do::Wear(lead, text)) => unsafe { wear(lookbook::who(*lead), text.as_ptr(), text.len() as u32) },
+            Job::Uniform(Do::Read(lead)) => unsafe { current(lookbook::who(*lead)) },
         };
         if ticket > 0 {
-            self.ticket = Some((ticket, ask, now));
+            self.ticket = Some((ticket, job, now));
         } else {
-            self.done(hook, shared, &ask, ticket, None);
+            self.done(hook, shared, &job, ticket, None);
         }
     }
 
-    fn done(&mut self, hook: &Hook, shared: &Shared, ask: &Ask, state: i32, text: Option<String>) {
+    fn done(&mut self, hook: &Hook, shared: &Shared, job: &Job, state: i32, text: Option<String>) {
+        let ask = match job {
+            Job::Look(ask) => ask,
+            Job::Uniform(Do::Read(_)) => {
+                log_line(hook, &format!("uniform: the look worn kept: {}", text.as_ref().map_or(format!("none ({state})"), |t| format!("{} bytes", t.len()))));
+                uniform::read(text);
+                return;
+            }
+            Job::Uniform(Do::Wear(_, look)) => {
+                log_line(hook, &format!("uniform: Modmee {} the look ({} bytes)", if state == 1 { "put on" } else { "did not put on" }, look.len()));
+                uniform::worn(state == 1);
+                return;
+            }
+        };
         match ask {
             Ask::Wear { text: look, .. } => {
                 log_line(hook, &format!("looks: Modmee {} the look ({} bytes)", if state == 1 { "put on" } else { "did not put on" }, look.len()));

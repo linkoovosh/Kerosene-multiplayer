@@ -1583,6 +1583,15 @@ fn handle(
             crate::places::set_list(message.payload.get("list"));
             Ok(false)
         }
+        // LinkoArts: a shift's or a duty's uniform on or off (`crate::uniform`).
+        "uniform" => {
+            crate::uniform::received(&message.payload);
+            (log)(&format!(
+                "multi: uniform {}",
+                if message.payload.get("on").and_then(Value::as_bool) == Some(true) { message.text("job") } else { "off".into() }
+            ));
+            Ok(false)
+        }
         "contacts" => {
             crate::rpcity::contacts(&message.payload);
             Ok(false)
@@ -1979,6 +1988,8 @@ fn wait_welcome(ws: &mut Ws, within: Duration) -> Result<Option<Welcome>, String
                     crate::progress::set_spawn(message.payload.get("spawn"));
                     crate::pack::wanted(message.payload.get("pack"));
                     crate::rp::welcome(Some(&message.payload));
+                    // A new greeting: the server says again whether a shift goes on.
+                    crate::uniform::reset();
                     return Ok(Some(Welcome::parse(&message.payload)));
                 }
                 if let Some((code, why)) = message.error() {
@@ -2132,7 +2143,7 @@ fn send_account_ask(ws: &mut Ws, shared: &Shared, ask: AccountAsk, log: &Log) ->
 /// lose: kept, and handled as the session starts ([`take_held`]). MurCHAT's balance (`profile`
 /// with `mur_tokens`, sent when MurCHAT answers after a sign-in by the server's token) came in
 /// that wait and was dropped: «Mur-токены —» in Home (15.12).
-const HELD_OPS: [&str; 6] = ["profile", "notice", "places", "char", "homes", "chat"];
+const HELD_OPS: [&str; 7] = ["profile", "notice", "places", "char", "homes", "chat", "uniform"];
 static HELD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// The messages kept by [`wait_for`], in the order they came; none kept after.
