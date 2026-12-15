@@ -309,7 +309,7 @@ pub const THROUGH: [&str; 31] = [
 
 /// Complaints about faction employees and internal affairs (server `complaints.rs`, F10 0.48.32):
 /// sent through as they are. A list of their own, so the orders of other pages do not move with them.
-pub const COMPLAINTS: [&str; 8] = [
+pub const COMPLAINTS: [&str; 9] = [
     "rp_complaints",
     "rp_complaint_stats",
     "rp_complaint_check",
@@ -318,6 +318,7 @@ pub const COMPLAINTS: [&str; 8] = [
     "rp_complaint_decide",
     "rp_complaint_appeal",
     "rp_complaint_judge",
+    "rp_complaint_court",
 ];
 
 /// Keys that are numbers to the server.
