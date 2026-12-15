@@ -73,7 +73,8 @@ shows comes as `rp_panel` parts, written without the mod knowing them.
   look of the same job (the division changed) is put on over the first, the player's own look kept to come
   back to; refused by Modmee, the first stays until the duty ends.
 - **Civil jobs deeper**: below.
-- **The merge**: `rp_panel` keeps 96 parts (was 40); a service's call (`call`, `call_mine`, `crash`, `rescue`)
+- **The merge**: `rp_panel` keeps 96 parts (was 40); the places 800 (was 400: the merged server's welcome has
+  404, one player's list more), more dropped and said once in the log (`places: … dropped`); a service's call (`call`, `call_mine`, `crash`, `rescue`)
   has one look on the map; `zone`, `police_parking`, `police_dock` the police's. `multiprobe --load`: the RP's
   calls of a fiber's pass on a server's data, 60 a second, and `[rp]` four times a second, a line `probe:
   load: …` every 5 s (the mod's share of the script thread without the game).

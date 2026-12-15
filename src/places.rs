@@ -23,8 +23,10 @@ use std::sync::Mutex;
 pub const SIGN_RANGE: f32 = 45.0;
 pub const SIGN_FULL: f32 = 30.0;
 /// The most places kept from the server.
-/// (The city's own are near 220, 15.12; fires and 911 calls come after them.)
-const MOST: usize = 400;
+/// (The merged server's welcome has 404, 15.12, and one player's list adds the criminal world's
+/// own, a raid's door, the fires and the calls' places: room for twice that; more is dropped and
+/// said once in the log, [`take_note`].)
+const MOST: usize = 800;
 /// The most distinct ops a server's places may name (each kept for the life of the game).
 const MOST_OPS: usize = 64;
 /// The longest a key is held, ms.
@@ -71,6 +73,10 @@ pub struct Place {
 struct State {
     /// The server's own list.
     server: Vec<Place>,
+    /// A line for the log (places dropped over [`MOST`]), taken by the fiber; how many were
+    /// dropped last, so a list as long again is not said again.
+    note: Option<String>,
+    dropped: usize,
     /// Where this player stands (the fiber says), for the distances in `status.ini`.
     me: Option<[f32; 3]>,
     /// A mark asked for by F10 (`rp_mark`), for the fiber to put on the map.
@@ -186,8 +192,21 @@ fn parse(v: &Value) -> Option<Place> {
 
 /// `welcome.rp.places` or `places {list}`: the server's whole list, again.
 pub fn set_list(list: Option<&Value>) {
-    let places: Vec<Place> = list.and_then(Value::as_array).map_or(Vec::new(), |l| l.iter().filter_map(parse).take(MOST).collect());
-    state(|s| s.server = places);
+    let mut places: Vec<Place> = list.and_then(Value::as_array).map_or(Vec::new(), |l| l.iter().filter_map(parse).collect());
+    let dropped = places.len().saturating_sub(MOST);
+    places.truncate(MOST);
+    state(|s| {
+        if dropped > 0 && dropped != s.dropped {
+            s.note = Some(format!("places: the server's list has {} places, {dropped} over the {MOST} kept: dropped", MOST + dropped));
+        }
+        s.dropped = dropped;
+        s.server = places;
+    });
+}
+
+/// A line for the log, once (the fiber writes it).
+pub fn take_note() -> Option<String> {
+    state(|s| s.note.take())
 }
 
 pub fn reset() {
@@ -528,8 +547,14 @@ mod tests {
         // More than the old two hundred: the city's places, then the fires and the calls after them.
         let many: Vec<Value> = (0..450).map(|i| json!({ "id": format!("p{i}"), "pos": [i as f32, 0.0, null] })).collect();
         set_list(Some(&Value::Array(many)));
+        assert_eq!((state(|s| s.server.len()), take_note()), (450, None), "the merged server's 404 and more: all kept");
+        // Over the most: the rest dropped, and said once.
+        let many: Vec<Value> = (0..MOST + 5).map(|i| json!({ "id": format!("p{i}"), "pos": [i as f32, 0.0, null] })).collect();
+        set_list(Some(&Value::Array(many.clone())));
         assert_eq!(state(|s| s.server.len()), MOST);
-        assert!(MOST >= 400);
+        assert!(take_note().is_some_and(|n| n.contains("5 over")));
+        set_list(Some(&Value::Array(many)));
+        assert_eq!(take_note(), None, "the same again: not said again");
         reset();
     }
 }

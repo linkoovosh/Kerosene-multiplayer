@@ -297,6 +297,9 @@ impl PlacesAct {
         if self.next_list.is_none_or(|t| now >= t) {
             self.next_list = Some(now + LIST_EVERY);
             self.list = crate::places::all();
+            if let Some(note) = crate::places::take_note() {
+                log_line(hook, &note);
+            }
         }
         let me = unsafe { coords(hook, ped) };
         if me == [0.0; 3] {
