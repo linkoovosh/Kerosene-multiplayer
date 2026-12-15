@@ -225,11 +225,15 @@ pub fn map_kind(kind: &str) -> &'static str {
         "police" | "search" | "suspect" => "police",
         "jail" => "jail",
         "lawyer" => "taxi_call",
+        // The city's life (server-core rp-city-life): ATMs, the news office, events.
+        "atm" => "bank",
+        "event" | "event_finish" => "job",
         "ems" | "hospital" => "ems",
         // `marina`: the fire service's rescue pier (the police's docks are `police_dock`, the departments').
         "fire" | "fire_station" | "marina" => "fire",
         "ranger_station" | "park" => "ranger",
-        "call" | "crash" | "rescue" => "call",
+        // A service's call (the fire service's place, the tablet's mark, rp-city-life's `work_calls`).
+        "call" | "call_mine" | "crash" | "rescue" => "call",
         "beat" => "job",
         "fleet" => "garage",
         "home" => "rent",
