@@ -10,6 +10,48 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.29: civil jobs deeper: the work vehicle, the mechanic, orders, levels, taxi tariffs
+
+The contract «РП-работы-глубже-договор-15.12.md» (server-core rp-civil-jobs: 13 jobs), `src/jobs.rs` and
+`src/game/jobcar_act.rs`:
+- **`job`'s new fields**: a point with `action: null` (`auto`: a bus stop, a pilot's landing) or `at: "wait"` (a
+  mechanic waiting for a call) is drawn with its ring and its `label` on the sign, and offers no key; `hold_ms` up
+  to 16 000; `foot: true`: in a car the corner says «Выйдите из машины» and the key does not count; `anim`: while
+  the key is held on foot the player plays one of the game's in-place scenarios (Kerosene's list: `parcel` a
+  clipboard, `garbage` a dustpan, `build` a hammer, `repair` a drill, `fish` fishing, `harvest` a rake; `chop`,
+  `bags`: none fits, nothing), cleared when let go. All 13 jobs' points are the job's colour and map mark.
+  `[rp]`: `job_level`, `job_xp`, `job_next_xp`, `job_bonus_pct`, `job_rating`, `job_order`, `job_order_title`,
+  `job_fragile`, `job_crashes`, `job_limit_kmh`, `job_carried`, `job_batch`, `job_pending`, `job_route_title`,
+  `job_route_stop`, `job_route_stops`, `job_vehicle`, `job_urgent_left_s` (counts down from `order.left_s`);
+  `job_step`, `job_hint` as before (the server's).
+- **The work vehicle** (`job_vehicle {job, model, name, plate, pos, trailer, again}`): made as a bought car is
+  (the model streamed in, unlocked, without the Key Cloner), at `pos` on the ground found as a place's is (a few
+  metres aside when the player stands there; a boat on the water near it), facing the player's way; a `trailer`
+  that is a vehicle model of this game is made behind it and hitched (`ATTACH_VEHICLE_TO_TRAILER`, natives.h
+  «inferred-high»). `{gone: true}`, a new one, or off the RP server: the old one and its trailer deleted once
+  the player is not in it. Others see it as this player's own spawn. **Not done: the plate** — natives.h has no
+  `SET_VEHICLE_NUMBER_PLATE_TEXT` (TODO in `jobcar_act`), the game's own plate stays.
+- **A repair** (`vehicle_repair {id, pos}`): Kerosene's own (its menu's «repair», `vehicles.cpp`):
+  `SET_VEHICLE_FIXED`, engine, body and tank health 1000, no dirt; on the vehicle nearest `pos` within 15 m, else
+  the one the player sits in.
+- **Lists**: `mech_calls` → `[rp_mech_call]` (`id, kind, title, name, dist_m, age_s, npc, fee, text, vehicle, x,
+  y`; gone with the mechanic's shift), `mech` → `[rp_mech]` (`state, id, kind, x, y, client, mechanic,
+  mechanic_uid, vehicle_id, vehicle, fee, rate`; `[rp] mech_seq` grows with each), `job_orders` →
+  `[rp_job_order]` (with `job`), `[rp_job_contract]`, `[rp_job_route]`; `work` → `[rp_work]` (its `vehicle` and
+  `next_vehicle` as `vehicle`, `vehicle_name`, `next_vehicle`, `next_vehicle_name`, `next_vehicle_level`) and
+  `[rp_work_kind]` (`job, id, title, level, open`).
+- **Taxi**: `[rp]` `taxi_tariff`, `taxi_tariff_title`, `taxi_npc`, `taxi_to` (with `taxi_to_x`, `taxi_to_y`),
+  `taxi_rate`; a ride for the city is the driver's (its `riding`/`done` keep the tariff and the passenger);
+  `[rp_taxi_call]` + `tariff`, `tariff_title`, `npc`, `to`, `fare`.
+- **F10's orders**: `rp_work` → `work {}`, `rp_job_orders` → `job_orders {}` (answered by the list),
+  `rp_job_take kind=|contract=|route=`, `rp_job_vehicle`, `rp_mech_call kind=repair|tow vehicle= text=`,
+  `rp_mech_accept id`, `rp_mech_cancel`, `rp_job_rate job=taxi|mechanic id stars tip`, `rp_taxi_call tariff=`;
+  checked first (`no_kind`, `no_contract`, `bad_kind`, `no_vehicle`, `no_call`, `bad_stars`, `bad_tip`,
+  `bad_tariff`), answered as the other `rp_*`.
+- Checked: unit tests on the contract's messages (the bus's `auto` stop, an electrician's 12 s on foot, a
+  mechanic waiting, the work vehicle's asks, the lists, the taxi's city ride, the orders). In game: to check (the
+  vehicle's place, the trailer's hitch, the scenarios, the repair).
+
 ### linkoarts.28: a profession's uniform on a shift; a car's nitro on a key
 
 The contract «РП-форма-нитро-мод-договор-15.12.md», agreed with server-core (rp-places-more 433fd71):

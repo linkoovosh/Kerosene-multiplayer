@@ -36,6 +36,31 @@ pub struct Taxi {
     pub at: Option<[f32; 2]>,
     pub fare: Option<i64>,
     pub message: String,
+    /// LinkoArts (rp-civil-jobs): the tariff (`economy`, `comfort`, `business`) and its title; a ride
+    /// for the city (`npc`: its passenger is no player), where to (`place`, `to`), and whether the
+    /// ride may be rated now (`rate`).
+    pub tariff: String,
+    pub tariff_title: String,
+    pub npc: bool,
+    pub to: String,
+    pub to_at: Option<[f32; 2]>,
+    pub rate: bool,
+}
+
+/// A call for a driver on duty (`taxi_calls.list`).
+#[derive(Debug, Clone, PartialEq, Default)]
+struct TaxiCall {
+    id: String,
+    name: String,
+    at: Option<[f32; 2]>,
+    dist: Option<i64>,
+    age: Option<i64>,
+    /// rp-civil-jobs: the tariff, and a ride for the city (`npc`) with where to and its fare.
+    tariff: String,
+    tariff_title: String,
+    npc: bool,
+    to: String,
+    fare: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,7 +95,7 @@ struct State {
     home: Option<(String, String, Option<[f32; 2]>, Option<i64>)>,
     cuffed: Option<String>,
     taxi: Option<Taxi>,
-    taxi_calls: Vec<(String, String, Option<[f32; 2]>, Option<i64>, Option<i64>)>,
+    taxi_calls: Vec<TaxiCall>,
     dispatches: VecDeque<Dispatch>,
     dispatch_seq: u64,
     sms: VecDeque<Sms>,
@@ -186,14 +211,25 @@ pub fn is_cuffed() -> bool {
     state(|s| s.cuffed.is_some())
 }
 
-/// `taxi {state, id, passenger: {uid, name}, driver: {uid, name} | null, pos, fare?, message?}`;
-/// `me`: this player's RP name (which side of it they are).
+/// `taxi {state, id, passenger: {uid, name}, driver: {uid, name} | null, pos, fare?, message?,
+/// tariff?, tariff_title?, npc?, to?, place?, rate?}`; `me`: this player's RP name (which side of it
+/// they are). A ride for the city (`npc`) is always this player's to drive; its `riding` and `done`
+/// carry neither side, nor the tariff: the ride's earlier ones say them.
 pub fn taxi(payload: &Value, me: &str) {
     let name = |k: &str| payload.get(k).map_or(String::new(), |p| text_of(p, "name"));
     let (passenger, driver) = (name("passenger"), name("driver"));
-    let role = if !me.is_empty() && passenger == me || driver.is_empty() { "passenger" } else { "driver" };
+    let npc = payload.get("npc").and_then(Value::as_bool) == Some(true);
+    let role = if npc {
+        "driver"
+    } else if !me.is_empty() && passenger == me || driver.is_empty() {
+        "passenger"
+    } else {
+        "driver"
+    };
     let other = if role == "passenger" { driver } else { passenger };
-    let t = Taxi {
+    // `to`: the place's position (a ride for the city), or its name.
+    let to = payload.get("to");
+    let mut t = Taxi {
         state: text_of(payload, "state"),
         id: text_of(payload, "id"),
         role: role.to_string(),
@@ -201,19 +237,52 @@ pub fn taxi(payload: &Value, me: &str) {
         at: place(payload.get("pos")),
         fare: payload.get("fare").and_then(Value::as_i64),
         message: text_of(payload, "message"),
+        tariff: text_of(payload, "tariff"),
+        tariff_title: text_of(payload, "tariff_title"),
+        npc,
+        // `riding`'s `place` names its `to` (an `accepted`'s names the pick-up).
+        to: match to {
+            Some(Value::String(t)) => line(t),
+            Some(Value::Array(_)) => text_of(payload, "place"),
+            _ => String::new(),
+        },
+        to_at: place(to),
+        rate: payload.get("rate").and_then(Value::as_bool) == Some(true),
     };
     state(|s| {
         s.taxi_there = true;
+        // The same ride: what this message leaves out is kept.
+        if let Some(was) = s.taxi.as_ref().filter(|w| w.id == t.id && !t.id.is_empty()) {
+            for (new, old) in [(&mut t.other, &was.other), (&mut t.tariff, &was.tariff), (&mut t.tariff_title, &was.tariff_title), (&mut t.to, &was.to)] {
+                if new.is_empty() {
+                    *new = old.clone();
+                }
+            }
+            t.at = t.at.or(was.at);
+            t.to_at = t.to_at.or(was.to_at);
+        }
         s.taxi = Some(t);
     });
 }
 
-/// `taxi_calls {list: [{id, name, pos, dist_m, age_s}]}` (a driver on duty).
+/// `taxi_calls {list: [{id, name, pos, dist_m, age_s, tariff, tariff_title, npc, to?, fare?}]}` (a
+/// driver on duty).
 pub fn taxi_calls(payload: &Value) {
     let list = payload.get("list").and_then(Value::as_array).cloned().unwrap_or_default();
     let calls = list
         .iter()
-        .map(|c| (text_of(c, "id"), text_of(c, "name"), place(c.get("pos")), c.get("dist_m").and_then(Value::as_f64).map(|d| d.round() as i64), c.get("age_s").and_then(Value::as_i64)))
+        .map(|c| TaxiCall {
+            id: text_of(c, "id"),
+            name: text_of(c, "name"),
+            at: place(c.get("pos")),
+            dist: c.get("dist_m").and_then(Value::as_f64).map(|d| d.round() as i64),
+            age: c.get("age_s").and_then(Value::as_i64),
+            tariff: text_of(c, "tariff"),
+            tariff_title: text_of(c, "tariff_title"),
+            npc: c.get("npc").and_then(Value::as_bool) == Some(true),
+            to: text_of(c, "to"),
+            fare: c.get("fare").and_then(Value::as_i64),
+        })
         .collect();
     state(|s| {
         // Only a driver on duty is sent them.
@@ -412,6 +481,16 @@ pub fn rp_keys() -> String {
             num(taxi.fare),
             line(&taxi.message)
         ));
+        // rp-civil-jobs: the tariff, a ride for the city and where to, the rating open.
+        let (to_x, to_y) = xy(taxi.to_at);
+        t.push_str(&format!(
+            "taxi_tariff={}\ntaxi_tariff_title={}\ntaxi_npc={}\ntaxi_to={}\ntaxi_to_x={to_x}\ntaxi_to_y={to_y}\ntaxi_rate={}\n",
+            line(&taxi.tariff),
+            line(&taxi.tariff_title),
+            u8::from(taxi.npc),
+            line(&taxi.to),
+            u8::from(taxi.rate)
+        ));
         t.push_str(&format!("sms_seq={}\ndispatch_seq={}\n", s.sms_seq, s.dispatch_seq));
         t
     })
@@ -422,9 +501,17 @@ pub fn rp_keys() -> String {
 pub fn sections() -> String {
     state(|s| {
         let mut t = String::new();
-        for (id, name, p, dist, age) in &s.taxi_calls {
-            let (x, y) = xy(*p);
-            t.push_str(&format!("[rp_taxi_call]\nid={}\nname={}\nx={x}\ny={y}\ndist_m={}\nage_s={}\n", line(id), line(name), num(*dist), num(*age)));
+        for c in &s.taxi_calls {
+            let (x, y) = xy(c.at);
+            t.push_str(&format!("[rp_taxi_call]\nid={}\nname={}\nx={x}\ny={y}\ndist_m={}\nage_s={}\n", line(&c.id), line(&c.name), num(c.dist), num(c.age)));
+            t.push_str(&format!(
+                "tariff={}\ntariff_title={}\nnpc={}\nto={}\nfare={}\n",
+                line(&c.tariff),
+                line(&c.tariff_title),
+                u8::from(c.npc),
+                line(&c.to),
+                num(c.fare)
+            ));
         }
         for d in &s.dispatches {
             let (x, y) = xy(d.at);
@@ -530,7 +617,12 @@ pub fn request(
             state(|s| s.taxi_duty_asked = Some(want));
             Ok(("taxi_duty", json!({ "on": want })))
         }
-        "rp_taxi_call" => Ok(("taxi_call", json!({}))),
+        // rp-civil-jobs: `tariff=economy|comfort|business`; none: the server's own (economy).
+        "rp_taxi_call" => match get("tariff").to_ascii_lowercase().as_str() {
+            "" => Ok(("taxi_call", json!({}))),
+            t @ ("economy" | "comfort" | "business") => Ok(("taxi_call", json!({ "tariff": t }))),
+            _ => Err("bad_tariff".into()),
+        },
         "rp_taxi_accept" => match int("id") {
             Some(id) => Ok(("taxi_accept", json!({ "id": id }))),
             None => Err("no_call".into()),
@@ -640,6 +732,40 @@ mod tests {
         assert!(st.contains("[rp_member]\nuid=u1\nname=Иван Петров\npassport=123456\nrank=2\non_duty=0\n"));
         let k = rp_keys();
         assert!(k.contains("faction_title=Полиция") && k.contains("on_duty=0") && k.contains("home_id=\n") && k.contains("homes_days_max=14"), "{k}");
+        reset();
+    }
+
+    #[test]
+    fn a_taxis_tariff_and_a_ride_for_the_city() {
+        let _rp = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        // rp-civil-jobs: a player's call and the city's offer, with their tariffs.
+        taxi_calls(&json!({ "list": [
+            { "uid": "u2", "name": "Анна Смирнова", "id": 4, "pos": [5.0, 6.0, 7.0], "dist_m": 120.4, "age_s": 10, "tariff": "business", "tariff_title": "Бизнес", "npc": false },
+            { "id": 9, "uid": "", "name": "Пассажир у «Пристани»", "pos": [1.0, 2.0, null], "dist_m": 300, "age_s": 0, "tariff": "economy", "tariff_title": "Эконом", "npc": true, "to": "Колесо обозрения", "fare": 240 }
+        ] }));
+        let st = sections();
+        assert!(st.contains("[rp_taxi_call]\nid=4\nname=Анна Смирнова\nx=5.0\ny=6.0\ndist_m=120\nage_s=10\ntariff=business\ntariff_title=Бизнес\nnpc=0\nto=\nfare=\n"), "{st}");
+        assert!(st.contains("[rp_taxi_call]\nid=9\nname=Пассажир у «Пристани»\nx=1.0\ny=2.0\ndist_m=300\nage_s=0\ntariff=economy\ntariff_title=Эконом\nnpc=1\nto=Колесо обозрения\nfare=240\n"), "{st}");
+        // The city's ride: this player drives it; `riding` and `done` keep what they leave out.
+        taxi(&json!({ "state": "accepted", "id": 9, "npc": true, "tariff": "economy", "tariff_title": "Эконом", "passenger": { "name": "Пассажир" },
+            "driver": { "uid": "u1", "name": "Иван Петров" }, "pos": [1.0, 2.0, null], "place": "Пристань" }), "Иван Петров");
+        assert!(rp_keys().contains("taxi_state=accepted\ntaxi_id=9\ntaxi_role=driver\ntaxi_other=Пассажир\n"));
+        taxi(&json!({ "state": "riding", "id": 9, "npc": true, "to": [30.0, 40.0, null], "place": "Колесо обозрения" }), "Иван Петров");
+        let k = rp_keys();
+        assert!(k.contains("taxi_state=riding\ntaxi_id=9\ntaxi_role=driver\ntaxi_other=Пассажир\ntaxi_x=1.0\ntaxi_y=2.0\n"), "{k}");
+        assert!(k.contains("taxi_tariff=economy\ntaxi_tariff_title=Эконом\ntaxi_npc=1\ntaxi_to=Колесо обозрения\ntaxi_to_x=30.0\ntaxi_to_y=40.0\ntaxi_rate=0\n"), "{k}");
+        taxi(&json!({ "state": "done", "id": 9, "npc": true, "fare": 260 }), "Иван Петров");
+        assert!(rp_keys().contains("taxi_fare=260\n") && rp_keys().contains("taxi_tariff=economy\n"));
+        // A player's ride over: the passenger may rate it.
+        taxi(&json!({ "state": "done", "id": 4, "passenger": { "name": "Иван Петров" }, "driver": { "name": "Анна Смирнова" }, "pos": [5.0, 6.0, 7.0],
+            "tariff": "comfort", "tariff_title": "Комфорт", "tariff_pct": 150, "fare": 500, "rate": true }), "Иван Петров");
+        let k = rp_keys();
+        assert!(k.contains("taxi_role=passenger\ntaxi_other=Анна Смирнова\n") && k.contains("taxi_npc=0\ntaxi_to=\ntaxi_to_x=\ntaxi_to_y=\ntaxi_rate=1\n"), "{k}");
+        let r = |pairs: &[(&str, &str)]| request("rp_taxi_call", &get(pairs), &[], &Default::default());
+        assert_eq!(r(&[]), Some(Ok(("taxi_call", json!({})))), "an older F10's: as before");
+        assert_eq!(r(&[("tariff", "business")]), Some(Ok(("taxi_call", json!({ "tariff": "business" })))));
+        assert_eq!(r(&[("tariff", "x")]), Some(Err("bad_tariff".into())));
         reset();
     }
 }

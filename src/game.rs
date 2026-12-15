@@ -31,6 +31,7 @@ mod wallet;
 mod story_debug;
 mod rp_act;
 mod nitro_act;
+mod jobcar_act;
 mod places_act;
 mod convoy_act;
 mod look_act;
@@ -2884,6 +2885,8 @@ static PLACES: Mutex<Option<places_act::PlacesAct>> = Mutex::new(None);
 static CONVOY: Mutex<Option<convoy_act::ConvoyAct>> = Mutex::new(None);
 /// LinkoArts: a car's nitro (`nitro_act`).
 static NITRO: Mutex<Option<nitro_act::NitroAct>> = Mutex::new(None);
+/// LinkoArts: a civil job's work vehicle and repairs (`jobcar_act`).
+static JOBCAR: Mutex<Option<jobcar_act::JobCarAct>> = Mutex::new(None);
 
 /// The copies made hurtable, the last hit on us (who, when), whether we were dead.
 #[derive(Default)]
@@ -4912,8 +4915,9 @@ impl Spawns {
     /// same packet, whatever this player's role: the host's street leaves it out.
     #[allow(clippy::too_many_arguments)]
     ///
-    /// LinkoArts: `bought`, the last vehicle bought in the Home menu (`perks_act`), is one of
-    /// this player's own spawns as well: made by this mod, not Kerosene, so not in its list.
+    /// LinkoArts: `bought`, the last vehicle bought in the Home menu (`perks_act`) and a civil
+    /// job's work vehicle (`jobcar_act`), are this player's own spawns as well: made by this mod,
+    /// not Kerosene, so not in its list.
     unsafe fn publish(
         &mut self,
         hook: &Hook,
@@ -4922,7 +4926,7 @@ impl Spawns {
         cfg: &Config,
         now: Instant,
         police: &[entities::Seen],
-        bought: Option<Entity>,
+        bought: &[Entity],
     ) {
         let took = crate::addon::subscribed();
         if took.is_some() && took != self.said {
@@ -4944,13 +4948,11 @@ impl Spawns {
         // The host's own spawns are in its street already; its police is not.
         let host = shared.status().role == "host";
         let mut mine = if host { Vec::new() } else { crate::addon::spawned() };
-        if !host
-            && let Some(car) = bought
-            && !mine.iter().any(|s| s.entity == [car.a, car.b])
-            && unsafe { exists(hook, car) }
-        {
-            let model = unsafe { cell(hook, id::GET_ENTITY_MODEL, &car.cells()) };
-            mine.push(crate::addon::Spawned { entity: [car.a, car.b], model, vehicle: true });
+        for &car in bought {
+            if !host && !mine.iter().any(|s| s.entity == [car.a, car.b]) && unsafe { exists(hook, car) } {
+                let model = unsafe { cell(hook, id::GET_ENTITY_MODEL, &car.cells()) };
+                mine.push(crate::addon::Spawned { entity: [car.a, car.b], model, vehicle: true });
+            }
         }
         if !ped.valid() || (mine.is_empty() && police.is_empty() && shared.local_spawns().is_none()) {
             shared.set_local_spawns(None);
@@ -5727,6 +5729,13 @@ unsafe fn tick(
     if let Ok(mut nitro) = NITRO.lock() {
         unsafe { nitro.get_or_insert_with(Default::default).tick(hook, cfg, ped, perks.bought(), now) };
     }
+    // LinkoArts: a civil job's work vehicle, and a repair for the mechanic's call (`crate::jobs`).
+    let mut own: Vec<Entity> = perks.bought().into_iter().collect();
+    if let Ok(mut jobcar) = JOBCAR.lock() {
+        let jobcar = jobcar.get_or_insert_with(Default::default);
+        unsafe { jobcar.tick(hook, spawner, ped, now) };
+        own.extend(jobcar.made());
+    }
     unsafe { lead_tick(hook, shared, ped, now) };
     part_done(19, &mut part_at);
     // The world's peds and vehicles: ours out when we are the host, the host's
@@ -5736,7 +5745,7 @@ unsafe fn tick(
     unsafe { neighbourhood.follow(hook, spawner, shared, cfg, dt, now) };
     part_done(4, &mut part_at);
     // What the players' mods spawned: ours out when we are a client, the others' in.
-    unsafe { spawns.publish(hook, shared, ped, cfg, now, &sync.police_seen(), perks.bought()) };
+    unsafe { spawns.publish(hook, shared, ped, cfg, now, &sync.police_seen(), &own) };
     part_done(5, &mut part_at);
     unsafe { spawns.follow(hook, spawner, shared, cfg, dt, now) };
     part_done(6, &mut part_at);

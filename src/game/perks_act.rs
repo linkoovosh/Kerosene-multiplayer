@@ -319,12 +319,7 @@ impl PerksAct {
         unsafe { call(hook, nid::SET_MODEL_AS_NO_LONGER_NEEDED, &[spawn.key]) };
         let [a, b] = car.cells();
         unsafe {
-            call(hook, nid::SET_VEHICLE_DOORS_LOCKED, &[a, b, 1]);
-            call(hook, nid::CLEAR_IMMOBILISER, &[a, b, 0]);
-            call(hook, nid::CLEAR_HOTWIRE, &[a, b, 0]);
-            for item in TRACKERS {
-                call(hook, nid::REMOVE_VEHICLE_PART, &[a, b, u64::from(item)]);
-            }
+            unlock(hook, car);
             call(hook, id::SET_VEHICLE_ENGINE_ON, &[a, b, 1, 1, 0]);
             sit_in(hook, ped, car, -1);
         }
@@ -342,6 +337,20 @@ impl PerksAct {
         spawn.made = Some(car);
         spawn.next_seat = now + Duration::from_millis(400);
         None
+    }
+}
+
+/// A car made by this mod the player may drive: doors unlocked, the Key Cloner off, no tracker
+/// (LinkoArts: a bought car's, and a civil job's work vehicle, `jobcar_act`).
+pub(super) unsafe fn unlock(hook: &Hook, car: Entity) {
+    let [a, b] = car.cells();
+    unsafe {
+        call(hook, nid::SET_VEHICLE_DOORS_LOCKED, &[a, b, 1]);
+        call(hook, nid::CLEAR_IMMOBILISER, &[a, b, 0]);
+        call(hook, nid::CLEAR_HOTWIRE, &[a, b, 0]);
+        for item in TRACKERS {
+            call(hook, nid::REMOVE_VEHICLE_PART, &[a, b, u64::from(item)]);
+        }
     }
 }
 
@@ -379,7 +388,7 @@ unsafe fn ground_at(hook: &Hook, x: f32, y: f32) -> Option<f32> {
 
 /// The water's surface at `(x, y)` over `ground`, if the game has water there (Kerosene's
 /// `waterAt`: asked just over the ground and higher up).
-unsafe fn water_at(hook: &Hook, x: f32, y: f32, ground: f32) -> Option<f32> {
+pub(super) unsafe fn water_at(hook: &Hook, x: f32, y: f32, ground: f32) -> Option<f32> {
     #[repr(C, align(16))]
     struct Cells([f32; 4]);
     for reference in [ground + 3.0, ground.max(0.0) + 40.0] {
