@@ -372,8 +372,13 @@ impl RpAct {
                     self.lying = Some(now + LIE_EVERY);
                 }
                 Some(at) if now >= at => {
-                    if !unsafe { lying(hook, ped) } {
+                    let [a, b] = ped.cells();
+                    // LinkoArts: in a medic's car (`crate::rpems`, `seat {ems}`): seated, not laid down again.
+                    if crate::rp::seated() {
+                        unsafe { call(hook, id::FREEZE_ENTITY_POSITION, &[a, b, 0]) };
+                    } else if !unsafe { lying(hook, ped) } {
                         unsafe { lie_down(hook, ped) };
+                        unsafe { call(hook, id::FREEZE_ENTITY_POSITION, &[a, b, 1]) };
                     }
                     self.lying = Some(now + LIE_EVERY);
                 }

@@ -32,6 +32,7 @@ mod story_debug;
 mod rp_act;
 mod places_act;
 mod convoy_act;
+mod ems_act;
 mod look_act;
 mod hook_keys;
 
@@ -2881,6 +2882,8 @@ static FIGHT: Mutex<Option<Fight>> = Mutex::new(None);
 static PLACES: Mutex<Option<places_act::PlacesAct>> = Mutex::new(None);
 /// LinkoArts: the RP convoy, led and seated by the police (`convoy_act`).
 static CONVOY: Mutex<Option<convoy_act::ConvoyAct>> = Mutex::new(None);
+/// LinkoArts: EMS deeper: hurts told, injuries shown (`ems_act`).
+static EMS: Mutex<Option<ems_act::EmsAct>> = Mutex::new(None);
 
 /// The copies made hurtable, the last hit on us (who, when), whether we were dead.
 #[derive(Default)]
@@ -6331,6 +6334,9 @@ unsafe fn tick(
     }
     if let Ok(mut convoy) = CONVOY.lock() {
         unsafe { convoy.get_or_insert_with(Default::default).tick(hook, ped, puppets, now) };
+    }
+    if let Ok(mut ems) = EMS.lock() {
+        unsafe { ems.get_or_insert_with(Default::default).tick(hook, ped, now) };
     }
     part_done(12, &mut part_at);
     if !shared.previewing() {

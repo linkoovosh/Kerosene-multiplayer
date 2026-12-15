@@ -312,7 +312,8 @@ const NUMBERS: [&str; 6] = ["days", "tax", "q", "rank", "amount", "seat"];
 
 /// An F10 order sent through: `None` when it is none of [`THROUGH`].
 pub fn request(cmd: &str, fields: &[(String, String)]) -> Option<(&'static str, Value)> {
-    let op = THROUGH.iter().find(|c| **c == cmd)?.strip_prefix("rp_")?;
+    // LinkoArts: and the EMS's (`crate::rpems`).
+    let op = THROUGH.iter().chain(crate::rpems::THROUGH.iter()).find(|c| **c == cmd)?.strip_prefix("rp_")?;
     let mut payload = json!({});
     for (k, v) in fields {
         if !good_name(k, 40) || k == "rid" {
@@ -321,7 +322,7 @@ pub fn request(cmd: &str, fields: &[(String, String)]) -> Option<(&'static str, 
         let v = v.trim();
         payload[k.as_str()] = if k == "on" {
             json!(matches!(v, "1" | "yes" | "true" | "on"))
-        } else if NUMBERS.contains(&k.as_str()) && let Ok(n) = v.parse::<i64>() {
+        } else if (NUMBERS.contains(&k.as_str()) || crate::rpems::NUMBERS.contains(&k.as_str())) && let Ok(n) = v.parse::<i64>() {
             json!(n)
         } else {
             json!(v)
