@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use std::sync::Mutex;
 
 /// The most parts, entries of a section and marks kept.
-const MOST_PARTS: usize = 40;
+/// (40 to the city, the elections and the police of 15.12; the services, departments, complaints,
+/// crime, businesses, jobs and the city's life of the merge make ~45 more possible.)
+const MOST_PARTS: usize = 96;
 const MOST_ROWS: usize = 100;
 const MOST_MARKS: usize = 50;
 

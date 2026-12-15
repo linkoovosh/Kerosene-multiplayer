@@ -483,6 +483,8 @@ fn item_effect(payload: &Value) {
         "nitro" => {
             if let Some(n) = Nitro::parse(payload.get("nitro")) {
                 state(|s| s.nitro = Some((val(payload, "vehicle"), n)));
+                // On the car out at once (`crate::nitro`), not only from its next `vehicle_spawn`.
+                crate::nitro::fitted(&val(payload, "vehicle"), crate::nitro::Spec { charges: n.charges, boost: n.boost, recharge_s: n.recharge_s });
                 crate::chat::local("info", "Нитро", &format!("Установлено: зарядов — {}, перезарядка {} с.", n.charges, n.recharge_s));
             }
             None
