@@ -167,6 +167,8 @@ impl Live {
         }
         if status.connected {
             text.push_str(&format!("me={}\n", one_line(&status.name)));
+            // LinkoArts: the lobby's places as its node said them (0: it said none).
+            text.push_str(&format!("max_players={}\n", status.max_players));
             for (name, state) in members(&status.name, &status.players, ages, left) {
                 text.push_str(&format!("[player]\nname={}\nstate={state}\n", one_line(&name)));
             }

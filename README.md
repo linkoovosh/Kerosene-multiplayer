@@ -10,6 +10,19 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.21: the money on screen, the lobby's places, Home's homes and faction
+
+- **Money**: after each write of the cash the game's own HUD message (RVA 0xB7CA60, `(total, cash, stash,
+  bank)`, checked by its first 12 bytes like every other address) is sent with the balances read again, as
+  the game's wallet-changed handler (0xB7C840) does; the log says `HUD told true|false`. The wallet's check
+  of a page asks the working set first, not VirtualQuery (13–45 ms in the game's large regions).
+- **The places** in the bar at the top: the node's `max_players` of `lobby_info` / `lobby_created`
+  (LinkoArts' RP server: 100), not the 30 the mod asks a lobby for; `status.ini` says it as `max_players=`.
+- **Homes and the faction** (server-core 383d94c sends `homes` and `faction` only when asked): asked for once
+  with the character on a server with the city, so `homes_days_max` and the faction's list are there when Home
+  opens.
+- The log's greeting counts server.toml's `rules` and says an RP server's own come with the pack.
+
 ### linkoarts.20: the RP city: taxi, police and EMS, homes, the phone
 
 server-core's `claude/rp-quick` (383d94c), `crate::rpcity`:

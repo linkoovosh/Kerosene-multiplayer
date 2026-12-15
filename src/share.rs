@@ -72,6 +72,9 @@ pub struct Status {
     /// The name this player is in the lobby under.
     pub name: String,
     pub players: Vec<String>,
+    /// LinkoArts: the places the node said its lobby has (`max_players` of `lobby_info` /
+    /// `lobby_created`); 0 when it said none, and the settings' own number is shown.
+    pub max_players: u32,
     pub ping_ms: u32,
     /// `"host"` on the player whose lobby it is, `"client"` on the others.
     pub role: String,

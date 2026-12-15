@@ -180,6 +180,9 @@ struct State {
     /// were asked for with this character.
     fines: Vec<(i64, i64, String, String, i64, Option<i64>)>,
     fines_asked: bool,
+    /// Whether the city's lists a Home item waits for (`homes`, the faction's) were asked for with
+    /// this character: the server sends them only when asked.
+    city_asked: bool,
 }
 
 /// A shift under way: `job {job, title, active, point: {name, pos, radius}, pay, earned, deliveries,
@@ -618,6 +621,10 @@ pub fn character(c: &Value) {
         me.last_name = parts.next().unwrap_or_default().trim().to_string();
     }
     let log = c.get("log").cloned();
+    // LinkoArts: the city (taxi, homes, the phone: server-core 383d94c) is there; asked before
+    // this module's own lock, which the city's is never taken under the other way round.
+    let city = crate::rpcity::there();
+    let in_faction = c.get("faction").and_then(Value::as_str).is_some_and(|f| !f.trim().is_empty());
     state(|s| {
         if !s.rp {
             return;
@@ -643,6 +650,16 @@ pub fn character(c: &Value) {
         if me.fines_due.is_some_and(|d| d > 0) && !s.fines_asked {
             s.fines_asked = true;
             s.outbox.push_back(("fines", serde_json::json!({})));
+        }
+        // Home's «Жильё» shows once `homes_days_max` is known and «Фракция» once the faction's
+        // list is: the server sends `homes` and `faction` only when asked, so they are asked for
+        // once with this character (F10 asks again when its page opens).
+        if city && !s.city_asked {
+            s.city_asked = true;
+            s.outbox.push_back(("homes", serde_json::json!({})));
+            if in_faction {
+                s.outbox.push_back(("faction", serde_json::json!({})));
+            }
         }
         if before.is_none_or(|b| b != money(&me)) {
             s.log_want = true;
@@ -1243,6 +1260,35 @@ mod tests {
         assert!(is_peer_down("u2"));
         peer_down("u2", false);
         assert!(!is_peer_down("u2"));
+        reset();
+    }
+
+    #[test]
+    fn the_citys_lists_are_asked_for_once_with_the_character() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let drain = || std::iter::from_fn(|| take_outgoing_at(now)).filter(|(op, _)| *op != "money_log").collect::<Vec<_>>();
+        // A server with the city (server-core 383d94c): `homes` asked for, and `faction` for a
+        // member, once; then the answers fill what Home's «Жильё» and «Фракция» wait for.
+        reset();
+        welcome(Some(&json!({ "mode": "rp", "rp": { "taxi": { "base": 50 } } })));
+        character(&json!({ "first_name": "Иван", "last_name": "Петров", "passport": "123456", "cash": 10, "faction": "police" }));
+        assert_eq!(drain(), vec![("homes", json!({})), ("faction", json!({}))]);
+        character(&json!({ "cash": 20 }));
+        assert!(drain().is_empty(), "once with the character");
+        crate::rpcity::homes(&json!({ "list": [{ "id": "m1", "name": "Мотель", "pos": [1.0, 2.0, 3.0], "price_day": 100 }], "mine": null, "days_max": 7 }));
+        let st = status_text(now);
+        assert!(st.contains("homes_days_max=7\n") && st.contains("faction=police\n"), "{st}");
+        // A civilian: only the homes.
+        reset();
+        welcome(Some(&json!({ "mode": "rp", "rp": { "taxi": { "base": 50 } } })));
+        character(&json!({ "first_name": "Иван", "last_name": "Петров", "passport": "123456", "faction": null }));
+        assert_eq!(drain(), vec![("homes", json!({}))]);
+        // A server without the city is asked nothing new.
+        reset();
+        welcome(Some(&json!({ "mode": "rp", "rp": {} })));
+        character(&json!({ "first_name": "Иван", "last_name": "Петров", "passport": "123456" }));
+        assert!(drain().is_empty());
         reset();
     }
 

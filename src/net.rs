@@ -538,6 +538,8 @@ struct Joined {
     lobby: String,
     code: String,
     players: Vec<String>,
+    /// LinkoArts: the lobby's places as the node said them (0: not said).
+    max_players: u32,
     me: String,
     /// `"host"` when we created the lobby, `"client"` when we joined one:
     /// the host's game owns the world the others copy.
@@ -639,6 +641,7 @@ fn attach(
         lobby: entered.lobby,
         code: entered.code,
         players: entered.players,
+        max_players: entered.max_players,
         me: entered.me,
         role: role.into(),
         room: entered.room,
@@ -661,7 +664,7 @@ fn relay(
     epoch: u64,
 ) -> Result<(), String> {
     let mut version = version;
-    let Joined { ws, lobby, code, players, me, role, room, node_id, name, next_modules } = joined;
+    let Joined { ws, lobby, code, players, max_players, me, role, room, node_id, name, next_modules } = joined;
     shared.set_promoted(false);
     let (lobby_id, code, me, role) = (lobby.as_str(), code.as_str(), me.as_str(), role.as_str());
     let (room, node_id, name) = (room.as_str(), node_id.as_str(), name.as_str());
@@ -673,6 +676,7 @@ fn relay(
         s.node_id = node_id.to_string();
         s.name = name.to_string();
         s.players = players.clone();
+        s.max_players = *max_players;
         s.role = role.to_string();
         s.error.clear();
         s.note = if !code.is_empty() {
@@ -963,6 +967,7 @@ struct Entered {
     /// A public lobby's id, which is how it is rejoined.
     room: String,
     players: Vec<String>,
+    max_players: u32,
     me: String,
     created: bool,
     /// The name the lobby lists us under (the node may have made one up).
@@ -1048,7 +1053,10 @@ fn answered(payload: &Value, lobby: String, code: String, created: bool) -> Ente
         String::new()
     };
     let uid = payload.get("player_uid").and_then(Value::as_str).unwrap_or_default().to_string();
-    Entered { lobby, code, room, players, me: me.clone(), created, name: me, uid }
+    // LinkoArts: the places the node keeps (LinkoArts' own server: 100 on the RP one), not the
+    // number the mod asked for: a join asks for none.
+    let max_players = payload.get("max_players").and_then(Value::as_u64).unwrap_or(0).min(10_000) as u32;
+    Entered { lobby, code, room, players, max_players, me: me.clone(), created, name: me, uid }
 }
 
 // ---- The public lobby list ------------------------------------------------
@@ -1800,10 +1808,13 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
     let accounts = welcome.accounts;
     let name = welcome.server.clone();
     (log)(&format!(
-        "multi: the server greets: {} (accounts {}, {} rules, {} in the shop)",
+        "multi: the server greets: {} (accounts {}, {} rules of server.toml{}, {} in the shop)",
         welcome.server,
         accounts.word(),
         welcome.rules.len(),
+        // LinkoArts: an RP server's own rules (`[[rule]]` of the pack's rp.toml) are not in the
+        // greeting: the build reads them from the pack, and this count is not theirs.
+        if crate::rp::is_rp() { "; the RP rules come with the pack" } else { "" },
         welcome.shop.len()
     ));
     shared.update(|s| {
@@ -2279,6 +2290,12 @@ mod tests {
         let private = answered(&private, "private::x".into(), "ABC234".into(), true);
         assert!(private.room.is_empty());
         assert_eq!(private.code, "ABC234");
+        assert_eq!(private.max_players, 0, "no places said: the settings' number is shown");
+
+        // LinkoArts' own server says its places (100 on the RP one), not the 30 the mod asks for.
+        let mut said = payload.clone();
+        said["max_players"] = 100.into();
+        assert_eq!(answered(&said, "public::abc".into(), String::new(), false).max_players, 100);
     }
 
     #[test]

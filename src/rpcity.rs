@@ -131,6 +131,11 @@ pub fn welcome(rp: &Value) {
     state(|s| s.taxi_there = rp.get("taxi").is_some_and(Value::is_object));
 }
 
+/// Whether the server has the city (its `welcome.rp` said so, or a `taxi` came).
+pub fn there() -> bool {
+    state(|s| s.taxi_there)
+}
+
 /// An order of the city answered (`crate::rp::answered`): a taxi's duty asked for is so now.
 pub fn answered(cmd: &str, ok: bool) {
     if cmd == "rp_taxi_duty" {

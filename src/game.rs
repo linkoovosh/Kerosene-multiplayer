@@ -7977,7 +7977,11 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
         return;
     }
     let peers = shared.peers();
-    let max = CONFIG.get().map(|c| c.max_players).unwrap_or(0);
+    // LinkoArts: the places the node said its lobby has; the settings' number only when it said none.
+    let max = match status.max_players {
+        0 => CONFIG.get().map(|c| c.max_players).unwrap_or(0),
+        n => n,
+    };
     let players = peers.len() + 1;
 
     // The status is one pill at the top centre: a bar of the state's colour,
