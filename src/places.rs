@@ -208,11 +208,12 @@ pub fn map_kind(kind: &str) -> &'static str {
     match kind {
         "job" | "courier" | "trucker" => "job",
         "taxi" => "taxi",
-        "police" | "search" | "suspect" | "marina" => "police",
+        "police" | "search" | "suspect" => "police",
         "jail" => "jail",
         "lawyer" => "taxi_call",
         "ems" | "hospital" => "ems",
-        "fire" | "fire_station" => "fire",
+        // `marina`: the fire service's rescue pier (the police's docks are `police_dock`, the departments').
+        "fire" | "fire_station" | "marina" => "fire",
         "ranger_station" | "park" => "ranger",
         "call" | "crash" | "rescue" => "call",
         "beat" => "job",
@@ -468,7 +469,7 @@ mod tests {
         let list = state(|s| s.server.clone());
         assert_eq!(list.iter().map(|p| p.reach).collect::<Vec<_>>(), [Some(15.0), None, None, Some(60.0)]);
         assert_eq!(list[0].use_.as_ref().map(|u| (u.action, u.args.clone(), u.hold_ms)), Some(("fire_douse", json!({ "id": "fire_3" }), 2000)));
-        assert_eq!(["fire", "fire_station", "marina", "ranger_station", "fleet", "call", "crash", "rescue", "park", "beat"].map(map_kind), ["fire", "fire", "police", "ranger", "garage", "call", "call", "call", "ranger", "job"]);
+        assert_eq!(["fire", "fire_station", "marina", "ranger_station", "fleet", "call", "crash", "rescue", "park", "beat"].map(map_kind), ["fire", "fire", "fire", "ranger", "garage", "call", "call", "call", "ranger", "job"]);
         // More than the old two hundred: the city's places, then the fires and the calls after them.
         let many: Vec<Value> = (0..450).map(|i| json!({ "id": format!("p{i}"), "pos": [i as f32, 0.0, null] })).collect();
         set_list(Some(&Value::Array(many)));

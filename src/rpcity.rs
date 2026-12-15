@@ -90,7 +90,7 @@ struct State {
     /// This player drives a taxi (asked for, and confirmed by the server's `ok`).
     taxi_duty: bool,
     taxi_duty_asked: Option<bool>,
-    /// The unit on duty (`char.unit`: `engine`, `rescue`, `marine`, `foot`, `bike`, `park`, …).
+    /// The unit on duty (`char.unit`: the fire service's `engine`, `rescue`, the rangers' `park`, `trail`).
     unit: String,
     unit_title: String,
     /// `welcome.rp.season` (`summer` / `winter`): the rangers' winter cars.

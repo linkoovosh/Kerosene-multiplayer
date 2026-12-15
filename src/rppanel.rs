@@ -398,7 +398,7 @@ mod tests {
     #[test]
     fn the_services_orders_go_through() {
         let f = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
-        assert_eq!(request("rp_unit_set", &f(&[("unit", "marine")])), Some(("unit_set", json!({ "unit": "marine" }))));
+        assert_eq!(request("rp_unit_set", &f(&[("unit", "rescue")])), Some(("unit_set", json!({ "unit": "rescue" }))));
         assert_eq!(request("rp_fleet_take", &f(&[("kind", "engine"), ("rid", "x")])), Some(("fleet_take", json!({ "kind": "engine" }))));
         assert_eq!(request("rp_call_take", &f(&[("id", "c12")])), Some(("call_take", json!({ "id": "c12" }))));
         assert_eq!(request("rp_call_close", &f(&[("id", "c12")])), Some(("call_close", json!({ "id": "c12" }))));
