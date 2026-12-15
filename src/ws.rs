@@ -4,7 +4,7 @@
 //! arrived and returns the first complete text message, so a partial frame or a
 //! quiet node never blocks the loop, and no frame is ever lost to a timeout.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -18,10 +18,6 @@ const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HANDSHAKE: usize = 16 << 10;
 /// A relay payload is at most 64 KiB; anything much larger is not for us.
 const MAX_FRAME: usize = 1 << 20;
-/// How long one read may block.  `next` polls at this granularity, so this is
-/// also the longest the relay loop can be held back by a quiet socket -- and a
-/// loop held back sends fewer packets than its settings ask for.
-const POLL: Duration = Duration::from_millis(5);
 
 pub enum Event {
     Text(String),
@@ -42,7 +38,6 @@ impl Ws {
     /// Opens the socket and performs the HTTP upgrade.
     pub fn connect(url: &Url) -> Result<Ws, String> {
         let mut stream = netio::connect(url)?;
-        stream.set_read_timeout(Duration::from_millis(200)).map_err(|e| e.to_string())?;
 
         let key = key();
         let request = format!(
@@ -69,19 +64,17 @@ impl Ws {
                 let head = String::from_utf8_lossy(&buf[..end]).into_owned();
                 let rest = buf.split_off(end + 4);
                 check_handshake(&head, &key)?;
-                // Poll from here on: the handshake needed a patient read, a
-                // running relay does not.
-                stream.set_read_timeout(POLL).map_err(|e| e.to_string())?;
                 return Ok(Ws { stream, buf: rest, fragments: Vec::new(), fragment_opcode: 0, closed: false });
             }
-            match stream.read(&mut chunk) {
-                Ok(0) => return Err("the node closed during the handshake".into()),
-                Ok(n) => {
+            match stream.read_within(&mut chunk, Duration::from_millis(200)) {
+                Ok(Some(0)) => return Err("the node closed during the handshake".into()),
+                Ok(Some(n)) => {
                     buf.extend_from_slice(&chunk[..n]);
                     if buf.len() > MAX_HANDSHAKE {
                         return Err("the handshake response is too large".into());
                     }
                 }
+                Ok(None) => {}
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if is_timeout(&e) => continue,
                 Err(e) => return Err(format!("the WebSocket handshake: {e}")),
@@ -109,13 +102,14 @@ impl Ws {
             if Instant::now() >= deadline {
                 return Ok(None);
             }
-            let mut chunk = [0u8; 8192];
-            match self.stream.read(&mut chunk) {
-                Ok(0) => {
+            let mut chunk = [0u8; 16384];
+            match self.stream.read_within(&mut chunk, deadline.saturating_duration_since(Instant::now())) {
+                Ok(None) => return Ok(None),
+                Ok(Some(0)) => {
                     self.closed = true;
                     return Ok(Some(Event::Closed));
                 }
-                Ok(n) => {
+                Ok(Some(n)) => {
                     self.buf.extend_from_slice(&chunk[..n]);
                     if self.buf.len() > MAX_FRAME << 2 {
                         return Err("the node sent more than we can buffer".into());
@@ -308,6 +302,86 @@ fn take_frame(buf: &mut Vec<u8>) -> Result<Option<(bool, u8, Vec<u8>)>, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node sending thousands of frames of every size in bursts and pauses, read with the short
+    /// waits the session loop uses: every frame comes, whole and in order (the reads of .26 and
+    /// before, with a socket read timeout, could lose bytes on Windows: 15.12).
+    #[test]
+    fn a_busy_node_loses_nothing_to_short_waits() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        const FRAMES: usize = 3000;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let node = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut key = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("sec-websocket-key")
+                {
+                    key = value.trim().to_string();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut hasher = Sha1::new();
+            hasher.update(key.as_bytes());
+            hasher.update(GUID.as_bytes());
+            let accept = BASE64.encode(hasher.finalize());
+            let mut sock = sock;
+            let head = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+            sock.write_all(head.as_bytes()).unwrap();
+            let mut x = 0x2545_F491_4F6C_DD1Du64;
+            for i in 0..FRAMES {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let pad = "x".repeat((x % 3000) as usize);
+                let text = format!("{i}:{pad}");
+                let mut frame = vec![0x81u8];
+                if text.len() < 126 {
+                    frame.push(text.len() as u8);
+                } else {
+                    frame.push(126);
+                    frame.extend_from_slice(&(text.len() as u16).to_be_bytes());
+                }
+                frame.extend_from_slice(text.as_bytes());
+                // Sent in two pieces now and then, as a network splits it.
+                let cut = if x % 5 == 0 { frame.len() / 2 } else { frame.len() };
+                sock.write_all(&frame[..cut]).unwrap();
+                if cut < frame.len() {
+                    std::thread::sleep(Duration::from_millis(1));
+                    sock.write_all(&frame[cut..]).unwrap();
+                }
+                if x % 97 == 0 {
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            }
+        });
+        let url = netio::Url::parse(&format!("ws://127.0.0.1:{port}/")).unwrap();
+        let mut ws = Ws::connect(&url).unwrap();
+        let mut next = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while next < FRAMES && Instant::now() < deadline {
+            let wait = Duration::from_millis(if next % 2 == 0 { 1 } else { 10 });
+            match ws.next(wait).unwrap() {
+                Some(Event::Text(text)) => {
+                    let n: usize = text.split(':').next().unwrap().parse().unwrap();
+                    assert_eq!(n, next, "frames whole and in order");
+                    next += 1;
+                }
+                Some(Event::Closed) => break,
+                None => {}
+            }
+        }
+        node.join().unwrap();
+        assert_eq!(next, FRAMES);
+    }
 
     #[test]
     fn a_small_frame_is_read_and_unmasked() {

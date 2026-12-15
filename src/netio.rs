@@ -7,7 +7,7 @@
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A parsed `ws://`, `wss://`, `http://` or `https://` URL.
 #[derive(Debug, Clone, PartialEq)]
@@ -64,10 +64,86 @@ pub enum Stream {
 
 impl Stream {
     pub fn set_read_timeout(&self, timeout: Duration) -> io::Result<()> {
+        self.tcp().set_read_timeout(Some(timeout))
+    }
+
+    fn tcp(&self) -> &TcpStream {
         match self {
-            Stream::Plain(s) => s.set_read_timeout(Some(timeout)),
-            Stream::Tls(s) => s.get_ref().set_read_timeout(Some(timeout)),
+            Stream::Plain(s) => s,
+            Stream::Tls(s) => s.get_ref(),
         }
+    }
+
+    /// LinkoArts: what has come, or `None` if nothing comes within `wait`. The socket is read
+    /// without blocking and waited on with the system's poll, never with a read timeout: on
+    /// Windows a receive that times out may lose what arrived at that moment («the socket state
+    /// is indeterminate», Winsock's `SO_RCVTIMEO`). Polled every few milliseconds, a TLS record
+    /// lost a few bytes every 1-6 minutes: «Указанные данные не могут быть расшифрованы»
+    /// (`SEC_E_DECRYPT_FAILURE`) and the RP server dialled again, its lists lost (15.12).
+    /// Writes stay blocking.
+    pub fn read_within(&mut self, buf: &mut [u8], wait: Duration) -> io::Result<Option<usize>> {
+        let deadline = Instant::now() + wait;
+        loop {
+            self.tcp().set_nonblocking(true)?;
+            let got = match self {
+                Stream::Plain(s) => s.read(buf),
+                Stream::Tls(s) => s.read(buf),
+            };
+            self.tcp().set_nonblocking(false)?;
+            match got {
+                Ok(n) => return Ok(Some(n)),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            wait_readable(self.tcp(), deadline - now);
+        }
+    }
+}
+
+/// Waits until `s` has something to read, at most `wait` (a poll of the socket).
+#[cfg(windows)]
+fn wait_readable(s: &TcpStream, wait: Duration) {
+    use std::os::windows::io::AsRawSocket;
+    #[repr(C)]
+    struct PollFd {
+        fd: usize,
+        events: i16,
+        revents: i16,
+    }
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAPoll(fds: *mut PollFd, count: u32, timeout_ms: i32) -> i32;
+    }
+    const POLLRDNORM: i16 = 0x0100;
+    let mut fd = PollFd { fd: s.as_raw_socket() as usize, events: POLLRDNORM, revents: 0 };
+    let ms = wait.as_millis().clamp(1, 1000) as i32;
+    if unsafe { WSAPoll(&mut fd, 1, ms) } < 0 {
+        std::thread::sleep(wait.min(Duration::from_millis(1)));
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_readable(s: &TcpStream, wait: Duration) {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, count: u64, timeout_ms: i32) -> i32;
+    }
+    const POLLIN: i16 = 0x0001;
+    let mut fd = PollFd { fd: s.as_raw_fd(), events: POLLIN, revents: 0 };
+    let ms = wait.as_millis().clamp(1, 1000) as i32;
+    if unsafe { poll(&mut fd, 1, ms) } < 0 {
+        std::thread::sleep(wait.min(Duration::from_millis(1)));
     }
 }
 

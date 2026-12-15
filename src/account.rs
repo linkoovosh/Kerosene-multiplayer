@@ -137,8 +137,10 @@ impl Profile {
         if let Some(character) = payload.get("character") {
             self.character = character.is_object().then(|| character.clone());
         }
-        if let Some(tokens) = payload.get("mur_tokens") {
-            self.mur_tokens = tokens.as_i64();
+        // LinkoArts: a `null` (the server has not heard MurCHAT yet: a sign-in by its own token)
+        // leaves the last balance known; F10 showed «Mur-токены —» (15.12).
+        if let Some(tokens) = payload.get("mur_tokens").and_then(Value::as_i64) {
+            self.mur_tokens = Some(tokens);
         }
         if let Some(time) = payload.get("playtime_s").and_then(Value::as_u64) {
             self.playtime_s = time;
@@ -171,6 +173,8 @@ pub struct AccountState {
     pub welcome_done: String,
     pub signed: Option<Signed>,
     pub profile: Option<Profile>,
+    /// LinkoArts: MurCHAT's balance last known: (greeting's key, account, tokens).
+    pub last_tokens: Option<(String, i64, i64)>,
     /// The server wants a sign-in and this game has nothing to sign in with, or it failed.
     pub need_login: bool,
     /// Why the last sign-in failed (`bad_login`, `banned`, `auth_required`…), and what it said.
@@ -216,6 +220,10 @@ impl AccountState {
 
     /// The signed-in part forgotten (a new session, or a server without accounts).
     pub fn sign_out(&mut self) {
+        // LinkoArts: the balance known, for a sign-in again to the same server ([`Self::signed_in`]).
+        if let (Some(signed), Some(tokens)) = (&self.signed, self.profile.as_ref().and_then(|p| p.mur_tokens)) {
+            self.last_tokens = Some((self.key.clone(), signed.account, tokens));
+        }
         self.signed = None;
         self.profile = None;
         self.shop = crate::shop::Shop::default();
@@ -271,7 +279,16 @@ impl AccountState {
             role: cut(payload.get("role").and_then(Value::as_str).unwrap_or("player"), 20),
             new: payload.get("new").and_then(Value::as_bool).unwrap_or(false),
         });
-        let profile = Profile::parse(payload.get("profile").unwrap_or(&Value::Null));
+        let mut profile = Profile::parse(payload.get("profile").unwrap_or(&Value::Null));
+        // LinkoArts: in again as the same account by the server's token, whose `auth_ok` has no
+        // balance until MurCHAT answers: the last one known stays meanwhile.
+        if profile.mur_tokens.is_none()
+            && let (Some((key, account, tokens)), Some(now)) = (self.last_tokens.as_ref(), self.signed.as_ref())
+            && *key == self.key
+            && *account == now.account
+        {
+            profile.mur_tokens = Some(*tokens);
+        }
         self.need_login = false;
         self.auth_error.clear();
         self.auth_message.clear();
@@ -660,6 +677,21 @@ fn one_line(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_sign_in_again_by_the_servers_token_keeps_the_balance_known() {
+        let mut s = AccountState { key: "rp".into(), ..AccountState::default() };
+        s.signed_in(&json!({ "account": 7, "name": "Linko", "profile": { "money": 1, "mur_tokens": 601 } }));
+        s.sign_out();
+        s.key = "rp".into();
+        s.signed_in(&json!({ "account": 7, "name": "Linko", "profile": { "money": 1, "mur_tokens": null } }));
+        assert_eq!(s.profile.as_ref().and_then(|p| p.mur_tokens), Some(601));
+        // Another server: its own balance or none.
+        s.sign_out();
+        s.key = "other".into();
+        s.signed_in(&json!({ "account": 7, "name": "Linko", "profile": { "mur_tokens": null } }));
+        assert_eq!(s.profile.as_ref().and_then(|p| p.mur_tokens), None);
+    }
+
+    #[test]
     fn the_menus_are_locked_from_the_greeting_on() {
         let mut s = super::AccountState::default();
         assert!(!s.menu_locked(), "no greeting: single player, another's nodes");
@@ -818,7 +850,7 @@ mod tests {
         p.merge(&json!({ "mur_tokens": 70 }));
         assert_eq!((p.money, p.mur_tokens, p.character.is_some()), (100, Some(70), true));
         p.merge(&json!({ "mur_tokens": null, "money": 5 }));
-        assert_eq!((p.money, p.mur_tokens), (5, None));
+        assert_eq!((p.money, p.mur_tokens), (5, Some(70)), "a null keeps the last balance known");
         assert_eq!(Profile::parse(&json!({ "character": null })).character, None);
     }
 

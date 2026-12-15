@@ -636,6 +636,22 @@ fn expire(s: &mut State, now: Instant) {
 }
 
 /// After signing in on an RP server: the account's characters asked for.
+/// LinkoArts: in again with the character this game already has (a dial after a drop: the
+/// server sends no `char`, and its greeting emptied Home's «Недвижимость» and «Гараж»): their
+/// lists asked for again (`crate::rppanel::first_asks`, once a greeting).
+pub fn character_kept() {
+    state(|s| {
+        if s.rp && s.me.is_some() {
+            for ask in crate::rppanel::first_asks() {
+                // One still waiting from a dial that failed before it was sent is enough.
+                if !s.outbox.iter().any(|(op, _)| *op == ask.0) {
+                    s.outbox.push_back(ask);
+                }
+            }
+        }
+    });
+}
+
 pub fn signed_in() {
     state(|s| {
         if s.rp {

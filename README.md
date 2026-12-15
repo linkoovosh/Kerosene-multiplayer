@@ -10,6 +10,25 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.27: no drop every few minutes; Home's lists and the balance kept over a redial
+
+- **The drop**: on the RP server the connection broke every 1–6 minutes with «Указанные данные не могут быть
+  расшифрованы» (`SEC_E_DECRYPT_FAILURE`) and was dialled again. The socket was read with a 5 ms read timeout,
+  hundreds of times a second; on Windows a receive that times out may lose what arrived at that moment (Winsock:
+  «the socket state is indeterminate»; the same cancelled receive is the `ERROR_IO_PENDING` seen under larp), and a
+  TLS record missing bytes cannot be decrypted. The socket is now read without blocking and waited on with
+  `WSAPoll`; writes stay blocking. A test sends 3000 frames of every size in bursts and halves, read with 1–10 ms
+  waits: all whole and in order.
+- **Home's «Недвижимость» and «Гараж» after a redial**: the greeting emptied them and nothing asked again (the
+  server sends no `char` for a character already chosen). `properties` and `vehicles` are asked for again when the
+  character is kept (once, not twice after a dial that failed).
+- **Mur tokens**: a sign-in again to the same server as the same account by the server's token (its `auth_ok` has
+  `mur_tokens: null` until MurCHAT answers) keeps the last balance known, and a `profile` with `null` does not clear
+  it.
+- Checked with a bot against server-core 1a98dde and a MurCHAT stand-in: the server stopped and started again under
+  the bot: signed in again, `rp properties`, `rp vehicles` asked, `mur_tokens=100` all along; a TLS greeting from the
+  RP node read through the new read. The long session over TLS is the game's: to check in game.
+
 ### linkoarts.26: no stutter from another player's street; RP places drawn only where they are seen
 
 The owner's test on the RP server (15.12, rp-law 1a98dde, build 0.48.30):

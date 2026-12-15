@@ -1822,6 +1822,7 @@ fn character_first(ws: &mut Ws, shared: &Shared, log: &Log, epoch: u64, next_mod
             let at = *chosen.get_or_insert_with(Instant::now);
             if !crate::rp::waiting_any() || at.elapsed() > Duration::from_secs(2) {
                 (log)("multi: the RP character is chosen");
+                crate::rp::character_kept();
                 return Ok(());
             }
         }
