@@ -37,9 +37,10 @@ The contract «РП-работы-глубже-договор-15.12.md» (server-
 - **Lists**: `mech_calls` → `[rp_mech_call]` (`id, kind, title, name, dist_m, age_s, npc, fee, text, vehicle, x,
   y`; gone with the mechanic's shift), `mech` → `[rp_mech]` (`state, id, kind, x, y, client, mechanic,
   mechanic_uid, vehicle_id, vehicle, fee, rate`; `[rp] mech_seq` grows with each), `job_orders` →
-  `[rp_job_order]` (with `job`), `[rp_job_contract]`, `[rp_job_route]`; `work` → `[rp_work]` (its `vehicle` and
-  `next_vehicle` as `vehicle`, `vehicle_name`, `next_vehicle`, `next_vehicle_name`, `next_vehicle_level`) and
-  `[rp_work_kind]` (`job, id, title, level, open`).
+  `[rp_job_order]` (with `job`), `[rp_job_contract]`, `[rp_job_route]`; `work` → `[rp_work]` (as F10 0.48.32 reads it: the
+  vehicles' names as `vehicle`, `next_vehicle`, their models as `vehicle_model`, `next_vehicle_model`,
+  `next_vehicle_level`; a line `kind = id|level|open|title` for each kind of order) and `[rp_work_kind]`
+  (`job, id, title, level, open`).
 - **Taxi**: `[rp]` `taxi_tariff`, `taxi_tariff_title`, `taxi_npc`, `taxi_to` (with `taxi_to_x`, `taxi_to_y`),
   `taxi_rate`; a ride for the city is the driver's (its `riding`/`done` keep the tariff and the passenger);
   `[rp_taxi_call]` + `tariff`, `tariff_title`, `npc`, `to`, `fare`.

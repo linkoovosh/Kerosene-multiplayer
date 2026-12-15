@@ -182,7 +182,7 @@ pub fn mech(payload: &Value) {
         ("vehicle_id".to_string(), who("vehicle", "id")),
         ("vehicle".to_string(), who("vehicle", "name")),
     ]);
-    r.extend(row(payload, &["fee", "rate"]));
+    r.extend(row(payload, &["fee", "rate", "message"]));
     state(|s| {
         s.mech_seq += 1;
         s.mech = Some(r);
@@ -213,13 +213,20 @@ pub fn work(payload: &Value) {
     for w in list(payload, "list") {
         let mut r = row(w, &["job", "title", "level", "xp", "next_xp", "bonus_pct", "orders", "rating", "rating_n", "hour_max", "licence", "profession", "has_licence"]);
         let car = |k: &str, f: &str| w.get(k).map_or(String::new(), |v| scalar(v.get(f)));
+        // F10 0.48.32 shows the vehicles' names; the models beside them.
         r.extend([
-            ("vehicle".to_string(), car("vehicle", "model")),
-            ("vehicle_name".to_string(), car("vehicle", "name")),
-            ("next_vehicle".to_string(), car("next_vehicle", "model")),
-            ("next_vehicle_name".to_string(), car("next_vehicle", "name")),
+            ("vehicle".to_string(), car("vehicle", "name")),
+            ("vehicle_model".to_string(), car("vehicle", "model")),
+            ("next_vehicle".to_string(), car("next_vehicle", "name")),
+            ("next_vehicle_model".to_string(), car("next_vehicle", "model")),
             ("next_vehicle_level".to_string(), car("next_vehicle", "level")),
         ]);
+        // The kinds of orders, a line each as F10 reads them: `kind = id|level|open|title`.
+        for k in list(w, "kinds") {
+            let open = if k.get("open").and_then(Value::as_bool).unwrap_or(false) { "1" } else { "0" };
+            let line = format!("{}|{}|{open}|{}", scalar(k.get("id")), scalar(k.get("level")), scalar(k.get("title")));
+            r.push(("kind".to_string(), line));
+        }
         let job = scalar(w.get("job"));
         rows.push(("rp_work", r));
         for k in list(w, "kinds") {
@@ -439,7 +446,7 @@ mod tests {
             "vehicle": { "model": "airbus", "name": "Airport Bus" }, "next_vehicle": { "model": "coach", "name": "Dashound", "level": 4 },
             "kinds": [{ "id": "passengers", "title": "Пассажиры", "level": 1, "open": true }] }] }));
         let t = sections(Some([0.0, 0.0, 0.0]));
-        assert!(t.contains("[rp_work]\njob=bus\ntitle=Водитель автобуса\nlevel=3\nxp=520\nnext_xp=750\nbonus_pct=20\norders=40\nrating=4.5\nrating_n=12\nhour_max=6000\nlicence=car\nprofession=\nhas_licence=1\nvehicle=airbus\nvehicle_name=Airport Bus\nnext_vehicle=coach\nnext_vehicle_name=Dashound\nnext_vehicle_level=4\n"), "{t}");
+        assert!(t.contains("[rp_work]\njob=bus\ntitle=Водитель автобуса\nlevel=3\nxp=520\nnext_xp=750\nbonus_pct=20\norders=40\nrating=4.5\nrating_n=12\nhour_max=6000\nlicence=car\nprofession=\nhas_licence=1\nvehicle=Airport Bus\nvehicle_model=airbus\nnext_vehicle=Dashound\nnext_vehicle_model=coach\nnext_vehicle_level=4\nkind=passengers|1|1|Пассажиры\n"), "{t}");
         assert!(t.contains("[rp_work_kind]\njob=bus\nid=passengers\ntitle=Пассажиры\nlevel=1\nopen=1\n"), "{t}");
         assert!(t.contains("[rp_job_order]\njob=trucker\nkind=fragile\ntitle=Хрупкий\nlevel=2\nmult_pct=140\nxp=4\nfragile=1\nurgent=0\nlimit_kmh=\nrating=\nopen=1\n"), "{t}");
         assert!(t.contains("[rp_job_contract]\nid=17\nbusiness=Порт\nfrom=dock\nfrom_name=Док\nto=Порт\nkind=heavy\ntitle=Тяжёлый\nlevel=3\npay=900\nleft_s=600\nopen=0\n"), "{t}");
