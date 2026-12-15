@@ -137,7 +137,7 @@ unsafe fn give_preset(hook: &Hook, car: Entity, preset: u32) -> bool {
 }
 
 /// Turns a copy's siren on or off with the native `settings.ini` names, when it names one.
-unsafe fn siren(hook: &Hook, cfg: &Config, car: Entity, on: bool) {
+pub(super) unsafe fn siren(hook: &Hook, cfg: &Config, car: Entity, on: bool) {
     let Some(native) = crate::config::native_id(&cfg.siren_native) else { return };
     let [a, b] = car.cells();
     unsafe { call(hook, native, &[a, b, u64::from(on)]) };

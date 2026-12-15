@@ -330,6 +330,14 @@ pub fn mark_at(v: &Value) {
     }
 }
 
+/// A page Home / F10 opens without a place (`police`: the tablet's key, `crate::police`).
+pub fn open_page(page: &str) {
+    state(|s| {
+        s.open = page.to_string();
+        s.open_seq += 1;
+    });
+}
+
 /// The fiber: a place's key was held to its end; its op goes to the server (or its page opens).
 pub fn used(u: &Use, id: &str) {
     if u.menu {

@@ -55,6 +55,7 @@ pub mod sync;
 pub mod unload;
 pub mod uniform;
 pub mod nitro;
+pub mod police;
 pub mod ws;
 
 #[cfg(windows)]

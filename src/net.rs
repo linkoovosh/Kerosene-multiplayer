@@ -1573,6 +1573,17 @@ fn handle(
             crate::rppanel::car_shop(&message.payload);
             Ok(false)
         }
+        // LinkoArts: the police's tools (`crate::police`): the kit's weapons, the radio's line.
+        "kit" => {
+            crate::police::kit(&message.payload);
+            Ok(false)
+        }
+        "radio" => {
+            if let Some(line) = crate::police::radio(&message.payload) {
+                crate::chat::heard(&line, &shared.self_uid());
+            }
+            Ok(false)
+        }
         // LinkoArts: a hospital's care (server-core's places): the fiber restores the health.
         "heal" => {
             crate::rp::heal_now();
