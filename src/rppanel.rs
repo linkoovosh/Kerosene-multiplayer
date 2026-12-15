@@ -14,8 +14,9 @@
 use serde_json::{Value, json};
 use std::sync::Mutex;
 
-/// The most parts, entries of a section and marks kept.
-const MOST_PARTS: usize = 24;
+/// The most parts, entries of a section and marks kept. Parts: the base's and the police's are about
+/// twenty; the state adds five (`city`, `budget`, `docs`, `court`, `court_case`), others add theirs.
+const MOST_PARTS: usize = 64;
 const MOST_ROWS: usize = 100;
 const MOST_MARKS: usize = 50;
 
@@ -310,12 +311,52 @@ pub const THROUGH: [&str; 31] = [
     "rp_job_deliver",
 ];
 
+/// The state (server `gov/`, «РП-государство-договор-15.12.md»): offices and the treasury, laws, the court,
+/// documents. Sent through as they are; a list of their own, so other pages' orders do not move with them.
+/// The server reads their numbers from strings too (`id`, `value`, `min`, `term_min`, `fine`, `ok`, `yes`).
+pub const GOV: [&str; 34] = [
+    "rp_gov",
+    "rp_gov_budget",
+    "rp_gov_rate",
+    "rp_gov_appoint",
+    "rp_gov_dismiss",
+    "rp_gov_resign",
+    "rp_gov_bonus",
+    "rp_gov_spend",
+    "rp_benefit_claim",
+    "rp_law_propose",
+    "rp_law_vote",
+    "rp_law_ticket",
+    "rp_court",
+    "rp_court_case",
+    "rp_court_file",
+    "rp_court_claim",
+    "rp_court_appeal",
+    "rp_court_take",
+    "rp_court_schedule",
+    "rp_court_join",
+    "rp_court_open",
+    "rp_court_say",
+    "rp_court_evidence",
+    "rp_court_bail",
+    "rp_court_verdict",
+    "rp_court_drop",
+    "rp_court_warrant_ask",
+    "rp_court_warrant_decide",
+    "rp_doc_business",
+    "rp_doc_business_close",
+    "rp_doc_permit",
+    "rp_doc_permit_decide",
+    "rp_doc_gun",
+    "rp_doc_gun_decide",
+];
+
 /// Keys that are numbers to the server.
 const NUMBERS: [&str; 6] = ["days", "tax", "q", "rank", "amount", "seat"];
 
 /// An F10 order sent through: `None` when it is none of [`THROUGH`].
 pub fn request(cmd: &str, fields: &[(String, String)]) -> Option<(&'static str, Value)> {
-    let op = THROUGH.iter().find(|c| **c == cmd)?.strip_prefix("rp_")?;
+    let op = THROUGH.iter().chain(GOV.iter()).find(|c| **c == cmd)?.strip_prefix("rp_")?;
     let mut payload = json!({});
     for (k, v) in fields {
         if !good_name(k, 40) || k == "rid" {
@@ -388,5 +429,11 @@ mod tests {
         assert_eq!(request("rp_case_book", &f(&[("uid", "u2"), ("charges", "1.1,2.3")])), Some(("case_book", json!({ "uid": "u2", "charges": "1.1,2.3" }))));
         assert_eq!(request("rp_exam_answer", &f(&[("q", "2"), ("id", "b")])), Some(("exam_answer", json!({ "q": 2, "id": "b" }))));
         assert_eq!(request("rp_nothing", &[]), None);
+        // The state's: every order of the server's `gov::OPS`, numbers as the server reads them.
+        assert_eq!(GOV.len(), 34);
+        assert!(GOV.iter().all(|c| c.starts_with("rp_") && !THROUGH.contains(c)));
+        assert_eq!(request("rp_gov_rate", &f(&[("what", "income"), ("value", "5")])), Some(("gov_rate", json!({ "what": "income", "value": "5" }))));
+        assert_eq!(request("rp_court_claim", &f(&[("passport", "123456"), ("amount", "100"), ("text", "Долг")])), Some(("court_claim", json!({ "passport": "123456", "amount": 100, "text": "Долг" }))));
+        assert_eq!(request("rp_doc_permit_decide", &f(&[("id", "3"), ("ok", "1")])), Some(("doc_permit_decide", json!({ "id": "3", "ok": "1" }))));
     }
 }

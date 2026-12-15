@@ -114,6 +114,9 @@ world-sync's contract «РП-полиция-выборы-панель-мод-д�
   Home / F10 (elections, the licence test, applications, the arrest, the lawyer's calls, the suspects), with
   `dist_m` from a section's `pos` and marks on the map; a mark with a `radius` is an area (the police's search
   circle, `BLIP_ADD_FOR_RADIUS`). F10 0.48.26–0.48.27's orders go through as they are, without `rp_`.
+  The state's orders (`rppanel::GOV`, the server's `gov/`: the city and its treasury, laws, the court,
+  documents; 34 of them) go through the same way; up to 64 parts are kept (24 before: with the police's
+  tablet and the state's five the last ones were dropped).
 - **Property and the garage** as server-core's `estate.rs` sends them: `[rp_property]`, `[rp_owned]`,
   `[rp_vehicle]`, `property`, `garage`; a car out of the garage (`ok vehicle_spawn {model}`) put beside the
   player as a bought one is.
