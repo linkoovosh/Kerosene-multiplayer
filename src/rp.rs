@@ -207,7 +207,36 @@ pub struct JobNow {
     /// server-core's `step` (`go`, `hold`) and `hint`, when it says them.
     pub step: String,
     pub hint: String,
+    /// LinkoArts (rp-civil-jobs): the point's `label`, said on its sign when no key is held there
+    /// (an `auto` point, counted by standing in it; `at: "wait"`, a mechanic waiting for a call).
+    pub label: String,
+    /// `[rp]`'s keys of the level, the order, the route and the vehicle ([`JOB_KEYS`]), and when an
+    /// order with a time limit is up.
+    pub keys: Vec<(&'static str, String)>,
+    pub urgent_until: Option<Instant>,
 }
+
+/// `[rp]`'s keys from the last `job` (rp-civil-jobs), in the order written; `job_urgent_left_s`
+/// follows them.
+const JOB_KEYS: [&str; 17] = [
+    "job_level",
+    "job_xp",
+    "job_next_xp",
+    "job_bonus_pct",
+    "job_rating",
+    "job_order",
+    "job_order_title",
+    "job_fragile",
+    "job_crashes",
+    "job_limit_kmh",
+    "job_carried",
+    "job_batch",
+    "job_pending",
+    "job_route_title",
+    "job_route_stop",
+    "job_route_stops",
+    "job_vehicle",
+];
 
 /// A number that grows with each change of the job's point, a reset too (the fiber's mark on the
 /// map follows it).
@@ -533,6 +562,15 @@ pub fn status_text(now: Instant) -> String {
                 line(&point)
             ));
         }
+        // The level, the order, the route and the vehicle (rp-civil-jobs), empty without a shift.
+        if !s.job_kinds.is_empty() || s.job.is_some() || s.job_ended.is_some() {
+            for k in JOB_KEYS {
+                let v = s.job.as_ref().and_then(|j| j.keys.iter().find(|(n, _)| *n == k)).map_or(String::new(), |(_, v)| v.clone());
+                t.push_str(&format!("{k}={v}\n"));
+            }
+            let left = s.job.as_ref().and_then(|j| j.urgent_until).map_or(String::new(), |u| u.saturating_duration_since(now).as_secs().to_string());
+            t.push_str(&format!("job_urgent_left_s={left}\n"));
+        }
         // What the shift asks now (`crate::places`, F10 0.48.26's hint).
         let job_place = s.job.as_ref().map(place_of);
         t.push_str(&crate::places::job_keys(job_place.as_ref(), s.job.as_ref().map(|j| (j.step.as_str(), j.hint.as_str()))));
@@ -544,6 +582,7 @@ pub fn status_text(now: Instant) -> String {
         t.push_str(&crate::rpcity::rp_keys());
         // The businesses' (`crate::rpbiz`): where this player works, a robbery, the inventory.
         t.push_str(&crate::rpbiz::rp_keys(now));
+        t.push_str(&crate::jobs::rp_keys());
 
         t.push_str(&format!(
             "life={}\nlife_left_s={}\ncan_hospital={}\nmedic_called={}\nmedic_price={}\nhospital_price={}\n",
@@ -578,6 +617,7 @@ pub fn status_text(now: Instant) -> String {
         t.push_str(&crate::places::sections(job_place));
         t.push_str(&crate::rppanel::sections(crate::places::me()));
         t.push_str(&crate::rpbiz::sections(crate::places::me(), now));
+        t.push_str(&crate::jobs::sections(crate::places::me()));
         for (id, title) in &s.job_kinds {
             t.push_str(&format!("[rp_job_kind]\nid={}\ntitle={}\n", line(id), line(title)));
         }
@@ -1107,17 +1147,21 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
             }
             other => match crate::rpcity::request(other, &get, &s.near, &s.tags) {
                 Some(r) => r?,
-                // The police's, the criminal world's, the businesses' (`crate::police`, `crate::crime`,
-                // `crate::rpbiz`), then F10's orders sent through as they are (`crate::rppanel`).
+                // The police's, the criminal world's, the businesses', the civil jobs' (`crate::police`,
+                // `crate::crime`, `crate::rpbiz`, `crate::jobs`), then F10's orders sent through as they
+                // are (`crate::rppanel`).
                 None => match crate::police::request(other, fields) {
                     Some(r) => r,
                     None => match crate::crime::request(other, fields, &s.near, &s.tags) {
                         Some(r) => r?,
                         None => match crate::rpbiz::request(other, fields) {
                             Some(r) => r?,
-                            None => match crate::rppanel::request(other, fields) {
-                                Some(r) => r,
-                                None => return Err("unknown command".into()),
+                            None => match crate::jobs::request(other, &get) {
+                                Some(r) => r?,
+                                None => match crate::rppanel::request(other, fields) {
+                                    Some(r) => r,
+                                    None => return Err("unknown command".into()),
+                                },
                             },
                         },
                     },
@@ -1134,7 +1178,7 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
             return Ok(());
         }
         // A list asked for (homes, contacts, the faction) is answered by the list itself, no `ok`.
-        if matches!(op, "homes" | "contacts" | "faction") || crate::rppanel::is_list(op) {
+        if matches!(op, "homes" | "contacts" | "faction") || crate::rppanel::is_list(op) || crate::jobs::is_list(op) {
             s.answer = format!("{id}:{cmd}:ok");
             s.answer_text.clear();
             return Ok(());
@@ -1268,7 +1312,7 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
         }
         // Money moved: its lines read again (a `char` with the new sums asks too; this, when the
         // server sends none).
-        if error.is_none() && matches!(cmd.as_str(), "rp_give_cash" | "rp_transfer" | "rp_deposit" | "rp_withdraw" | "rp_offer_answer" | "rp_revive" | "rp_hospital" | "rp_license_buy" | "rp_fine_pay" | "rp_rent" | "rp_taxi_end") {
+        if error.is_none() && matches!(cmd.as_str(), "rp_give_cash" | "rp_transfer" | "rp_deposit" | "rp_withdraw" | "rp_offer_answer" | "rp_revive" | "rp_hospital" | "rp_license_buy" | "rp_fine_pay" | "rp_rent" | "rp_taxi_end" | "rp_job_rate" | "rp_job_vehicle") {
             s.log_want = true;
         }
         true
@@ -1303,6 +1347,7 @@ pub fn reset() {
     crate::rpems::reset();
     crate::crime::reset();
     crate::rpbiz::reset();
+    crate::jobs::reset();
     *CONVOY.lock().unwrap_or_else(|e| e.into_inner()) = (None, None);
     job_moved();
 }
@@ -1320,9 +1365,12 @@ pub fn job(payload: &Value) {
         let at = pos(point.and_then(|p| p.get("pos"))).map_or([0.0; 2], |p| [p[0], p[1]]);
         let z = crate::places::at_of(point.and_then(|p| p.get("pos"))).and_then(|(_, z)| z);
         let num = |k: &str| payload.get(k).and_then(Value::as_i64);
+        // No key at a mechanic's waiting place (`at: "wait"`), nor at an `auto` point (`action: null`).
+        let waiting = point.is_some_and(|p| text_of(p, "at") == "wait");
+        let (keys, urgent_until) = job_keys_of(payload);
         // The key at the point: its `action`; a supply's point that names none is delivered as a
         // shift's is (`job_deliver`, which the server takes for `supply_deliver` during a haul).
-        let use_ = point.and_then(|p| {
+        let use_ = point.filter(|_| !waiting).and_then(|p| {
             crate::places::use_of(p, "доставить заказ").or_else(|| {
                 if !supply || !p.is_object() {
                     return None;
@@ -1337,6 +1385,9 @@ pub fn job(payload: &Value) {
             hint: text_of(payload, "hint"),
             z,
             use_,
+            label: point.map_or(String::new(), |p| text_of(p, "label")),
+            keys,
+            urgent_until,
             job: text_of(payload, "job"),
             title: text_of(payload, "title"),
             point: point.map_or(String::new(), |p| text_of(p, "name")),
@@ -1365,6 +1416,37 @@ pub fn job(payload: &Value) {
         }
         s.job = now;
     });
+    // A mechanic's calls go with the mechanic's shift (`crate::jobs`).
+    crate::jobs::shift(payload.get("job").and_then(Value::as_str).filter(|_| active));
+}
+
+/// `job`'s level, order, route and vehicle as `[rp]`'s keys ([`JOB_KEYS`]), and when an order with
+/// a time limit (`order.left_s`) is up.
+fn job_keys_of(payload: &Value) -> (Vec<(&'static str, String)>, Option<Instant>) {
+    let v = crate::jobs::scalar;
+    let part = |k: &str| payload.get(k).cloned().unwrap_or(Value::Null);
+    let (order, route, vehicle) = (part("order"), part("route"), part("vehicle"));
+    let keys = vec![
+        ("job_level", v(payload.get("level"))),
+        ("job_xp", v(payload.get("xp"))),
+        ("job_next_xp", v(payload.get("next_xp"))),
+        ("job_bonus_pct", v(payload.get("bonus_pct"))),
+        ("job_rating", v(payload.get("rating"))),
+        ("job_order", v(order.get("kind"))),
+        ("job_order_title", v(order.get("title"))),
+        ("job_fragile", v(order.get("fragile"))),
+        ("job_crashes", v(order.get("crashes"))),
+        ("job_limit_kmh", v(order.get("limit_kmh"))),
+        ("job_carried", v(payload.get("carried"))),
+        ("job_batch", v(payload.get("batch"))),
+        ("job_pending", v(payload.get("pending"))),
+        ("job_route_title", v(route.get("title"))),
+        ("job_route_stop", v(route.get("stop"))),
+        ("job_route_stops", v(route.get("stops"))),
+        ("job_vehicle", v(vehicle.get("model"))),
+    ];
+    let until = order.get("left_s").and_then(Value::as_u64).map(|s| Instant::now() + Duration::from_secs(s.min(86_400)));
+    (keys, until)
 }
 
 /// `fines {list: [{id, amount, reason, by, at, due_s}], due}`: the fines unpaid.
@@ -1394,7 +1476,14 @@ pub fn fines(payload: &Value) {
 /// The shift's point as a place (`crate::places`): its ring, its sign and its key.
 fn place_of(j: &JobNow) -> crate::places::Place {
     let pay = if j.pay > 0 { format!(" — ${}", j.pay) } else { String::new() };
-    let what = if j.use_.is_some() { "доставка по клавише" } else { "доставка" };
+    // A point without a key says what is done there (rp-civil-jobs' `label`: «Остановитесь на остановке»).
+    let what = if j.use_.is_some() {
+        "доставка по клавише"
+    } else if !j.label.is_empty() {
+        j.label.as_str()
+    } else {
+        "доставка"
+    };
     crate::places::Place {
         id: "job".into(),
         kind: if j.job.is_empty() { "job".into() } else { j.job.clone() },
@@ -1939,6 +2028,83 @@ mod tests {
         peer_down("u2", true);
         assert!(status_text(now).contains("[rp_near]\nuid=u2\nname=Анна Смирнова\ndist=2.1\ndown=1\n[rp_near]\nuid=u4\nname=Cid\ndist=4.0\ndown=0\n"));
         assert!(!status_text(now).contains("Bob"));
+        reset();
+    }
+
+    #[test]
+    fn a_civil_jobs_shift_its_keys_its_points_and_f10s_orders() {
+        let _perks = crate::perks::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let drain = || std::iter::from_fn(|| take_outgoing_at(now)).filter(|(op, _)| *op != "money_log").collect::<Vec<_>>();
+        reset();
+        welcome(Some(&json!({ "mode": "rp", "rp": { "jobs": [{ "id": "bus", "title": "Водитель автобуса" }] } })));
+        character(&json!({ "first_name": "Иван", "last_name": "Петров", "passport": "123456", "cash": 1000, "bank": 0 }));
+        drain();
+        // rp-civil-jobs' bus (the contract's own example): an `auto` stop, no key; the new keys.
+        job(&json!({ "job": "bus", "title": "Водитель автобуса", "active": true,
+            "point": { "id": "bus_0", "name": "Остановка «Метро VCIA», Салтон", "pos": [10.0, 20.0, null], "radius": 20,
+                "label": "Остановитесь на остановке", "action": null, "key": "E", "hold_ms": 3000, "foot": false, "auto": true, "anim": "", "at": "point" },
+            "here": false, "step": "go", "hint": "Следующая остановка: «Метро VCIA», метка на карте.",
+            "pay": 63, "earned": 0, "deliveries": 0, "hour_left": 6000,
+            "level": 1, "bonus_pct": 0, "total": 0, "xp": 0, "next_xp": 250, "rating": null,
+            "order": { "kind": "passengers", "title": "Пассажиры", "mult_pct": 100, "fragile": false, "crashes": 0, "breaks": 3,
+                "urgent": false, "left_s": null, "limit_kmh": null, "over_s": 0, "contract": null, "trailer": null, "xp": 3 },
+            "carried": 0, "batch": null, "pending": 0, "route": { "id": "city", "title": "№ 1 «Вайс-Сити»", "stop": 1, "stops": 9 },
+            "catch": [], "vehicle": { "model": "bus2" } }));
+        let p = job_place().unwrap();
+        assert!(p.use_.is_none(), "an auto point offers no key");
+        assert_eq!(p.sign, "Водитель автобуса: Остановитесь на остановке — $63");
+        let st = status_text(now);
+        assert!(st.contains("job=bus\njob_title=Водитель автобуса\njob_active=1\n"), "{st}");
+        assert!(
+            st.contains("job_level=1\njob_xp=0\njob_next_xp=250\njob_bonus_pct=0\njob_rating=\njob_order=passengers\njob_order_title=Пассажиры\njob_fragile=0\njob_crashes=0\njob_limit_kmh=\njob_carried=0\njob_batch=\njob_pending=0\njob_route_title=№ 1 «Вайс-Сити»\njob_route_stop=1\njob_route_stops=9\njob_vehicle=bus2\njob_urgent_left_s=\n"),
+            "{st}"
+        );
+        assert!(st.contains("job_step=go\njob_key=\n"), "{st}");
+        // An electrician's repair: on foot, 12 s, its scenario; an urgent order's time.
+        job(&json!({ "job": "electrician", "title": "Электрик", "active": true,
+            "point": { "id": "el_3", "name": "Щитовая", "pos": [30.0, 40.0, 5.0], "radius": 6, "label": "Ремонт — зажмите E",
+                "action": "job_deliver", "key": "E", "hold_ms": 12000, "foot": true, "auto": false, "anim": "repair", "at": "point" },
+            "pay": 300, "level": 2, "xp": 300, "next_xp": 500, "bonus_pct": 10, "rating": 4.5,
+            "order": { "kind": "urgent", "title": "Срочный", "fragile": false, "crashes": 0, "urgent": true, "left_s": 300, "limit_kmh": null } }));
+        let u = job_place().unwrap().use_.unwrap();
+        assert_eq!((u.action, u.hold_ms, u.foot, u.anim.as_str()), ("job_deliver", 12000, true, "repair"));
+        let st = status_text(now);
+        assert!(st.contains("job_level=2\njob_xp=300\njob_next_xp=500\njob_bonus_pct=10\njob_rating=4.5\njob_order=urgent\njob_order_title=Срочный\n"), "{st}");
+        assert!(st.contains("job_urgent_left_s=300\n") || st.contains("job_urgent_left_s=299\n"), "{st}");
+        assert!(status_text(now + Duration::from_secs(400)).contains("job_urgent_left_s=0\n"));
+        // A mechanic waiting for a call: a sign, no key, even with an action.
+        job(&json!({ "job": "mechanic", "title": "Механик", "active": true,
+            "point": { "id": "mech_1", "name": "Автосервис", "pos": [1.0, 2.0, null], "label": "Ждите вызова", "action": "job_deliver", "at": "wait" } }));
+        assert!(job_place().unwrap().use_.is_none());
+        crate::jobs::mech_calls(&json!({ "list": [{ "id": 4, "kind": "tow", "pos": [1.0, 2.0, null] }] }));
+        assert!(status_text(now).contains("[rp_mech_call]\nid=4\nkind=tow\n"));
+        job(&json!({ "active": false, "earned": 0 }));
+        assert!(!status_text(now).contains("[rp_mech_call]"), "the calls go with the shift");
+        let st = status_text(now);
+        assert!(st.contains("job_level=\njob_xp=\n") && st.contains("job_vehicle=\njob_urgent_left_s=\n"), "{st}");
+        // F10's orders: lists answered at once, the rest by the server.
+        assert_eq!(order("rp_work", &[], "w1", now), Ok(()));
+        assert!(status_text(now).contains("answer=w1:rp_work:ok\n"));
+        assert_eq!(order("rp_job_take", &f(&[("contract", "17")]), "t1", now), Ok(()));
+        assert_eq!(order("rp_job_rate", &f(&[("job", "taxi"), ("id", "5"), ("stars", "9")]), "r0", now), Err("bad_stars".into()));
+        assert_eq!(order("rp_job_rate", &f(&[("job", "taxi"), ("id", "5"), ("stars", "5"), ("tip", "20")]), "r1", now), Ok(()));
+        assert_eq!(order("rp_taxi_call", &f(&[("tariff", "vip")]), "c2", now), Err("bad_tariff".into()));
+        assert_eq!(order("rp_taxi_call", &f(&[("tariff", "Comfort")]), "c1", now), Ok(()));
+        assert_eq!(
+            drain(),
+            vec![
+                ("work", json!({ "rid": "w1" })),
+                ("job_take", json!({ "contract": 17, "rid": "t1" })),
+                ("job_rate", json!({ "job": "taxi", "id": 5, "stars": 5, "tip": 20, "rid": "r1" })),
+                ("taxi_call", json!({ "tariff": "comfort", "rid": "c1" })),
+            ]
+        );
+        assert!(answered(&json!({ "op": "job_rate", "rid": "r1" }), None));
+        assert!(status_text(now).contains("answer=r1:rp_job_rate:ok\n"));
+        assert!(answered(&json!({ "op": "job_take", "rid": "t1" }), Some("no_contract")));
+        assert!(status_text(now).contains("answer=t1:rp_job_take:error:no_contract\n"));
         reset();
     }
 }

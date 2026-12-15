@@ -1540,6 +1540,42 @@ fn handle(
             crate::rpcity::taxi_calls(&message.payload);
             Ok(false)
         }
+        // LinkoArts: the civil jobs (`crate::jobs`): the work vehicle, a repair, the mechanic's
+        // calls, the orders and the work's levels.
+        "job_vehicle" => {
+            (log)(&format!(
+                "multi: job_vehicle {} {}",
+                message.text("job"),
+                if message.payload.get("gone").and_then(Value::as_bool) == Some(true) { "gone".to_string() } else { message.text("model") }
+            ));
+            if crate::rp::is_rp() {
+                crate::jobs::job_vehicle(&message.payload);
+            }
+            Ok(false)
+        }
+        "vehicle_repair" => {
+            (log)(&format!("multi: vehicle_repair {}", message.text("id")));
+            if crate::rp::is_rp() {
+                crate::jobs::vehicle_repair(&message.payload);
+            }
+            Ok(false)
+        }
+        "mech_calls" => {
+            crate::jobs::mech_calls(&message.payload);
+            Ok(false)
+        }
+        "mech" => {
+            crate::jobs::mech(&message.payload);
+            Ok(false)
+        }
+        "job_orders" => {
+            crate::jobs::job_orders(&message.payload);
+            Ok(false)
+        }
+        "work" => {
+            crate::jobs::work(&message.payload);
+            Ok(false)
+        }
         "cuffed" => {
             (log)(&format!("multi: cuffed: {}", message.payload.get("active").and_then(Value::as_bool) == Some(true)));
             crate::rpcity::cuffed(&message.payload);

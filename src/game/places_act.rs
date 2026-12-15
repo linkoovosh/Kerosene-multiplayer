@@ -21,6 +21,12 @@
 //! game's own, so walls hide it). Nothing is drawn while the game is paused (its clock stands).
 //! A place's point is put on the ground near the player's level ([`PlacesAct::height`]), the key
 //! works within [`ACT_RADIUS`] of it, and its sign is [`SIGN_HEIGHT`] over it.
+//!
+//! LinkoArts (rp-civil-jobs): a job's point done on foot (`point.foot`) asks the driver out of the
+//! car before its key works; while its key is held the job's scenario plays (`point.anim`,
+//! `crate::jobs::scenario_of`: the game's own in-place scenarios, as the knockout's lying down),
+//! and the player's tasks are cleared once it is let go. A point without a key (`auto`, `wait`)
+//! is drawn with its sign only.
 
 use super::*;
 use crate::places::{Place, SIGN_FULL, SIGN_RANGE};
@@ -55,6 +61,8 @@ const GET_FINAL_RENDERED_CAM_COORD: u64 = 0x13D4_BE90_ACAD_1FDA;
 const GET_FINAL_RENDERED_CAM_ROT: u64 = 0x7A22_D935_9FD9_7A42;
 const GET_GAME_TIMER: u64 = 0x582C_0998_B098_1713;
 const DRAW_LIGHT_WITH_RANGE: u64 = 0xF206_D80B_2D26_1FB3;
+/// The knockout's own (`rp_act`): a scenario by its hash, in place.
+const TASK_START_SCENARIO_IN_PLACE_HASH: u64 = 0xEDD6_EAB0_ADB4_ABC9;
 
 #[derive(Default)]
 pub(super) struct PlacesAct {
@@ -77,6 +85,8 @@ pub(super) struct PlacesAct {
     /// The shift's point the waypoint was put on, and the one arrived at (told once).
     routed: Option<[f32; 2]>,
     arrived: Option<[f32; 2]>,
+    /// LinkoArts: the job's scenario this player plays while holding a key, if one was started.
+    playing: Option<u32>,
 }
 
 /// LinkoArts: a sign's state between passes.
@@ -143,7 +153,7 @@ fn faded(alpha: f32, target: f32, dt: f32) -> f32 {
 }
 
 /// Of the grounds found, the one to stand on: near the player, the one closest to their height.
-fn pick_ground(found: &[f32], near_z: Option<f32>) -> Option<f32> {
+pub(super) fn pick_ground(found: &[f32], near_z: Option<f32>) -> Option<f32> {
     match near_z {
         Some(z) => found.iter().copied().min_by(|a, b| (a - z).abs().total_cmp(&(b - z).abs())),
         None => found.first().copied(),
@@ -276,6 +286,9 @@ impl PlacesAct {
 
     pub(super) unsafe fn tick(&mut self, hook: &Hook, ped: Entity, now: Instant) {
         if !crate::rp::is_rp() || !ped.valid() {
+            if ped.valid() {
+                unsafe { self.play(hook, ped, None) };
+            }
             if !self.list.is_empty() || self.routed.is_some() {
                 self.clear();
             }
@@ -386,13 +399,29 @@ impl PlacesAct {
             }
         }
 
-        // The key to hold, in the ring of a place with something to do.
-        let Some((_, p)) = inside else {
+        // The key to hold, in the ring of a place with something to do; the job's scenario while held.
+        let scenario = unsafe { self.key(hook, ped, inside.map(|(_, p)| p), paused, now) };
+        unsafe { self.play(hook, ped, scenario) };
+    }
+
+    /// The key of the place the player is in: held, its progress in the corner, the place's op sent
+    /// at its end. The scenario to play while it is held (`point.anim`), if one fits.
+    unsafe fn key(&mut self, hook: &Hook, ped: Entity, inside: Option<Place>, paused: bool, now: Instant) -> Option<u32> {
+        let Some(p) = inside else {
             self.hold = None;
             self.let_go = false;
-            return;
+            return None;
         };
-        let Some(u) = p.use_.as_ref() else { return };
+        let u = p.use_.as_ref()?;
+        // LinkoArts: a point done on foot: out of the car first (the server would say `on_foot`).
+        let riding = unsafe { vehicle_in(hook, ped) }.is_some();
+        if u.foot && riding {
+            self.hold = None;
+            if !paused {
+                unsafe { prompt(hook, &u.key, "Выйдите из машины", 0.0, false) };
+            }
+            return None;
+        }
         let down = (unsafe { GetAsyncKeyState(i32::from(u.vk)) } as u16) & 0x8000 != 0;
         if !down {
             self.let_go = false;
@@ -421,6 +450,25 @@ impl PlacesAct {
         };
         if !paused {
             unsafe { prompt(hook, &u.key, &crate::places::prompt_line(u), progress, waiting || self.let_go) };
+        }
+        self.hold.as_ref().filter(|_| !riding).and_then(|_| crate::jobs::scenario_of(&u.anim))
+    }
+
+    /// The job's scenario: started when a key is held on foot, the player's tasks cleared once when
+    /// it is let go (or done, or the player left the ring).
+    unsafe fn play(&mut self, hook: &Hook, ped: Entity, scenario: Option<u32>) {
+        let [a, b] = ped.cells();
+        match (scenario, self.playing) {
+            (Some(h), None) => {
+                self.playing = Some(h);
+                unsafe { call(hook, TASK_START_SCENARIO_IN_PLACE_HASH, &[a, b, u64::from(h), (-1i64) as u64, 1, 0, u64::from((-1.0f32).to_bits()), 0]) };
+                log_line(hook, &format!("places: the job's scenario {h:08X} while the key is held"));
+            }
+            (None, Some(_)) => {
+                self.playing = None;
+                unsafe { call(hook, id::CLEAR_PED_TASKS, &[a, b, 0, 0]) };
+            }
+            _ => {}
         }
     }
 }

@@ -27,6 +27,8 @@ pub const SIGN_FULL: f32 = 30.0;
 const MOST: usize = 400;
 /// The most distinct ops a server's places may name (each kept for the life of the game).
 const MOST_OPS: usize = 64;
+/// The longest a key is held, ms.
+const HOLD_MOST: u64 = 16_000;
 
 /// What is done at a place: the op sent when its key is held long enough.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +43,10 @@ pub struct Use {
     /// A page of Home / F10 opened rather than an op sent (server-core's `menu`: `bank`,
     /// `licenses`, `car_shop`; a business's `biz`, whose card is asked for with it).
     pub menu: bool,
+    /// LinkoArts: a job's point done on foot only (`point.foot`), and what is played while the key
+    /// is held (`point.anim`, `crate::jobs::scenario_of`).
+    pub foot: bool,
+    pub anim: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,11 +143,14 @@ pub fn use_of(v: &Value, fallback_prompt: &str) -> Option<Use> {
     {
         args["job"] = json!(job);
     }
-    let hold_ms = v.get("hold_ms").and_then(Value::as_u64).unwrap_or(1000).min(10_000) as u32;
+    // Up to 16 s (a civil job's repair, rp-civil-jobs).
+    let hold_ms = v.get("hold_ms").and_then(Value::as_u64).unwrap_or(1000).min(HOLD_MOST) as u32;
     // `prompt`, else server-core's `label` («Сдать заказ — зажмите E»), else the sign.
     let prompt = [text_of(v, "prompt", 80), text_of(v, "label", 80)].into_iter().find(|p| !p.is_empty()).unwrap_or_else(|| fallback_prompt.to_string());
     let menu = v.get("menu").and_then(Value::as_bool) == Some(true);
-    Some(Use { action, args, vk, key, hold_ms, prompt, menu })
+    let foot = v.get("foot").and_then(Value::as_bool) == Some(true);
+    let anim = text_of(v, "anim", 16).to_ascii_lowercase();
+    Some(Use { action, args, vk, key, hold_ms, prompt, menu, foot, anim })
 }
 
 /// `[x, y, z|null]`.
@@ -210,7 +219,8 @@ fn joined(server: Vec<Place>, job: Option<Place>, homes: Vec<Place>) -> Vec<Plac
 /// A place's kind as the map draws it (`game::rp_act`'s styles and icons).
 pub fn map_kind(kind: &str) -> &'static str {
     match kind {
-        "job" | "courier" | "trucker" | "supply" => "job",
+        "job" | "courier" | "trucker" | "supply" | "bus" | "garbage" | "builder" | "electrician" | "fisher" | "lumberjack" | "farmer"
+        | "pilot" | "collector" | "mechanic" => "job",
         "taxi" => "taxi",
         "police" | "search" | "suspect" => "police",
         "jail" => "jail",
@@ -485,6 +495,11 @@ mod tests {
         used(list[1].use_.as_ref().unwrap(), "bank_ocean");
         assert_eq!(take_used(), None);
         assert_eq!(rp_keys(), "open=bank\nopen_seq=1\nopen_id=bank_ocean\n");
+        // rp-civil-jobs: up to 16 s, on foot, with its scenario; no action, no key.
+        let u = use_of(&json!({ "action": "job_deliver", "hold_ms": 60000, "foot": true, "anim": "Fish" }), "").unwrap();
+        assert_eq!((u.hold_ms, u.foot, u.anim.as_str()), (16_000, true, "fish"));
+        assert_eq!(use_of(&json!({ "action": null, "label": "Остановитесь на остановке" }), ""), None);
+        assert_eq!(map_kind("electrician"), "job");
         // A refusal `too_far` with the place: its waypoint.
         mark_at(&json!({ "id": "courier_ocean", "name": "Почта", "pos": [1.0, 2.0, null] }));
         assert_eq!(take_mark(), Some(([1.0, 2.0], None, "Почта".to_string())));
