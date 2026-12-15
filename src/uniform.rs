@@ -141,19 +141,22 @@ fn write_back(s: &State) {
 /// The server's `uniform`: `{on: true, job, title, modmee: {jason, lucia}}` or `{on: false}`.
 pub fn received(payload: &Value) {
     let on = payload.get("on").and_then(Value::as_bool).unwrap_or(false);
-    let text = |lead: &str| {
-        payload
-            .get("modmee")
-            .and_then(|m| m.get(lead))
-            .and_then(Value::as_str)
-            .filter(|t| !t.trim().is_empty() && t.len() <= TEXT_MOST)
-            .map(str::to_string)
+    // `modmee` is the text for `lead` (the server's pack v2), or one text a lead (`{jason, lucia}`).
+    let one_lead = payload.get("lead").and_then(Value::as_str).and_then(lead_of);
+    let text = |lead: Lead| {
+        let m = payload.get("modmee")?;
+        let t = match m.as_str() {
+            Some(t) => (one_lead == Some(lead)).then_some(t)?,
+            None => m.get(lead_word(lead)).and_then(Value::as_str)?,
+        };
+        (!t.trim().is_empty() && t.len() <= TEXT_MOST).then(|| t.to_string())
     };
+    let title = payload.get("name").or_else(|| payload.get("title")).and_then(Value::as_str).unwrap_or_default();
     let want = on.then(|| Uniform {
         job: payload.get("job").and_then(Value::as_str).unwrap_or_default().chars().take(40).collect(),
-        title: payload.get("title").and_then(Value::as_str).unwrap_or_default().chars().take(60).collect(),
-        jason: text("jason"),
-        lucia: text("lucia"),
+        title: title.chars().take(60).collect(),
+        jason: text(Lead::Jason),
+        lucia: text(Lead::Lucia),
     });
     state(|s| {
         if s.want.as_ref().map(|w| &w.job) != want.as_ref().map(|w| &w.job) {
@@ -369,6 +372,25 @@ mod tests {
         assert_eq!(step(l, true, true, true, at(3000)), None);
         assert_eq!(step(l, true, true, true, at(3000) + BACK_WAIT), Some(Do::Wear(Lead::Lucia, "her look\n".into())));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_servers_one_text_for_its_lead_is_read() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        received(&json!({ "job": "police", "on": true, "lead": "lucia", "name": "Форма полиции", "modmee": "# Форма\nwear 1\n" }));
+        assert_eq!(step(Some(Lead::Jason), true, true, true, at(0)), None, "not Jason's");
+        assert_eq!(step(Some(Lead::Lucia), true, true, true, at(0)), Some(Do::Read(Lead::Lucia)));
+        read(Some("hers".into()));
+        assert_eq!(take_dress(), Some(Do::Wear(Lead::Lucia, "# Форма\nwear 1\n".into())));
+        worn(true);
+        assert_eq!(status_keys()[1].1, "Форма полиции");
+        // On without a text (none in the pack for this lead): nothing changes; off: the look back.
+        received(&json!({ "job": "police", "on": false }));
+        assert_eq!(step(Some(Lead::Lucia), true, true, true, at(10)), Some(Do::Wear(Lead::Lucia, "hers".into())));
+        worn(true);
+        received(&json!({ "job": "taxi", "on": true, "lead": "lucia", "modmee": "" }));
+        assert_eq!(step(Some(Lead::Lucia), true, true, true, at(20)), None);
     }
 
     #[test]
