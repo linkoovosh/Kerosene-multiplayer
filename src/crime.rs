@@ -104,6 +104,18 @@ pub fn request(
     Some(Ok((op, payload)))
 }
 
+/// The server's `ok` of an order: one with `open: "crime_…"` (the dealer's key held: `crime_market`,
+/// the gang's stash: `crime_stash`) opens that page of Home / F10, as a place with a menu does.
+pub fn answered(payload: &Value) -> bool {
+    match payload.get("open").and_then(Value::as_str).filter(|p| p.starts_with("crime") && good_name(p)) {
+        Some(page) => {
+            crate::places::open_page(page);
+            true
+        }
+        None => false,
+    }
+}
+
 /// A weapon of the black market's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Item {
@@ -256,6 +268,21 @@ mod tests {
         assert_eq!(request("rp_gang_invite", &[], &[], &tags).unwrap(), Err("too_far".into()));
         // The others are about no player: nobody near is no refusal.
         assert!(request("rp_gang_leave", &[], &[], &tags).unwrap().is_ok());
+    }
+
+    #[test]
+    fn the_dealers_answer_opens_its_page() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::places::reset();
+        assert!(!answered(&json!({ "op": "market_buy", "rid": "1", "item": "raw" })));
+        assert!(!answered(&json!({ "op": "x", "open": "bank" })));
+        assert!(!answered(&json!({ "op": "x", "open": "crime market\nopen=bank" })));
+        assert!(crate::places::rp_keys().starts_with("open=\n"));
+        assert!(answered(&json!({ "op": "market", "rid": "2", "open": "crime_market" })));
+        assert_eq!(crate::places::rp_keys(), "open=crime_market\nopen_seq=1\n");
+        assert!(answered(&json!({ "op": "gang_stash", "open": "crime_stash" })));
+        assert_eq!(crate::places::rp_keys(), "open=crime_stash\nopen_seq=2\n");
+        crate::places::reset();
     }
 
     #[test]

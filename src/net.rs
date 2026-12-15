@@ -1460,6 +1460,8 @@ fn handle(
             (log)(&format!("multi: the server did {}", message.text("op")));
             // LinkoArts: an RP order of the build's (`crate::rp`).
             crate::rp::answered(&message.payload, None);
+            // LinkoArts: the dealer's and the stash's answer opens its page of «Криминал» (`crate::crime`).
+            crate::crime::answered(&message.payload);
             // LinkoArts: a look of «Мои облики» given (`crate::lookbook`): Modmee puts it on, or the mod.
             match crate::lookbook::answered(&message.payload, None, crate::lead::now(), Instant::now()) {
                 Some(Some(crate::lookbook::Put::Modmee)) => (log)("multi: a saved look: Modmee puts it on"),
