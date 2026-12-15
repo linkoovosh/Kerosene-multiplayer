@@ -497,6 +497,8 @@ fn session(
     log: &Log,
     epoch: u64,
 ) -> Result<(), String> {
+    // LinkoArts: nothing an earlier connection's waits kept is this one's.
+    drop(take_held());
     let nodes = fetch_nodes(&cfg.nodes_url)?;
     let version = live.version();
     let key = dial_key(&live.config());
@@ -727,6 +729,10 @@ fn relay(
     // LinkoArts: the progress kept on the server (`crate::progress`), every 30 s and on leaving.
     let mut next_progress = Instant::now() + crate::progress::EVERY;
     let mut progress_said = false;
+    // LinkoArts: what came while the lobby's answer was waited for ([`HELD_OPS`]).
+    for text in take_held() {
+        handle(shared, &text, players, &mut ping_ms, log)?;
+    }
     loop {
         if shared.epoch() != epoch {
             (log)("multi: an order from F10; leaving this lobby for the one asked");
@@ -2121,6 +2127,18 @@ fn send_account_ask(ws: &mut Ws, shared: &Shared, ask: AccountAsk, log: &Log) ->
     Ok(())
 }
 
+/// LinkoArts: what the server says while a lobby's answer is waited for and the session would
+/// lose: kept, and handled as the session starts ([`take_held`]). MurCHAT's balance (`profile`
+/// with `mur_tokens`, sent when MurCHAT answers after a sign-in by the server's token) came in
+/// that wait and was dropped: «Mur-токены —» in Home (15.12).
+const HELD_OPS: [&str; 6] = ["profile", "notice", "places", "char", "homes", "chat"];
+static HELD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The messages kept by [`wait_for`], in the order they came; none kept after.
+fn take_held() -> Vec<String> {
+    HELD.lock().map(|mut held| std::mem::take(&mut *held)).unwrap_or_default()
+}
+
 fn wait_for(ws: &mut Ws, op: &str, within: Duration) -> Result<Message, String> {
     let deadline = Instant::now() + within;
     while Instant::now() < deadline {
@@ -2132,6 +2150,12 @@ fn wait_for(ws: &mut Ws, op: &str, within: Duration) -> Result<Message, String> 
                 }
                 if let Some((code, why)) = message.error() {
                     return Err(format!("{code}: {why}"));
+                }
+                if HELD_OPS.contains(&message.op.as_str())
+                    && let Ok(mut held) = HELD.lock()
+                    && held.len() < 64
+                {
+                    held.push(text);
                 }
             }
             Some(Event::Closed) => return Err("the node closed the connection".into()),

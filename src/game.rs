@@ -2040,6 +2040,12 @@ mod create {
     /// longest 170 ms`). The rest come on the next passes, a frame or two later.
     pub const STREET_SPAWNS_A_PASS: u32 = 2;
 
+    /// LinkoArts: a create under way (the game's task held), or one already done.
+    pub enum Pending {
+        Task { holder: [u64; 4], handle: u32, frames: u32 },
+        Ready(Entity),
+    }
+
     impl Default for Spawner {
         fn default() -> Spawner {
             Spawner::new()
@@ -2079,6 +2085,51 @@ mod create {
         }
 
         unsafe fn create(&mut self, hook: &Hook, key: u64, p: [f32; 3], heading: f32) -> Result<Entity, String> {
+            let task = unsafe { self.launch_ped(hook, key, p, heading) }?;
+            unsafe { self.finish(hook, task) }
+        }
+
+        /// LinkoArts: a ped's create started and left to run: [`Spawner::poll`] it once a pass.
+        /// A pass that waited for it frame by frame (`finish`) lasted 200-800 ms on a client
+        /// copying a host's street (`load: ... street in 829.7 ms`).
+        pub fn start_ped(&mut self, hook: &Hook, key: u64, p: [f32; 3], heading: f32) -> Result<Pending, String> {
+            self.this_pass += 1;
+            match unsafe { self.launch_ped(hook, key, p, heading) }.and_then(|task| unsafe { self.hold(task) }) {
+                Ok(pending) => Ok(pending),
+                Err(why) => {
+                    let mut entity = Entity::default();
+                    let ok = unsafe { (hook.spawn_ped)(key, Vec3::at(p), heading, &mut entity) };
+                    if ok != 0 && entity.valid() { Ok(Pending::Ready(entity)) } else { Err(why) }
+                }
+            }
+        }
+
+        /// LinkoArts: a vehicle's create started and left to run, as [`Spawner::start_ped`].
+        pub fn start_vehicle(&mut self, hook: &Hook, key: u64, p: [f32; 3], heading: f32) -> Result<Pending, String> {
+            self.this_pass += 1;
+            let task = unsafe { self.launch_vehicle(hook, key, p, heading) }?;
+            unsafe { self.hold(task) }
+        }
+
+        /// LinkoArts: a started create looked at once: `None` while it runs.
+        pub fn poll(&mut self, pending: &mut Pending) -> Option<Result<Entity, String>> {
+            match pending {
+                Pending::Ready(entity) => Some(Ok(*entity)),
+                Pending::Task { frames, .. } if *frames >= MAX_FRAMES => {
+                    // Releasing a running task corrupted the heap in ViceHook's tests: left held.
+                    Some(Err(format!("not done after {MAX_FRAMES} passes")))
+                }
+                Pending::Task { .. } => {
+                    let done = unsafe { self.check(pending) };
+                    if let Pending::Task { frames, .. } = pending {
+                        *frames += 1;
+                    }
+                    done
+                }
+            }
+        }
+
+        unsafe fn launch_ped(&mut self, hook: &Hook, key: u64, p: [f32; 3], heading: f32) -> Result<u64, String> {
             let Some((lo, _)) = (unsafe { self.image() }) else {
                 return Err("the game image was not found".into());
             };
@@ -2113,12 +2164,25 @@ mod create {
                 unsafe { (hook.native_push)(cell) };
             }
             let ret = unsafe { (hook.native_call)() };
-            let task = if ret.is_null() { 0 } else { unsafe { *ret } };
-            unsafe { self.finish(hook, task) }
+            Ok(if ret.is_null() { 0 } else { unsafe { *ret } })
         }
 
         /// Holds the task, waits for it to finish and takes the entity out.
         unsafe fn finish(&mut self, hook: &Hook, task: u64) -> Result<Entity, String> {
+            let mut pending = unsafe { self.hold(task) }?;
+            for _ in 0..MAX_FRAMES {
+                if let Some(done) = unsafe { self.check(&mut pending) } {
+                    return done;
+                }
+                unsafe { (hook.script_wait)(0) };
+            }
+            // Releasing a running task corrupted the heap in ViceHook's tests:
+            // leave it held.
+            Err(format!("not done after {MAX_FRAMES} frames"))
+        }
+
+        /// The task held (a strong handle), to be looked at until it is done.
+        unsafe fn hold(&mut self, task: u64) -> Result<Pending, String> {
             if task == 0 || !unsafe { readable(task, 0x40) } {
                 return Err("the create native returned no task".into());
             }
@@ -2126,36 +2190,37 @@ mod create {
                 return Err("the game image was not found".into());
             };
             let pin: FnStrong = unsafe { std::mem::transmute(lo + PIN_RVA) };
-            let unpin: FnStrong = unsafe { std::mem::transmute(lo + UNPIN_RVA) };
             let mut holder = [0u64; 4];
             unsafe { pin(holder.as_mut_ptr(), task as *mut c_void) };
             let handle = holder[0] as u32;
             if handle == 0 {
                 return Err("the task could not be held".into());
             }
-            for _ in 0..MAX_FRAMES {
-                let at = unsafe { self.resolve(handle) };
-                if at != 0
-                    && unsafe { readable(at, 0x40) }
-                    && (unsafe { rd64(at + 16) } >> 16) & 0xFF == 5
-                {
-                    let error = unsafe { rd64(at + 32) };
-                    let entity = Entity { a: unsafe { rd64(at + 40) }, b: unsafe { rd64(at + 48) } };
-                    unsafe { unpin(holder.as_mut_ptr(), std::ptr::null_mut()) };
-                    if error != 0 {
-                        return Err("the game refused it".into());
-                    }
-                    return if entity.valid() {
-                        Ok(entity)
-                    } else {
-                        Err("the task finished with no entity".into())
-                    };
-                }
-                unsafe { (hook.script_wait)(0) };
+            Ok(Pending::Task { holder, handle, frames: 0 })
+        }
+
+        /// The held task looked at once: its entity (and the task let go) when it is done.
+        unsafe fn check(&mut self, pending: &mut Pending) -> Option<Result<Entity, String>> {
+            let Pending::Task { holder, handle, .. } = pending else {
+                return None;
+            };
+            let (lo, _) = (unsafe { self.image() })?;
+            let at = unsafe { self.resolve(*handle) };
+            if at == 0 || !unsafe { readable(at, 0x40) } || (unsafe { rd64(at + 16) } >> 16) & 0xFF != 5 {
+                return None;
             }
-            // Releasing a running task corrupted the heap in ViceHook's tests:
-            // leave it held.
-            Err(format!("not done after {MAX_FRAMES} frames"))
+            let unpin: FnStrong = unsafe { std::mem::transmute(lo + UNPIN_RVA) };
+            let error = unsafe { rd64(at + 32) };
+            let entity = Entity { a: unsafe { rd64(at + 40) }, b: unsafe { rd64(at + 48) } };
+            unsafe { unpin(holder.as_mut_ptr(), std::ptr::null_mut()) };
+            *pending = Pending::Ready(Entity::default());
+            Some(if error != 0 {
+                Err("the game refused it".into())
+            } else if entity.valid() {
+                Ok(entity)
+            } else {
+                Err("the task finished with no entity".into())
+            })
         }
 
         /// Where the task's object is now: a strong handle moves with the GC.
@@ -2267,6 +2332,11 @@ mod create {
         }
 
         unsafe fn new_vehicle(&mut self, hook: &Hook, key: u64, p: [f32; 3], heading: f32) -> Result<Entity, String> {
+            let task = unsafe { self.launch_vehicle(hook, key, p, heading) }?;
+            unsafe { self.finish(hook, task) }
+        }
+
+        unsafe fn launch_vehicle(&mut self, hook: &Hook, key: u64, p: [f32; 3], heading: f32) -> Result<u64, String> {
             let Some((lo, _)) = (unsafe { self.image() }) else {
                 return Err("the game image was not found".into());
             };
@@ -2300,8 +2370,7 @@ mod create {
                 unsafe { (hook.native_push)(cell) };
             }
             let ret = unsafe { (hook.native_call)() };
-            let task = if ret.is_null() { 0 } else { unsafe { *ret } };
-            unsafe { self.finish(hook, task) }
+            Ok(if ret.is_null() { 0 } else { unsafe { *ret } })
         }
 
         /// The vehicle create-task token, cached per program like the ped one.
@@ -3938,6 +4007,15 @@ unsafe fn seat_driver(
     cfg: &Config,
     now: Instant,
 ) {
+    // LinkoArts: a driver's create under way, looked at once a pass.
+    if let Some(mut pending) = remote.driver_pending.take() {
+        match spawner.poll(&mut pending) {
+            None => remote.driver_pending = Some(pending),
+            Some(Ok(ped)) => unsafe { seat_made_driver(hook, remote, ped) },
+            Some(Err(why)) => spawn_note(hook, &format!("driver {DRIVER_MODEL}: {why}")),
+        }
+        return;
+    }
     if !cfg.drivers || remote.driver.is_some() || now < remote.driver_retry || !spawner.room() {
         return;
     }
@@ -3953,19 +4031,30 @@ unsafe fn seat_driver(
     if !unsafe { stream.ready(hook, key, now) } {
         return;
     }
-    match spawner.ped(hook, key, remote.seen.p, remote.seen.h) {
-        Ok(ped) => {
-            unsafe {
-                show_ped(hook, ped);
-                give_body(hook, ped);
-                give_gait(hook, ped);
-                sit_in(hook, ped, remote.entity, DRIVER_SEAT);
-            }
-            remote.driver = Some(ped);
-            log_line(hook, &format!("driver {DRIVER_MODEL} seated in 0x{key:016X}"));
-        }
+    match spawner.start_ped(hook, key, remote.seen.p, remote.seen.h) {
+        Ok(mut pending) => match spawner.poll(&mut pending) {
+            None => remote.driver_pending = Some(pending),
+            Some(Ok(ped)) => unsafe { seat_made_driver(hook, remote, ped) },
+            Some(Err(why)) => spawn_note(hook, &format!("driver {DRIVER_MODEL}: {why}")),
+        },
         Err(why) => spawn_note(hook, &format!("driver {DRIVER_MODEL}: {why}")),
     }
+}
+
+/// LinkoArts: a driver made for a replicated car, seated in it (or let go if the car went).
+unsafe fn seat_made_driver(hook: &Hook, remote: &mut Remote, ped: Entity) {
+    if !remote.entity.valid() {
+        unsafe { delete(hook, ped) };
+        return;
+    }
+    unsafe {
+        show_ped(hook, ped);
+        give_body(hook, ped);
+        give_gait(hook, ped);
+        sit_in(hook, ped, remote.entity, DRIVER_SEAT);
+    }
+    remote.driver = Some(ped);
+    log_line(hook, &format!("driver {DRIVER_MODEL} seated in a copy of the host's car"));
 }
 
 /// Drives, or carries, one of the host's cars: the driver follows the packets
@@ -4165,6 +4254,8 @@ unsafe fn ride_along(
 /// A remote player drawn in this world.
 struct Puppet {
     entity: Entity,
+    /// LinkoArts: the double's create under way (looked at once a pass), and the model it is of.
+    pending: Option<(create::Pending, u64)>,
     /// LinkoArts: the name the player goes by in the lobby (whose car a passenger names).
     name: String,
     /// LinkoArts: whose car this double sits in as a passenger, when it does.
@@ -4259,6 +4350,11 @@ struct Remote {
     next_check: Instant,
     /// LinkoArts: a police car's version and siren, as given to this copy (`world_sync`).
     look: world_sync::CopyLook,
+    /// LinkoArts: the copy's create, and its driver's, under way ([`create::Pending`]); when the
+    /// copy was made (one the game takes away soon after is not made again at once).
+    pending: Option<create::Pending>,
+    driver_pending: Option<create::Pending>,
+    made_at: Instant,
 }
 
 /// Takes a client's copy of one of the host's entities away: the car and the
@@ -4271,6 +4367,50 @@ unsafe fn retire(hook: &Hook, remote: &mut Remote) {
         }
     }
     remote.entity = Entity::default();
+    // LinkoArts: a create under way finishes in [`Neighbourhood::orphans`], and its entity goes.
+    if let Some(pending) = remote.pending.take() {
+        ORPHANS.with(|o| o.borrow_mut().push(pending));
+    }
+    if let Some(pending) = remote.driver_pending.take() {
+        ORPHANS.with(|o| o.borrow_mut().push(pending));
+    }
+}
+
+thread_local! {
+    /// LinkoArts: creates whose copy went before they were done: looked at each pass, and what
+    /// they make deleted at once.
+    static ORPHANS: std::cell::RefCell<Vec<create::Pending>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// LinkoArts: the creates left behind ([`ORPHANS`]) looked at once; what they made is deleted.
+unsafe fn let_orphans_go(hook: &Hook, spawner: &mut create::Spawner) {
+    ORPHANS.with(|o| {
+        o.borrow_mut().retain_mut(|pending| match spawner.poll(pending) {
+            None => true,
+            Some(Ok(entity)) => {
+                unsafe { delete(hook, entity) };
+                false
+            }
+            Some(Err(_)) => false,
+        })
+    });
+}
+
+/// LinkoArts: how far from this player a copy of another game's street (the host's peds and
+/// cars, the players' spawns) is made, and how much farther one is kept before it is taken away.
+/// The host's street came in 470 m away from a client, where the client's game has no world
+/// loaded: each copy was taken away by the game soon after it was made and made again 2 s later,
+/// a create (and a stutter) every few frames (`load: ... street in 829.7 ms`, 15.12).
+const DRAW_REACH: f32 = 150.0;
+const DRAW_SLACK: f32 = 30.0;
+/// A copy the game took away within this of being made waits [`GONE_WAIT`] to be made again.
+const GONE_SOON: Duration = Duration::from_secs(10);
+const GONE_WAIT: Duration = Duration::from_secs(15);
+/// At most this many creates under way at once for one street.
+const PENDING_MOST: usize = 4;
+
+fn flat_apart(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
 
 /// The models the puppets need in memory, asked for once a second until the
@@ -4452,7 +4592,8 @@ impl Neighbourhood {
         now: Instant,
     ) {
         let list = shared.remotes_stamped();
-        unsafe { self.follow_list(hook, spawner, cfg, list, !cfg.local_population, dt, now) };
+        let me = shared.local().map(|l| l.p);
+        unsafe { self.follow_list(hook, spawner, cfg, list, !cfg.local_population, me, dt, now) };
     }
 
     /// The puppets this copy has drawn: the peds, the cars and their drivers.
@@ -4475,16 +4616,22 @@ impl Neighbourhood {
         cfg: &Config,
         list: Option<(Vec<entities::Seen>, Instant)>,
         quiet: bool,
+        me: Option<[f32; 3]>,
         dt: f32,
         now: Instant,
     ) {
+        unsafe { let_orphans_go(hook, spawner) };
         if !cfg.entities {
             return;
         }
+        // LinkoArts: within reach of this player (no player yet: everything).
+        let near = |p: [f32; 3], reach: f32| me.is_none_or(|m| flat_apart(m, p) <= reach);
         // The client's own city goes quiet only while the host's world is
         // actually coming in: alone, or with the host gone, it is its own again.
+        // LinkoArts: and only where the host's street is drawn, near this player: a host far
+        // away left the client's own street empty.
         let hearing = self.heard.map(|at| now.duration_since(at) < HEARD_EVERY).unwrap_or(false);
-        if quiet && hearing {
+        if quiet && hearing && self.puppets.values().any(|r| near(r.seen.p, DRAW_REACH)) {
             unsafe { quiet_city(hook) };
         }
         match list {
@@ -4533,6 +4680,9 @@ impl Neighbourhood {
                                     fresh: true,
                                     next_check: now,
                                     look: world_sync::CopyLook::default(),
+                                    pending: None,
+                                    driver_pending: None,
+                                    made_at: now,
                                 },
                             );
                         }
@@ -4578,9 +4728,30 @@ impl Neighbourhood {
         // One weapon given per pass: a give waits on the game for a few frames,
         // and a street of armed peds must not hold the fiber for seconds.
         let mut arming = 0u32;
+        // LinkoArts: creates under way, and copies taken away this pass (a delete is not free).
+        let mut under_way = puppets.values().filter(|r| r.pending.is_some()).count();
+        let mut dropped = 0usize;
         for remote in puppets.values_mut() {
-            if !remote.entity.valid() {
-                if now < remote.retry || !spawner.room() {
+            // LinkoArts: a create started on an earlier pass, looked at once.
+            let mut made = None;
+            if let Some(mut pending) = remote.pending.take() {
+                match spawner.poll(&mut pending) {
+                    None => {
+                        remote.pending = Some(pending);
+                        continue;
+                    }
+                    Some(done) => made = Some(done),
+                }
+            }
+            if made.is_none() && remote.entity.valid() && !near(remote.seen.p, DRAW_REACH + DRAW_SLACK) && dropped < 2 {
+                // Gone out of reach: taken away, made again when it comes back.
+                dropped += 1;
+                unsafe { retire(hook, remote) };
+                remote.retry = now;
+                continue;
+            }
+            if made.is_none() && !remote.entity.valid() {
+                if now < remote.retry || !spawner.room() || under_way >= PENDING_MOST || !near(remote.seen.p, DRAW_REACH) {
                     continue;
                 }
                 remote.retry = now + Duration::from_secs(2);
@@ -4588,11 +4759,32 @@ impl Neighbourhood {
                 if !unsafe { stream.ready(hook, model, now) } {
                     continue;
                 }
-                let made = if remote.seen.k == entities::VEHICLE {
-                    spawner.vehicle(hook, model, remote.seen.p, remote.seen.h)
+                let started = if remote.seen.k == entities::VEHICLE {
+                    spawner.start_vehicle(hook, model, remote.seen.p, remote.seen.h)
                 } else {
-                    spawner.ped(hook, model, remote.seen.p, remote.seen.h)
+                    spawner.start_ped(hook, model, remote.seen.p, remote.seen.h)
                 };
+                match started {
+                    Ok(mut pending) => match spawner.poll(&mut pending) {
+                        None => {
+                            under_way += 1;
+                            remote.pending = Some(pending);
+                            continue;
+                        }
+                        Some(done) => made = Some(done),
+                    },
+                    Err(why) => made = Some(Err(why)),
+                }
+            }
+            if let Some(made) = made {
+                let model = remote.seen.model();
+                // Done after the copy went out of reach: not kept.
+                if let Ok(entity) = &made
+                    && !near(remote.seen.p, DRAW_REACH + DRAW_SLACK)
+                {
+                    unsafe { delete(hook, *entity) };
+                    continue;
+                }
                 match made {
                     Ok(entity) => {
                         unsafe {
@@ -4619,6 +4811,7 @@ impl Neighbourhood {
                         remote.walk = Walk::new(remote.seen.p, now);
                         remote.fresh = true;
                         remote.next_check = now;
+                        remote.made_at = now;
                     }
                     Err(why) => spawn_note(hook, &format!("entity 0x{model:016X}: {why}")),
                 }
@@ -4635,6 +4828,10 @@ impl Neighbourhood {
             if !unsafe { exists(hook, remote.entity) } {
                 remote.entity = Entity::default();
                 remote.driver = None;
+                // LinkoArts: the game took it away soon after it was made: not again at once.
+                if now.duration_since(remote.made_at) < GONE_SOON {
+                    remote.retry = now + GONE_WAIT;
+                }
                 continue;
             }
             if remote.seen.k == entities::VEHICLE {
@@ -4799,14 +4996,15 @@ impl Spawns {
         now: Instant,
     ) {
         let fresh = shared.peer_spawns();
+        let me = shared.local().map(|l| l.p);
         for (uid, list, at) in &fresh {
             let crowd = self.crowds.entry(uid.clone()).or_insert_with(Neighbourhood::new);
-            unsafe { crowd.follow_list(hook, spawner, cfg, Some((list.clone(), *at)), false, dt, now) };
+            unsafe { crowd.follow_list(hook, spawner, cfg, Some((list.clone(), *at)), false, me, dt, now) };
         }
         for (uid, crowd) in self.crowds.iter_mut() {
             if !fresh.iter().any(|(u, _, _)| u == uid) {
                 // Gone quiet: the puppets stay a moment, then go (as the host's street does).
-                unsafe { crowd.follow_list(hook, spawner, cfg, None, false, dt, now) };
+                unsafe { crowd.follow_list(hook, spawner, cfg, None, false, me, dt, now) };
             }
         }
         self.crowds.retain(|_, crowd| crowd.heard.is_some() || !crowd.puppets.is_empty());
@@ -5586,6 +5784,7 @@ unsafe fn tick(
     for (uid, peer) in &peers {
         let puppet = puppets.entry(uid.clone()).or_insert(Puppet {
             entity: Entity::default(),
+            pending: None,
             name: peer.name.clone(),
             passenger_of: None,
             p: peer.p,
@@ -5651,9 +5850,27 @@ unsafe fn tick(
                 // Ten seconds and the player's model is not in memory: draw the usual one.
                 puppet.refused = wanted;
             }
-            if streamed && now >= puppet.retry {
+            // LinkoArts: the create runs over the next passes instead of holding this one
+            // (`load: ... players 231.4 ms`, 15.12).
+            let mut made = None;
+            if let Some((mut pending, of)) = puppet.pending.take() {
+                match spawner.poll(&mut pending) {
+                    None => puppet.pending = Some((pending, of)),
+                    Some(Ok(entity)) if of != key => unsafe { delete(hook, entity) },
+                    Some(done) => made = Some(done),
+                }
+            } else if streamed && now >= puppet.retry {
                 puppet.retry = now + Duration::from_secs(3);
-                match spawner.ped(hook, key, peer.p, peer.h) {
+                match spawner.start_ped(hook, key, peer.p, peer.h) {
+                    Ok(mut pending) => match spawner.poll(&mut pending) {
+                        None => puppet.pending = Some((pending, key)),
+                        Some(done) => made = Some(done),
+                    },
+                    Err(why) => made = Some(Err(why)),
+                }
+            }
+            if let Some(made) = made {
+                match made {
                     Ok(entity) => {
                         puppet.model = wanted;
                         unsafe {
@@ -6081,6 +6298,9 @@ unsafe fn tick(
             if let Some(car) = puppet.ride {
                 delete(hook, car);
             }
+        }
+        if let Some((pending, _)) = puppet.pending.take() {
+            ORPHANS.with(|o| o.borrow_mut().push(pending));
         }
         false
     });

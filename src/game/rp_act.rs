@@ -74,6 +74,12 @@ const SET_BLIP_SPRITE: u64 = 0xF812_ADA3_8B08_B2CD;
 /// radius, flag), VISE's notes (`cam-hud-streaming-1.0.2.1.md`).
 const BLIP_ADD_FOR_RADIUS: u64 = 0x15C3_45EF_BC2E_D6F4;
 const MARKS_EVERY: Duration = Duration::from_millis(500);
+/// LinkoArts: the marks are first put this long after the player is in an RP world (marks put the
+/// moment the script thread first ran, before the game had put the player back, were said
+/// «shown» and never seen on the map, 15.12), and looked for every [`BLIPS_CHECK`]: one the game
+/// took away is put again.
+const MARKS_AFTER: Duration = Duration::from_secs(5);
+const BLIPS_CHECK: Duration = Duration::from_secs(5);
 /// The game's own arrest («Задержан»: the player taken to a station) is not the RP server's (the
 /// owner, 15.12: «делаем полностью своё»): the law may not arrest this player (`LAW::
 /// _SET_CAN_LAW_ARREST_PED`, a ped's flag the game's scripts may set back, so set again every
@@ -109,6 +115,9 @@ pub(super) struct RpAct {
     /// The areas on the map (`crate::rppanel`), each with its blip.
     areas: Vec<(crate::rppanel::Mark, u32)>,
     next_marks: Option<Instant>,
+    /// LinkoArts: since when this player is in an RP world, and when the marks are next looked for.
+    rp_since: Option<Instant>,
+    next_blips_check: Option<Instant>,
     /// The law's arrest turned off (and when it is set again), an arrest reset (logged once a
     /// second at most), and the stars the server was last told.
     next_law: Option<Instant>,
@@ -119,6 +128,23 @@ pub(super) struct RpAct {
     /// In handcuffs: the game's flag is set; the controls cut off.
     cuffed: bool,
     cuff_controls: Vec<u64>,
+}
+
+/// LinkoArts: one mark put on the map (its style, its icon); the blip, 0 when the game has none.
+unsafe fn put_mark(hook: &Hook, m: &(&'static str, [f32; 2], String)) -> u32 {
+    let [xy, z] = pack([m.1[0], m.1[1], 0.0]);
+    let (style, icon) = mark_style(m.0);
+    let style = u64::from(crate::model::joaat(style));
+    let blip = unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) } as u32;
+    let there = blip != 0 && unsafe { cell(hook, DOES_BLIP_EXIST, &[u64::from(blip)]) } & 0xFF != 0;
+    if !there {
+        log_line(hook, &format!("rp: not marked on the map: {} {} ({:.0} {:.0})", m.0, m.2, m.1[0], m.1[1]));
+        return 0;
+    }
+    if let Some(icon) = icon {
+        unsafe { call(hook, SET_BLIP_SPRITE, &[u64::from(blip), u64::from(crate::model::joaat(icon)), 0]) };
+    }
+    blip
 }
 
 /// Lays a ped down where it is: the passed-out scenario, with empty hands.
@@ -149,6 +175,10 @@ impl RpAct {
             return;
         }
         self.next_marks = Some(now + MARKS_EVERY);
+        let since = *self.rp_since.get_or_insert(now);
+        if now < since + MARKS_AFTER {
+            return;
+        }
         let areas: Vec<_> = crate::rppanel::marks().into_iter().filter(|m| m.radius.is_some()).collect();
         if areas.len() != self.areas.len() || areas.iter().zip(&self.areas).any(|(w, (m, _))| w != m) {
             unsafe { self.unarea(hook) };
@@ -164,21 +194,32 @@ impl RpAct {
         }
         let want = crate::rp::marks(now);
         if want.len() == self.marks.len() && want.iter().zip(&self.marks).all(|(w, (m, _))| w == m) {
+            // LinkoArts: the same marks: the ones the game took away are put again.
+            if self.next_blips_check.is_none_or(|t| now >= t) {
+                self.next_blips_check = Some(now + BLIPS_CHECK);
+                let mut again = 0;
+                for (m, blip) in self.marks.iter_mut() {
+                    if *blip != 0 && unsafe { cell(hook, DOES_BLIP_EXIST, &[u64::from(*blip)]) } & 0xFF != 0 {
+                        continue;
+                    }
+                    *blip = unsafe { put_mark(hook, m) };
+                    again += 1;
+                }
+                if again > 0 {
+                    log_line(hook, &format!("rp: {again} of {} marks were gone from the map: put again", self.marks.len()));
+                }
+            }
             return;
         }
         unsafe { self.unmark(hook) };
+        let mut shown = 0;
         for m in want {
-            let [xy, z] = pack([m.1[0], m.1[1], 0.0]);
-            let (style, icon) = mark_style(m.0);
-            let style = u64::from(crate::model::joaat(style));
-            let blip = unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) } as u32;
-            let there = blip != 0 && unsafe { cell(hook, DOES_BLIP_EXIST, &[u64::from(blip)]) } & 0xFF != 0;
-            if there && let Some(icon) = icon {
-                unsafe { call(hook, SET_BLIP_SPRITE, &[u64::from(blip), u64::from(crate::model::joaat(icon)), 0]) };
-            }
-            log_line(hook, &format!("rp: marked on the map: {} {} ({:.0} {:.0}): {}", m.0, m.2, m.1[0], m.1[1], if there { "shown" } else { "not shown" }));
-            self.marks.push((m, if there { blip } else { 0 }));
+            let blip = unsafe { put_mark(hook, &m) };
+            shown += usize::from(blip != 0);
+            self.marks.push((m, blip));
         }
+        self.next_blips_check = Some(now + BLIPS_CHECK);
+        log_line(hook, &format!("rp: marked on the map: {shown} of {} places", self.marks.len()));
     }
 
     unsafe fn unarea(&mut self, hook: &Hook) {
@@ -269,6 +310,7 @@ impl RpAct {
             self.hospital = None;
             unsafe { self.unmark(hook) };
             unsafe { self.unarea(hook) };
+            self.rp_since = None;
             // The game's arrest back as the game has it.
             if self.law_off {
                 let [a, b] = ped.cells();

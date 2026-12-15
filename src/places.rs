@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use std::sync::Mutex;
 
 /// How far a place's sign is seen, metres; nearer than [`SIGN_FULL`] it is drawn whole.
-pub const SIGN_RANGE: f32 = 80.0;
-pub const SIGN_FULL: f32 = 50.0;
+pub const SIGN_RANGE: f32 = 45.0;
+pub const SIGN_FULL: f32 = 30.0;
 /// The most places kept from the server.
 const MOST: usize = 200;
 /// The most distinct ops a server's places may name (each kept for the life of the game).

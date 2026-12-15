@@ -10,6 +10,39 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.26: no stutter from another player's street; RP places drawn only where they are seen
+
+The owner's test on the RP server (15.12, rp-law 1a98dde, build 0.48.30):
+- **The stutter** (`load: … the longest 830.2 ms; the slowest parts: street in 829.7 ms`, then 200–400 ms every
+  10 s) was not the RP places: it was the copies of the host's street. The host played 470 m away; each of its
+  24 peds and cars was made there, where this game has no world loaded, taken away by the game soon after and
+  made again 2 s later, each create holding the mod's pass for its frames. Now the copies of the host's street
+  and of the players' spawns are made only within 150 m of the player (taken away past 180 m), one the game
+  takes away within 10 s of being made waits 15 s, and this game's own street is quieted only when the host's is
+  drawn near. The creates (those copies, their drivers, the other players' doubles) run over the next passes
+  instead of waiting frame by frame inside one (`players 231 ms` too).
+- **Signs and rings**: the game's projection answers for a point behind the camera or off the screen too,
+  pressed to the screen's edge: a sign at the bottom all the time (even in the pause menu), «…а Джейсона» cut at
+  the left, a ring's dots over the sky and through houses. A point is now drawn only in front of the rendered
+  camera and inside the screen; a sign only within 45 m (whole to 30 m) and with nothing between the camera and
+  it (a line-of-sight probe a place every 0.2 s, at most 2 a pass), fading in and out instead of blinking; the
+  ring only within 25 m and in sight, with a light of the place's colour on the ground under it (the game's own,
+  hidden by walls). Nothing is drawn while the game's clock stands (pause).
+- **Reachable points**: a place's point is put on the ground near the player's level (from the server's height
+  and from the player's, the one nearest the player); the key works within 3 m of it (the server's radius when
+  smaller) and 2.5 m in height; the sign is 1 m over the point. The log says each point found near
+  (`places: <name> (x y): the point on the ground at z … (the server's z …)`), for the server's coordinates.
+- **Marks on the map**: first put 5 s after the player is in the RP world (the ones put the moment the script
+  thread first ran were said «shown» and never seen), looked for every 5 s and put again when the game took them
+  away (`rp: N of M marks were gone from the map: put again`). One line for all (`rp: marked on the map: 73 of 73
+  places`). A blip's own name is not possible (no native for it on 1.0.2.1).
+- **Mur tokens**: after a sign-in by the server's token, MurCHAT's balance comes in a `profile` a moment later;
+  when it came while the mod waited for the lobby's answer it was dropped (`[account] mur_tokens=` empty,
+  «Mur-токены —» in Home). What comes in that wait (`profile`, `notice`, `places`, `char`, `homes`, `chat`) is now
+  handled as the session starts.
+- Checked with a bot against server-core 1a98dde and a MurCHAT stand-in: the balance there after each of 6 sign-ins
+  by the server's token. The rest is the game's: to check in game.
+
 ### linkoarts.25: «Нет входа на сервер» once, and a wait for the launcher's token
 
 - A server that wants a sign-in, with no token at all in this game: «Нет входа на сервер: откройте лаунчер,
