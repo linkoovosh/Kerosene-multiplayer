@@ -202,6 +202,9 @@ pub struct JobNow {
     /// (`job.point.action`, `crate::places`); `None`: arriving is enough.
     pub z: Option<f32>,
     pub use_: Option<crate::places::Use>,
+    /// server-core's `step` (`go`, `hold`) and `hint`, when it says them.
+    pub step: String,
+    pub hint: String,
 }
 
 /// A number that grows with each change of the job's point, a reset too (the fiber's mark on the
@@ -233,6 +236,7 @@ pub fn welcome(payload: Option<&Value>) {
     let prices = payload.and_then(|w| w.get("rp")).cloned();
     // The places (`crate::places`): the server's list, or none off an RP server.
     crate::places::set_list(if rp { prices.as_ref().and_then(|p| p.get("places")) } else { None });
+    crate::rppanel::welcome(if rp { prices.as_ref() } else { None });
     state(|s| {
         if !rp {
             *s = State::default();
@@ -392,6 +396,65 @@ pub fn take_downed() -> bool {
 }
 
 /// The fiber: raise the player now (once).
+/// The convoy (world-sync's contract): `escort {by: {uid, name} | null}` — this player follows a
+/// policeman; `seat {in: {uid, name} | null, seat}` — this player sits in that policeman's car.
+static CONVOY: Mutex<(Option<(String, String)>, Option<(String, i32)>)> = Mutex::new((None, None));
+
+fn who_of(v: Option<&Value>) -> Option<(String, String)> {
+    let v = v?;
+    let uid = text_of(v, "uid");
+    (!uid.is_empty()).then(|| (uid, text_of(v, "name")))
+}
+
+pub fn escort(payload: &Value) {
+    let by = who_of(payload.get("by"));
+    if let Some((_, name)) = &by {
+        crate::chat::local("warn", "Полиция", &format!("{name} ведёт вас за собой"));
+    }
+    CONVOY.lock().unwrap_or_else(|e| e.into_inner()).0 = by;
+}
+
+pub fn seat(payload: &Value) {
+    let by = who_of(payload.get("in")).map(|(uid, _)| (uid, payload.get("seat").and_then(Value::as_i64).unwrap_or(1).clamp(0, 6) as i32));
+    CONVOY.lock().unwrap_or_else(|e| e.into_inner()).1 = by;
+}
+
+/// The fiber: whom this player follows, and whose car (and seat) they sit in.
+pub fn convoy() -> (Option<String>, Option<(String, i32)>) {
+    if !is_rp() {
+        return (None, None);
+    }
+    let c = CONVOY.lock().unwrap_or_else(|e| e.into_inner());
+    (c.0.as_ref().map(|(u, _)| u.clone()), c.1.clone())
+}
+
+/// Seated by the police: the cuffs leave this player in the car.
+pub fn seated() -> bool {
+    convoy().1.is_some()
+}
+
+/// server-core's `heal {}` (a hospital's care): the fiber restores the health.
+static HEAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The fiber: this player's stars changed; the server is told (`wanted {stars}`, world-sync's
+/// contract: the police's search circle is the server's).
+pub fn stars_changed(n: i32) {
+    state(|s| {
+        if s.rp && s.me.is_some() {
+            s.outbox.retain(|(op, _)| *op != "wanted");
+            s.outbox.push_back(("wanted", serde_json::json!({ "stars": n.clamp(0, 6) })));
+        }
+    });
+}
+
+pub fn heal_now() {
+    HEAL.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn take_heal() -> bool {
+    HEAL.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn take_raise() -> bool {
     state(|s| std::mem::take(&mut s.raise))
 }
@@ -462,7 +525,9 @@ pub fn status_text(now: Instant) -> String {
         }
         // What the shift asks now (`crate::places`, F10 0.48.26's hint).
         let job_place = s.job.as_ref().map(place_of);
-        t.push_str(&crate::places::job_keys(job_place.as_ref()));
+        t.push_str(&crate::places::job_keys(job_place.as_ref(), s.job.as_ref().map(|j| (j.step.as_str(), j.hint.as_str()))));
+        t.push_str(&crate::places::rp_keys());
+        t.push_str(&crate::rppanel::rp_keys());
         // The city's (`crate::rpcity`): the faction and the duty, cuffs, the home, the taxi.
         t.push_str(&crate::rpcity::rp_keys());
 
@@ -497,6 +562,7 @@ pub fn status_text(now: Instant) -> String {
         }
         t.push_str(&crate::rpcity::sections());
         t.push_str(&crate::places::sections(job_place));
+        t.push_str(&crate::rppanel::sections(crate::places::me()));
         for (id, title) in &s.job_kinds {
             t.push_str(&format!("[rp_job_kind]\nid={}\ntitle={}\n", line(id), line(title)));
         }
@@ -670,6 +736,10 @@ pub fn character(c: &Value) {
             if in_faction {
                 s.outbox.push_back(("faction", serde_json::json!({})));
             }
+        }
+        // Home's «Недвижимость» and «Гараж» (`crate::rppanel`): their lists, once.
+        if s.rp {
+            s.outbox.extend(crate::rppanel::first_asks());
         }
         if before.is_none_or(|b| b != money(&me)) {
             s.log_want = true;
@@ -986,13 +1056,17 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
             }
             other => match crate::rpcity::request(other, &get, &s.near, &s.tags) {
                 Some(r) => r?,
-                None => return Err("unknown command".into()),
+                // F10's orders sent through as they are (`crate::rppanel`).
+                None => match crate::rppanel::request(other, fields) {
+                    Some(r) => r,
+                    None => return Err("unknown command".into()),
+                },
             },
         };
         payload["rid"] = Value::from(id);
         s.outbox.push_back((op, payload));
         // A list asked for (homes, contacts, the faction) is answered by the list itself, no `ok`.
-        if matches!(op, "homes" | "contacts" | "faction") {
+        if matches!(op, "homes" | "contacts" | "faction") || crate::rppanel::is_list(op) {
             s.answer = format!("{id}:{cmd}:ok");
             s.answer_text.clear();
             return Ok(());
@@ -1055,6 +1129,28 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
     if rid.is_empty() && op.is_empty() {
         return false;
     }
+    // A car out of one's garage (server-core's `ok {op: "vehicle_spawn", model, plate, name}`): put
+    // beside the player as a bought car is (`crate::perks`'s spawn).
+    if error.is_none()
+        && op == "vehicle_spawn"
+        && let Some(model) = payload.get("model").and_then(Value::as_str)
+    {
+        crate::perks::granted(&serde_json::json!({ "item": "spawn_car", "arg": model, "grant": format!("garage-{rid}") }));
+    }
+    // A refusal `too_far` with the place to go (server-core's places): its waypoint.
+    if error == Some("too_far")
+        && let Some(place) = payload.get("place")
+    {
+        crate::places::mark_at(place);
+    }
+    // A place's key (`crate::places`): not waited for; a refusal is said in the chat.
+    if rid.starts_with("chat-place-") {
+        if let Some(code) = error {
+            let text = text_of(payload, "message");
+            crate::chat::local("warn", "Место", if text.is_empty() { code } else { &text });
+        }
+        return true;
+    }
     state(|s| {
         // By `rid`; an answer without one (`offer_answer`'s, 14.12) by its op.
         // The money log asked for too soon (`rate_limited`): asked again [`LOG_EVERY`] after the
@@ -1113,6 +1209,8 @@ pub fn reset() {
     state(|s| *s = State::default());
     crate::rpcity::reset();
     crate::places::reset();
+    crate::rppanel::reset();
+    *CONVOY.lock().unwrap_or_else(|e| e.into_inner()) = (None, None);
     job_moved();
 }
 
@@ -1126,6 +1224,8 @@ pub fn job(payload: &Value) {
         let z = crate::places::at_of(point.and_then(|p| p.get("pos"))).and_then(|(_, z)| z);
         let num = |k: &str| payload.get(k).and_then(Value::as_i64);
         JobNow {
+            step: text_of(payload, "step"),
+            hint: text_of(payload, "hint"),
             z,
             use_: point.and_then(|p| crate::places::use_of(p, "доставить заказ")),
             job: text_of(payload, "job"),
@@ -1216,6 +1316,8 @@ pub fn marks(now: Instant) -> Vec<(&'static str, [f32; 2], String)> {
     let mut out: Vec<_> = job_point().1.into_iter().map(|(at, name)| ("job", at, name)).collect();
     out.extend(crate::rpcity::marks(now));
     out.extend(crate::places::map_marks());
+    // A panel's marks (`crate::rppanel`) that are places; its areas are the fiber's own.
+    out.extend(crate::rppanel::marks().into_iter().filter(|m| m.radius.is_none()).map(|m| (crate::places::map_kind(&m.kind), m.at, m.name)));
     out
 }
 

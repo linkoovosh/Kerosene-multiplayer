@@ -140,8 +140,8 @@ impl PlacesAct {
             && self.arrived != Some(j.at)
         {
             self.arrived = Some(j.at);
-            let what = j.use_.as_ref().map_or("ждите оплату".to_string(), |u| format!("зажмите {} — {}", u.key, u.prompt));
-            unsafe { say(hook, &format!("Вы на месте: {what}")) };
+            let what = j.use_.as_ref().map_or("ждите оплату".to_string(), crate::places::prompt_line);
+            unsafe { say(hook, &format!("Вы на месте. {what}")) };
         }
 
         // The signs and the rings, the far ones first (the near drawn over them).
@@ -206,7 +206,7 @@ impl PlacesAct {
             self.hold = None;
             0.0
         };
-        unsafe { prompt(hook, &u.key, &u.prompt, progress, waiting || self.let_go) };
+        unsafe { prompt(hook, &u.key, &crate::places::prompt_line(u), progress, waiting || self.let_go) };
     }
 }
 
@@ -235,7 +235,7 @@ unsafe fn prompt(hook: &Hook, key: &str, what: &str, progress: f32, done: bool) 
         let (kx, ky, kw, kh) = (left + 0.014, top + 0.011, 0.024, 0.036);
         rect(hook, kx, ky, kw, kh, 0xE9EEF7F0);
         text(hook, key, kx + kw * 0.5, ky + 0.004, 0.024, 0x080B12FF, 1);
-        let line = if done { format!("{what}: готово") } else { format!("Зажмите {key} — {what}") };
+        let line = if done { "Готово".to_string() } else { what.to_string() };
         text(hook, &line, kx + kw + 0.012, top + 0.017, 0.0175, ink::TEXT, 0);
         // How long it is held.
         let (bx, by, bw) = (left + 0.014, top + height - 0.008, width - 0.028);

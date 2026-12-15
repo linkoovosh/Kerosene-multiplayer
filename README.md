@@ -10,6 +10,26 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.23: no «Задержан» of the game's, the stars to the server, the convoy, the panel
+
+world-sync's contract «РП-полиция-выборы-панель-мод-договор»:
+- **The game's arrest off** on an RP server: the law may not arrest the player (`LAW::_SET_CAN_LAW_ARREST_PED`,
+  set again every 2 s), an arrest the game begins anyway is reset (`IS_PLAYER_BEING_ARRESTED` →
+  `RESET_PLAYER_ARREST_STATE`); the stars stay and go to the server (`wanted {stars}` when they change).
+- **The convoy**: `escort {by}` — the cuffed player keeps a step behind the policeman; `seat {in, seat}` —
+  in the back of the copy of his car (the cuffs no longer take a player out of it). The police's
+  `rp_escort` / `rp_seat` / `rp_unseat` and the chat's `/escort`, `/unescort`, `/seat`, `/unseat`; a
+  detainee's `/lawyer` and `/silent`.
+- **The panel** (`crate::rppanel`): `rp_panel {part, keys, sections, marks}` — whatever the server shows in
+  Home / F10 (elections, the licence test, applications, the arrest, the lawyer's calls, the suspects), with
+  `dist_m` from a section's `pos` and marks on the map; a mark with a `radius` is an area (the police's search
+  circle, `BLIP_ADD_FOR_RADIUS`). F10 0.48.26–0.48.27's orders go through as they are, without `rp_`.
+- **Property and the garage** as server-core's `estate.rs` sends them: `[rp_property]`, `[rp_owned]`,
+  `[rp_vehicle]`, `property`, `garage`; a car out of the garage (`ok vehicle_spawn {model}`) put beside the
+  player as a bought one is.
+- **server-core's places**: `label`, `step`/`hint`, `menu` (`[rp] open` for F10 to open the bank, the city
+  hall or the car shop), a refusal `too_far` with the place to go to (the waypoint), `heal {}`.
+
 ### linkoarts.22: the RP places in the world: rings, signs, the key to hold, the route
 
 `crate::places`, `game::places_act` (world-sync's contract, «РП-места-таблички-клавиши-мод-договор»):

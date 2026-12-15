@@ -31,6 +31,7 @@ mod wallet;
 mod story_debug;
 mod rp_act;
 mod places_act;
+mod convoy_act;
 mod look_act;
 mod hook_keys;
 
@@ -2809,6 +2810,8 @@ unsafe fn replay_shots(hook: &Hook, shared: &Shared, puppets: &HashMap<String, P
 static FIGHT: Mutex<Option<Fight>> = Mutex::new(None);
 /// LinkoArts: the RP places in the world (`places_act`).
 static PLACES: Mutex<Option<places_act::PlacesAct>> = Mutex::new(None);
+/// LinkoArts: the RP convoy, led and seated by the police (`convoy_act`).
+static CONVOY: Mutex<Option<convoy_act::ConvoyAct>> = Mutex::new(None);
 
 /// The copies made hurtable, the last hit on us (who, when), whether we were dead.
 #[derive(Default)]
@@ -6105,6 +6108,9 @@ unsafe fn tick(
         if let Ok(mut places) = PLACES.lock() {
             unsafe { places.get_or_insert_with(Default::default).tick(hook, ped, now) };
         }
+    }
+    if let Ok(mut convoy) = CONVOY.lock() {
+        unsafe { convoy.get_or_insert_with(Default::default).tick(hook, ped, puppets, now) };
     }
     part_done(12, &mut part_at);
     if !shared.previewing() {

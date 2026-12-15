@@ -164,7 +164,9 @@ pub fn send(ch: &str, text: &str) -> Result<(), String> {
 pub const HELP: &str = "/s — крикнуть, /w — шёпотом, /me — действие, /do — обстановка, /try — попытка, \
 /b — не в роли; /pass [имя] — показать паспорт, /pay <паспорт> <сумма> — перевод, /give <сумма> — наличные рядом; \
 /sms <паспорт> <текст>, /911 <текст> — полиция, /ems <текст> — медики, /taxi — вызвать такси; \
-полиция на службе: /cuff [имя], /uncuff [имя], /fine <паспорт> <сумма> <причина>";
+задержанному: /lawyer — потребовать адвоката, /silent — право молчать; \
+полиция на службе: /cuff [имя], /uncuff [имя], /escort [имя] — вести за собой, /seat [имя] — посадить в свою машину, \
+/unseat [имя] — высадить, /fine <паспорт> <сумма> <причина>";
 
 static CHAT_ORDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -194,6 +196,12 @@ pub fn command(rest: &str) -> Result<(), String> {
         }
         "cuff" => return rp_order("rp_cuff", &[("name", arg)]),
         "uncuff" => return rp_order("rp_uncuff", &[("name", arg)]),
+        "escort" => return rp_order("rp_escort", &[("name", arg), ("on", "1")]),
+        "unescort" => return rp_order("rp_escort", &[("name", arg), ("on", "0")]),
+        "seat" => return rp_order("rp_seat", &[("name", arg)]),
+        "unseat" => return rp_order("rp_unseat", &[("name", arg)]),
+        "lawyer" | "адвокат" => return rp_order("rp_lawyer_ask", &[]),
+        "silent" | "молчу" => return rp_order("rp_silent", &[("on", "1")]),
         "fine" => {
             // `/fine <паспорт> <сумма> <причина>`, or `/fine <сумма> <причина>` to the nearest.
             let words: Vec<&str> = arg.split_whitespace().collect();

@@ -70,7 +70,21 @@ fn mark_style(kind: &str) -> (&'static str, Option<&'static str>) {
 }
 /// A blip's icon in place of its style's own (Kerosene's `blips::setIcon`).
 const SET_BLIP_SPRITE: u64 = 0xF812_ADA3_8B08_B2CD;
+/// An area on the map (the police's search circle, `crate::rppanel`): (style, packed position,
+/// radius, flag), VISE's notes (`cam-hud-streaming-1.0.2.1.md`).
+const BLIP_ADD_FOR_RADIUS: u64 = 0x15C3_45EF_BC2E_D6F4;
 const MARKS_EVERY: Duration = Duration::from_millis(500);
+/// The game's own arrest («Задержан»: the player taken to a station) is not the RP server's (the
+/// owner, 15.12: «делаем полностью своё»): the law may not arrest this player (`LAW::
+/// _SET_CAN_LAW_ARREST_PED`, a ped's flag the game's scripts may set back, so set again every
+/// [`LAW_EVERY`]), and an arrest under way all the same is reset at once (`PLAYER::
+/// IS_PLAYER_BEING_ARRESTED`, `RESET_PLAYER_ARREST_STATE`; both take the ped on 1.0.2.1, VISE's
+/// notes). The stars stay; the server is told them ([`STARS_EVERY`]).
+const SET_CAN_LAW_ARREST_PED: u64 = 0x3F4D_07D3_293F_5738;
+const IS_PLAYER_BEING_ARRESTED: u64 = 0x9C3A_7C8B_37E7_C516;
+const RESET_PLAYER_ARREST_STATE: u64 = 0x3CE0_E8AF_ED6E_86CE;
+const LAW_EVERY: Duration = Duration::from_secs(2);
+const STARS_EVERY: Duration = Duration::from_millis(500);
 /// In handcuffs (`crate::rpcity`): the game's own cuffs flag, and no car, no weapon, no fight.
 const CUFF_PED: u64 = 0x6918_2E8B_867E_FC85;
 const UNCUFF_PED: u64 = 0x7078_03B0_98BF_90D3;
@@ -92,7 +106,16 @@ pub(super) struct RpAct {
     controls: Vec<u64>,
     /// What is marked on the map (`crate::rp::marks`), each with its blip, and when it is next looked at.
     marks: Vec<((&'static str, [f32; 2], String), u32)>,
+    /// The areas on the map (`crate::rppanel`), each with its blip.
+    areas: Vec<(crate::rppanel::Mark, u32)>,
     next_marks: Option<Instant>,
+    /// The law's arrest turned off (and when it is set again), an arrest reset (logged once a
+    /// second at most), and the stars the server was last told.
+    next_law: Option<Instant>,
+    law_off: bool,
+    reset_logged: Option<Instant>,
+    next_stars: Option<Instant>,
+    stars_told: Option<i32>,
     /// In handcuffs: the game's flag is set; the controls cut off.
     cuffed: bool,
     cuff_controls: Vec<u64>,
@@ -126,6 +149,19 @@ impl RpAct {
             return;
         }
         self.next_marks = Some(now + MARKS_EVERY);
+        let areas: Vec<_> = crate::rppanel::marks().into_iter().filter(|m| m.radius.is_some()).collect();
+        if areas.len() != self.areas.len() || areas.iter().zip(&self.areas).any(|(w, (m, _))| w != m) {
+            unsafe { self.unarea(hook) };
+            for a in areas {
+                let [xy, z] = pack([a.at[0], a.at[1], 0.0]);
+                let style = u64::from(crate::model::joaat(mark_style(crate::places::map_kind(&a.kind)).0));
+                let r = u64::from(a.radius.unwrap_or(50.0).to_bits());
+                let blip = unsafe { cell(hook, BLIP_ADD_FOR_RADIUS, &[style, xy, z, r, 0]) } as u32;
+                let there = blip != 0 && unsafe { cell(hook, DOES_BLIP_EXIST, &[u64::from(blip)]) } & 0xFF != 0;
+                log_line(hook, &format!("rp: an area on the map: {} {} r {:.0}: {}", a.kind, a.name, a.radius.unwrap_or(0.0), if there { "shown" } else { "not shown" }));
+                self.areas.push((a, if there { blip } else { 0 }));
+            }
+        }
         let want = crate::rp::marks(now);
         if want.len() == self.marks.len() && want.iter().zip(&self.marks).all(|(w, (m, _))| w == m) {
             return;
@@ -142,6 +178,15 @@ impl RpAct {
             }
             log_line(hook, &format!("rp: marked on the map: {} {} ({:.0} {:.0}): {}", m.0, m.2, m.1[0], m.1[1], if there { "shown" } else { "not shown" }));
             self.marks.push((m, if there { blip } else { 0 }));
+        }
+    }
+
+    unsafe fn unarea(&mut self, hook: &Hook) {
+        for (_, blip) in self.areas.drain(..) {
+            if blip != 0 {
+                let held: [u64; 2] = [u64::from(blip), 0];
+                unsafe { call(hook, REMOVE_BLIP, &[held.as_ptr() as u64]) };
+            }
         }
     }
 
@@ -177,8 +222,38 @@ impl RpAct {
             unsafe { call(hook, DISABLE_CONTROL_ACTION, &[0, c, 1]) };
         }
         unsafe { call(hook, id::SET_CURRENT_PED_WEAPON, &[a, b, UNARMED, 1, 0, 0, 0, 0]) };
-        if unsafe { vehicle_in(hook, ped) }.is_some() {
+        // Seated by the police (`crate::rp::seated`): the car is where a cuffed one is taken.
+        if !crate::rp::seated() && unsafe { vehicle_in(hook, ped) }.is_some() {
             unsafe { get_up(hook, ped) };
+        }
+    }
+
+    /// No «Задержан» of the game's on an RP server; the stars told to the server when they change.
+    unsafe fn no_busted(&mut self, hook: &Hook, ped: Entity, now: Instant) {
+        let [a, b] = ped.cells();
+        if self.next_law.is_none_or(|t| now >= t) {
+            self.next_law = Some(now + LAW_EVERY);
+            unsafe { call(hook, SET_CAN_LAW_ARREST_PED, &[a, b, 0]) };
+            if !self.law_off {
+                self.law_off = true;
+                log_line(hook, "rp: the game's arrest is off (the server's police arrest)");
+            }
+        }
+        if unsafe { cell(hook, IS_PLAYER_BEING_ARRESTED, &[a, b, 1]) } & 0xFF != 0 {
+            unsafe { call(hook, RESET_PLAYER_ARREST_STATE, &[a, b]) };
+            if self.reset_logged.is_none_or(|t| now >= t + Duration::from_secs(1)) {
+                self.reset_logged = Some(now);
+                log_line(hook, "rp: the game began an arrest: reset");
+            }
+        }
+        if self.next_stars.is_none_or(|t| now >= t) {
+            self.next_stars = Some(now + STARS_EVERY);
+            let n = unsafe { stars(hook) };
+            if self.stars_told != Some(n) {
+                self.stars_told = Some(n);
+                crate::rp::stars_changed(n);
+                log_line(hook, &format!("rp: wanted {n}"));
+            }
         }
     }
 
@@ -193,6 +268,16 @@ impl RpAct {
             }
             self.hospital = None;
             unsafe { self.unmark(hook) };
+            unsafe { self.unarea(hook) };
+            // The game's arrest back as the game has it.
+            if self.law_off {
+                let [a, b] = ped.cells();
+                unsafe { call(hook, SET_CAN_LAW_ARREST_PED, &[a, b, 1]) };
+                self.law_off = false;
+                self.next_law = None;
+                log_line(hook, "rp: the game's arrest is the game's again");
+            }
+            self.stars_told = None;
             if self.cuffed {
                 unsafe { self.cuffs(hook, ped) };
             }
@@ -200,6 +285,7 @@ impl RpAct {
         }
         unsafe { self.mark(hook, now) };
         unsafe { self.cuffs(hook, ped) };
+        unsafe { self.no_busted(hook, ped, now) };
         // The game's death: a knockout instead.
         if unsafe { dead_or_dying(hook, ped) } && self.raised_at.is_none_or(|at| now >= at + RAISE_EVERY) && crate::rp::fell(now) {
             self.raised_at = Some(now);
@@ -207,6 +293,11 @@ impl RpAct {
             unsafe { call(hook, RESURRECT_PED, &[a, b]) };
             self.lying = None;
             log_line(hook, &format!("rp: knocked out (raised in place: dead {})", unsafe { dead_or_dying(hook, ped) }));
+        }
+        // A hospital's care (server-core's `heal {}`): the health whole again.
+        if crate::rp::take_heal() {
+            unsafe { heal(hook, ped, 1.0) };
+            log_line(hook, "rp: healed at a hospital");
         }
         if crate::rp::take_raise() {
             unsafe { self.stand(hook, ped, Some(REVIVED_SHARE)) };

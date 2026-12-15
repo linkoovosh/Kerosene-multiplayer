@@ -491,6 +491,10 @@ pub fn request(
         },
         "rp_faction_kick" => Ok(("faction_kick", json!({ "passport": get("passport") }))),
         "rp_cuff" => who().map(|uid| ("cuff", json!({ "uid": uid }))),
+        // The convoy (world-sync's contract): lead a cuffed one, put them in one's car, take them out.
+        "rp_escort" => who().map(|uid| ("escort", json!({ "uid": uid, "on": on() }))),
+        "rp_seat" => who().map(|uid| ("seat", json!({ "uid": uid }))),
+        "rp_unseat" => who().map(|uid| ("unseat", json!({ "uid": uid }))),
         "rp_uncuff" => who().map(|uid| ("uncuff", json!({ "uid": uid }))),
         "rp_police_fine" => match int("amount").filter(|a| *a > 0) {
             None => Err("bad_amount".into()),

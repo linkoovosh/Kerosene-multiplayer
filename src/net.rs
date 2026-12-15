@@ -1524,6 +1524,33 @@ fn handle(
             crate::rpcity::homes(&message.payload);
             Ok(false)
         }
+        // LinkoArts: the convoy: led by a policeman, put in his car (`crate::rp`).
+        "escort" => {
+            crate::rp::escort(&message.payload);
+            Ok(false)
+        }
+        "seat" => {
+            crate::rp::seat(&message.payload);
+            Ok(false)
+        }
+        // LinkoArts: what the RP server shows in Home / F10 (`crate::rppanel`).
+        "rp_panel" => {
+            crate::rppanel::panel(&message.payload);
+            Ok(false)
+        }
+        "properties" => {
+            crate::rppanel::properties(&message.payload);
+            Ok(false)
+        }
+        "vehicles" => {
+            crate::rppanel::vehicles(&message.payload);
+            Ok(false)
+        }
+        // LinkoArts: a hospital's care (server-core's places): the fiber restores the health.
+        "heal" => {
+            crate::rp::heal_now();
+            Ok(false)
+        }
         // LinkoArts: the RP server's places, the whole list again (`crate::places`).
         "places" => {
             crate::places::set_list(message.payload.get("list"));

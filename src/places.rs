@@ -35,6 +35,9 @@ pub struct Use {
     pub key: String,
     pub hold_ms: u32,
     pub prompt: String,
+    /// A page of Home / F10 opened rather than an op sent (server-core's `menu`: `bank`,
+    /// `licenses`, `car_shop`).
+    pub menu: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +66,9 @@ struct State {
     /// A key held to its end, for the net thread to send: (op, payload).
     used: Vec<(&'static str, Value)>,
     used_seq: u64,
+    /// A page for Home / F10 to open (`[rp] open`), and how many were asked for.
+    open: String,
+    open_seq: u64,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -116,10 +122,18 @@ pub fn use_of(v: &Value, fallback_prompt: &str) -> Option<Use> {
     let action = op_of(v.get("action").and_then(Value::as_str)?)?;
     let key = Some(text_of(v, "key", 4).to_ascii_uppercase()).filter(|k| !k.is_empty()).unwrap_or_else(|| "E".into());
     let vk = vk_of(&key)?;
-    let args = v.get("args").filter(|a| a.is_object()).cloned().unwrap_or_else(|| json!({}));
+    let mut args = v.get("args").filter(|a| a.is_object()).cloned().unwrap_or_else(|| json!({}));
+    // server-core's job places carry the job beside the action (`job_start {job}`).
+    if let Some(job) = v.get("job").and_then(Value::as_str)
+        && args.get("job").is_none()
+    {
+        args["job"] = json!(job);
+    }
     let hold_ms = v.get("hold_ms").and_then(Value::as_u64).unwrap_or(1000).min(10_000) as u32;
-    let prompt = Some(text_of(v, "prompt", 80)).filter(|p| !p.is_empty()).unwrap_or_else(|| fallback_prompt.to_string());
-    Some(Use { action, args, vk, key, hold_ms, prompt })
+    // `prompt`, else server-core's `label` («Сдать заказ — зажмите E»), else the sign.
+    let prompt = [text_of(v, "prompt", 80), text_of(v, "label", 80)].into_iter().find(|p| !p.is_empty()).unwrap_or_else(|| fallback_prompt.to_string());
+    let menu = v.get("menu").and_then(Value::as_bool) == Some(true);
+    Some(Use { action, args, vk, key, hold_ms, prompt, menu })
 }
 
 /// `[x, y, z|null]`.
@@ -136,7 +150,8 @@ fn parse(v: &Value) -> Option<Place> {
     if id.is_empty() {
         return None;
     }
-    let sign = text_of(v, "sign", 120);
+    // `sign`, else server-core's `label`.
+    let sign = [text_of(v, "sign", 120), text_of(v, "label", 120)].into_iter().find(|s| !s.is_empty()).unwrap_or_default();
     Some(Place {
         kind: Some(text_of(v, "kind", 24).to_ascii_lowercase()).filter(|k| !k.is_empty()).unwrap_or_else(|| "place".into()),
         name: text_of(v, "name", 80),
@@ -187,8 +202,9 @@ pub fn map_kind(kind: &str) -> &'static str {
     match kind {
         "job" | "courier" | "trucker" => "job",
         "taxi" => "taxi",
-        "police" => "police",
+        "police" | "search" | "suspect" => "police",
         "jail" => "jail",
+        "lawyer" => "taxi_call",
         "ems" | "hospital" => "ems",
         "home" => "rent",
         "property" => "property",
@@ -211,8 +227,15 @@ pub fn map_marks() -> Vec<(&'static str, [f32; 2], String)> {
     joined(server, None, homes)
         .into_iter()
         .filter(|p| mine.as_deref() != Some(p.id.as_str()))
+        // Flats and houses for sale: signs and rings only (F10's `rp_mark` marks one), not a map full.
+        .filter(|p| p.kind != "property")
         .map(|p| (map_kind(&p.kind), p.at, p.name))
         .collect()
+}
+
+/// Where this player stood last (the fiber says).
+pub fn me() -> Option<[f32; 3]> {
+    state(|s| s.me)
 }
 
 /// The fiber: where this player stands.
@@ -249,16 +272,18 @@ pub fn sections(job: Option<Place>) -> String {
 
 /// What the shift asks of the player now (F10 0.48.26: `job_step`, `job_key`, `job_dist_m`,
 /// `job_hint`): `go` to the point, `hold` the key in it, `wait` in it for the server's pay.
-pub fn job_keys(job: Option<&Place>) -> String {
+/// The server's own `step` and `hint` (server-core's `job`) win over what is worked out here.
+pub fn job_keys(job: Option<&Place>, server: Option<(&str, &str)>) -> String {
     let me = state(|s| s.me);
     let Some(p) = job else { return "job_step=\njob_key=\njob_dist_m=\njob_hint=\n".into() };
     let d = me.map(|m| flat(p.at, m));
     let inside = d.is_some_and(|d| d <= p.radius);
     let key = p.use_.as_ref().map_or(String::new(), |u| u.key.clone());
-    let (step, hint) = match (&p.use_, inside) {
-        (_, false) => ("go", format!("Едьте к метке: {}", p.name)),
-        (Some(u), true) => ("hold", format!("Зажмите {} — {}", u.key, u.prompt)),
-        (None, true) => ("wait", "Вы на месте, ждите оплату".to_string()),
+    let (step, hint) = match (server, &p.use_, inside) {
+        (Some((step, hint)), _, _) if !step.is_empty() => (step, hint.to_string()),
+        (_, _, false) => ("go", format!("Едьте к метке: {}", p.name)),
+        (_, Some(u), true) => ("hold", prompt_line(u)),
+        (_, None, true) => ("wait", "Вы на месте, ждите оплату".to_string()),
     };
     format!("job_step={step}\njob_key={key}\njob_dist_m={}\njob_hint={}\n", d.map_or(String::new(), |d| format!("{:.0}", d)), line(&hint))
 }
@@ -268,6 +293,11 @@ pub fn job_keys(job: Option<&Place>) -> String {
 pub fn mark(what: &str, id: &str) -> Result<(), String> {
     if !matches!(what, "" | "place" | "property" | "vehicle") {
         return Err("no_place".into());
+    }
+    // A flat, a house or a garage of the server's lists (`crate::rppanel`), else a place.
+    if let Some((at, name)) = crate::rppanel::find(id).filter(|_| what != "place") {
+        state(|s| s.mark = Some((at, None, name)));
+        return Ok(());
     }
     let found = all().into_iter().find(|p| p.id == id).ok_or_else(|| "no_place".to_string())?;
     state(|s| s.mark = Some((found.at, found.z, found.name)));
@@ -279,8 +309,34 @@ pub fn take_mark() -> Option<([f32; 2], Option<f32>, String)> {
     state(|s| s.mark.take())
 }
 
-/// The fiber: a place's key was held to its end; its op goes to the server.
+/// The words the corner shows: the place's own when they already say the key («Сдать заказ —
+/// зажмите E»), else «Зажмите E — …».
+pub fn prompt_line(u: &Use) -> String {
+    if u.prompt.to_lowercase().contains("зажмите") { u.prompt.clone() } else { format!("Зажмите {} — {}", u.key, u.prompt) }
+}
+
+/// `[rp]`'s `open` (a page Home / F10 opens: `bank`, `licenses`, `car_shop`) and `open_seq`.
+pub fn rp_keys() -> String {
+    state(|s| format!("open={}\nopen_seq={}\n", s.open, s.open_seq))
+}
+
+/// A refusal `too_far` with the place to go to (server-core): marked as the waypoint.
+pub fn mark_at(v: &Value) {
+    if let Some((at, z)) = at_of(v.get("pos")) {
+        let name = text_of(v, "name", 80);
+        state(|s| s.mark = Some((at, z, name)));
+    }
+}
+
+/// The fiber: a place's key was held to its end; its op goes to the server (or its page opens).
 pub fn used(u: &Use, id: &str) {
+    if u.menu {
+        state(|s| {
+            s.open = u.action.to_string();
+            s.open_seq += 1;
+        });
+        return;
+    }
     let mut payload = u.args.clone();
     if !payload.is_object() {
         payload = json!({});
@@ -343,15 +399,42 @@ mod tests {
         // The RP state's lock: `crate::rp` and `crate::rpcity` share what is read here.
         let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset();
-        assert_eq!(job_keys(None), "job_step=\njob_key=\njob_dist_m=\njob_hint=\n");
+        assert_eq!(job_keys(None, None), "job_step=\njob_key=\njob_dist_m=\njob_hint=\n");
         let u = use_of(&json!({ "action": "job_deliver", "prompt": "доставить заказ" }), "");
         let mut p = Place { id: "job".into(), kind: "courier".into(), name: "Пристань".into(), sign: String::new(), at: [0.0, 0.0], z: None, radius: 10.0, kind_title: String::new(), use_: u };
         set_me([100.0, 0.0, 0.0]);
-        assert_eq!(job_keys(Some(&p)), "job_step=go\njob_key=E\njob_dist_m=100\njob_hint=Едьте к метке: Пристань\n");
+        assert_eq!(job_keys(Some(&p), None), "job_step=go\njob_key=E\njob_dist_m=100\njob_hint=Едьте к метке: Пристань\n");
         set_me([3.0, 4.0, 0.0]);
-        assert_eq!(job_keys(Some(&p)), "job_step=hold\njob_key=E\njob_dist_m=5\njob_hint=Зажмите E — доставить заказ\n");
+        assert_eq!(job_keys(Some(&p), None), "job_step=hold\njob_key=E\njob_dist_m=5\njob_hint=Зажмите E — доставить заказ\n");
         p.use_ = None;
-        assert_eq!(job_keys(Some(&p)), "job_step=wait\njob_key=\njob_dist_m=5\njob_hint=Вы на месте, ждите оплату\n");
+        assert_eq!(job_keys(Some(&p), None), "job_step=wait\njob_key=\njob_dist_m=5\njob_hint=Вы на месте, ждите оплату\n");
+        // The server's step and hint win.
+        assert_eq!(job_keys(Some(&p), Some(("hold", "Зажмите E, чтобы сдать заказ."))), "job_step=hold\njob_key=\njob_dist_m=5\njob_hint=Зажмите E, чтобы сдать заказ.\n");
+        reset();
+    }
+
+    #[test]
+    fn server_cores_places_their_label_job_and_menu() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        set_list(Some(&json!([
+            { "id": "courier_ocean", "kind": "courier", "step": "start", "job": "courier", "name": "Почта", "pos": [1.0, 2.0, null],
+              "radius": 6, "label": "Взять смену — зажмите E", "action": "job_start", "key": "E", "hold_ms": 1000 },
+            { "id": "bank_ocean", "kind": "bank", "name": "Банк", "pos": [3.0, 4.0, null], "radius": 5, "label": "Банк — зажмите E",
+              "action": "bank", "key": "E", "hold_ms": 1000, "menu": true }
+        ])));
+        let list = state(|s| s.server.clone());
+        let u = list[0].use_.clone().unwrap();
+        assert_eq!((list[0].sign.as_str(), prompt_line(&u).as_str()), ("Взять смену — зажмите E", "Взять смену — зажмите E"));
+        used(&u, "courier_ocean");
+        assert_eq!(take_used().map(|(op, p)| (op, p["job"].clone(), p["id"].clone())), Some(("job_start", json!("courier"), json!("courier_ocean"))));
+        // A menu: the page opens, nothing is sent.
+        used(list[1].use_.as_ref().unwrap(), "bank_ocean");
+        assert_eq!(take_used(), None);
+        assert_eq!(rp_keys(), "open=bank\nopen_seq=1\n");
+        // A refusal `too_far` with the place: its waypoint.
+        mark_at(&json!({ "id": "courier_ocean", "name": "Почта", "pos": [1.0, 2.0, null] }));
+        assert_eq!(take_mark(), Some(([1.0, 2.0], None, "Почта".to_string())));
         reset();
     }
 }
