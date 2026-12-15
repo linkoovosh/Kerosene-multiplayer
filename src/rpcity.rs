@@ -412,6 +412,9 @@ pub fn call_title(service: &str, kind: &str) -> &'static str {
         ("ems", _) => "Вызов медиков",
         ("fire", _) => "Вызов пожарных",
         ("taxi", _) => "Вызов такси",
+        ("mechanic", _) => "Вызов механика",
+        ("lawyer", _) => "Вызов адвоката",
+        ("news", _) => "Вызов СМИ",
         _ => "Вызов",
     }
 }
@@ -648,7 +651,10 @@ pub fn request(
         }
         "rp_call" => {
             let service = get("service").to_lowercase();
-            if SERVICES.contains(&service.as_str()) {
+            // The merged server takes the services' own (`police`, `ems`, `fire`, `ranger`, `taxi`,
+            // `mechanic`) and any faction's (`lawyer`, `news`, `calls.rs`): it says `bad_service`
+            // itself; here only a name that cannot be one is refused.
+            if !service.is_empty() && service.len() <= 24 && service.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
                 // What it is about, for the fire service (`fire`, `crash`, `water`); the server
                 // sends it to those who answer such calls.
                 let kind = get("kind").to_lowercase();
@@ -723,7 +729,11 @@ mod tests {
         assert_eq!(r("rp_call", &[("service", "EMS"), ("text", "Ранен")]), Some(Ok(("call", json!({ "service": "ems", "text": "Ранен" })))));
         assert_eq!(r("rp_call", &[("service", "fire"), ("kind", "Crash"), ("text", "Две машины")]), Some(Ok(("call", json!({ "service": "fire", "kind": "crash", "text": "Две машины" })))));
         assert_eq!(r("rp_call", &[("service", "ranger")]), Some(Ok(("call", json!({ "service": "ranger", "text": "" })))));
-        assert_eq!(r("rp_call", &[("service", "navy")]), Some(Err("bad_service".into())));
+        // Any faction's is the server's to take or refuse (`calls.rs`); a name that cannot be one is refused here.
+        assert_eq!(r("rp_call", &[("service", "lawyer"), ("text", "Нужна защита")]), Some(Ok(("call", json!({ "service": "lawyer", "text": "Нужна защита" })))));
+        assert_eq!(r("rp_call", &[("service", "Mechanic")]), Some(Ok(("call", json!({ "service": "mechanic", "text": "" })))));
+        assert_eq!(r("rp_call", &[("service", "")]), Some(Err("bad_service".into())));
+        assert_eq!(r("rp_call", &[("service", "полиция")]), Some(Err("bad_service".into())));
         assert_eq!(r("rp_duty", &[("on", "1")]), Some(Ok(("duty", json!({ "on": true })))));
         assert_eq!(r("rp_taxi_accept", &[("id", "4")]), Some(Ok(("taxi_accept", json!({ "id": 4 })))));
         assert_eq!(r("rp_rent", &[("id", "break_inn"), ("days", "3")]), Some(Ok(("rent", json!({ "id": "break_inn", "days": 3 })))));
