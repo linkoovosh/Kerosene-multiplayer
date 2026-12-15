@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 /// How long a call to the services stays marked on the map.
 pub const DISPATCH_SHOWN: Duration = Duration::from_secs(600);
 /// How many calls and SMS `status.ini` keeps.
-const DISPATCH_MOST: usize = 5;
+const DISPATCH_MOST: usize = 20;
 const SMS_MOST: usize = 20;
 /// The services a call goes to.
 pub const SERVICES: [&str; 3] = ["police", "ems", "taxi"];
@@ -79,7 +79,13 @@ struct State {
     homes_days_max: Option<i64>,
     contacts: Vec<(String, String, String)>,
     faction_title: String,
-    faction_online: Vec<(String, String, Option<i64>, bool)>,
+    /// The faction online: uid, name, passport, rank, on duty.
+    faction_online: Vec<(String, String, String, Option<i64>, bool)>,
+    /// The server has the taxi and the phone (`welcome.rp.taxi`, server-core 383d94c on).
+    taxi_there: bool,
+    /// This player drives a taxi (asked for, and confirmed by the server's `ok`).
+    taxi_duty: bool,
+    taxi_duty_asked: Option<bool>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -118,6 +124,28 @@ fn xy(p: Option<[f32; 2]>) -> (String, String) {
 /// Out of the RP server: nothing of its city stays.
 pub fn reset() {
     state(|s| *s = State::default());
+}
+
+/// `welcome.rp`: whether the server has the city's taxi (and with it the phone).
+pub fn welcome(rp: &Value) {
+    state(|s| s.taxi_there = rp.get("taxi").is_some_and(Value::is_object));
+}
+
+/// An order of the city answered (`crate::rp::answered`): a taxi's duty asked for is so now.
+pub fn answered(cmd: &str, ok: bool) {
+    if cmd == "rp_taxi_duty" {
+        state(|s| {
+            if let Some(on) = s.taxi_duty_asked.take()
+                && ok
+            {
+                s.taxi_duty = on;
+            }
+        });
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 /// `char`'s part: the faction, the rank, the duty, the home (each only when the `char` has it).
@@ -169,7 +197,10 @@ pub fn taxi(payload: &Value, me: &str) {
         fare: payload.get("fare").and_then(Value::as_i64),
         message: text_of(payload, "message"),
     };
-    state(|s| s.taxi = Some(t));
+    state(|s| {
+        s.taxi_there = true;
+        s.taxi = Some(t);
+    });
 }
 
 /// `taxi_calls {list: [{id, name, pos, dist_m, age_s}]}` (a driver on duty).
@@ -179,7 +210,11 @@ pub fn taxi_calls(payload: &Value) {
         .iter()
         .map(|c| (text_of(c, "id"), text_of(c, "name"), place(c.get("pos")), c.get("dist_m").and_then(Value::as_f64).map(|d| d.round() as i64), c.get("age_s").and_then(Value::as_i64)))
         .collect();
-    state(|s| s.taxi_calls = calls);
+    state(|s| {
+        // Only a driver on duty is sent them.
+        s.taxi_duty = true;
+        s.taxi_calls = calls;
+    });
 }
 
 /// `faction {id, title, rank, rank_title, on_duty, online: [{uid, name, rank, on_duty}]}`.
@@ -197,7 +232,7 @@ pub fn faction(payload: &Value) {
         }
         s.faction_online = online
             .iter()
-            .map(|m| (text_of(m, "uid"), text_of(m, "name"), m.get("rank").and_then(Value::as_i64), m.get("on_duty").and_then(Value::as_bool) == Some(true)))
+            .map(|m| (text_of(m, "uid"), text_of(m, "name"), text_of(m, "passport"), m.get("rank").and_then(Value::as_i64), m.get("on_duty").and_then(Value::as_bool) == Some(true)))
             .collect();
     });
 }
@@ -209,7 +244,9 @@ pub fn homes(payload: &Value) {
         s.homes = list.iter().map(|h| (text_of(h, "id"), text_of(h, "name"), place(h.get("pos")), h.get("price_day").and_then(Value::as_i64))).collect();
         s.homes_days_max = payload.get("days_max").and_then(Value::as_i64);
         if let Some(m) = payload.get("mine") {
-            s.home = m.is_object().then(|| (text_of(m, "id"), text_of(m, "name"), place(m.get("pos")), m.get("until").and_then(Value::as_i64)));
+            // `until`, else `left_s` from now.
+            let until = m.get("until").and_then(Value::as_i64).or_else(|| m.get("left_s").and_then(Value::as_i64).map(|l| unix_now() + l));
+            s.home = m.is_object().then(|| (text_of(m, "id"), text_of(m, "name"), place(m.get("pos")), until));
         }
     });
 }
@@ -302,7 +339,8 @@ pub fn marks(now: Instant) -> Vec<(&'static str, [f32; 2], String)> {
 /// `[rp]`'s keys: the faction and the duty, cuffs, the home, the taxi.
 pub fn rp_keys() -> String {
     state(|s| {
-        let mut t = format!(
+        let mut t = format!("taxi={}\ntaxi_duty={}\nphone={}\n", u8::from(s.taxi_there), u8::from(s.taxi_duty), u8::from(s.taxi_there));
+        t.push_str(&format!(
             "faction={}\nfaction_title={}\nrank={}\nrank_title={}\non_duty={}\ncuffed={}\ncuffed_by={}\n",
             s.faction,
             line(&s.faction_title),
@@ -311,10 +349,18 @@ pub fn rp_keys() -> String {
             u8::from(s.on_duty),
             u8::from(s.cuffed.is_some()),
             line(s.cuffed.as_deref().unwrap_or_default())
-        );
+        ));
         let (hid, hname, hp, huntil) = s.home.clone().unwrap_or_default();
         let (hx, hy) = xy(hp);
-        t.push_str(&format!("home_id={}\nhome_name={}\nhome_x={hx}\nhome_y={hy}\nhome_until={}\nhomes_days_max={}\n", line(&hid), line(&hname), num(huntil), num(s.homes_days_max)));
+        let left = huntil.map(|u| (u - unix_now()).max(0));
+        t.push_str(&format!(
+            "home_id={}\nhome_name={}\nhome_x={hx}\nhome_y={hy}\nhome_until={}\nhome_left_s={}\nhomes_days_max={}\n",
+            line(&hid),
+            line(&hname),
+            num(huntil),
+            num(left),
+            num(s.homes_days_max)
+        ));
         let taxi = s.taxi.clone().unwrap_or_default();
         let (tx, ty) = xy(taxi.at);
         t.push_str(&format!(
@@ -332,7 +378,7 @@ pub fn rp_keys() -> String {
 }
 
 /// The sections: `[rp_taxi_call]`, `[rp_dispatch]`, `[rp_sms]`, `[rp_home]`, `[rp_contact]`,
-/// `[rp_faction_member]`.
+/// `[rp_member]` (F10 0.48.24's contract).
 pub fn sections() -> String {
     state(|s| {
         let mut t = String::new();
@@ -343,7 +389,7 @@ pub fn sections() -> String {
         for d in &s.dispatches {
             let (x, y) = xy(d.at);
             t.push_str(&format!(
-                "[rp_dispatch]\nseq={}\nservice={}\nfrom_name={}\nfrom_passport={}\nx={x}\ny={y}\ntext={}\nat={}\n",
+                "[rp_dispatch]\nseq={}\nservice={}\nname={}\npassport={}\nx={x}\ny={y}\ntext={}\nat={}\n",
                 d.seq,
                 line(&d.service),
                 line(&d.name),
@@ -353,7 +399,7 @@ pub fn sections() -> String {
             ));
         }
         for m in &s.sms {
-            t.push_str(&format!("[rp_sms]\nseq={}\nid={}\nfrom_passport={}\nfrom_name={}\ntext={}\nat={}\n", m.seq, line(&m.id), line(&m.passport), line(&m.name), line(&m.text), m.when));
+            t.push_str(&format!("[rp_sms]\nseq={}\nid={}\nfrom={}\nname={}\ntext={}\nat={}\n", m.seq, line(&m.id), line(&m.passport), line(&m.name), line(&m.text), m.when));
         }
         for (id, name, p, price) in &s.homes {
             let (x, y) = xy(*p);
@@ -362,8 +408,8 @@ pub fn sections() -> String {
         for (passport, name, note) in &s.contacts {
             t.push_str(&format!("[rp_contact]\npassport={}\nname={}\nnote={}\n", line(passport), line(name), line(note)));
         }
-        for (uid, name, rank, duty) in &s.faction_online {
-            t.push_str(&format!("[rp_faction_member]\nuid={}\nname={}\nrank={}\non_duty={}\n", line(uid), line(name), num(*rank), u8::from(*duty)));
+        for (uid, name, passport, rank, duty) in &s.faction_online {
+            t.push_str(&format!("[rp_member]\nuid={}\nname={}\npassport={}\nrank={}\non_duty={}\n", line(uid), line(name), line(passport), num(*rank), u8::from(*duty)));
         }
         t
     })
@@ -371,13 +417,22 @@ pub fn sections() -> String {
 
 /// The build's orders of the city, as server ops: `None` when `cmd` is none of them; `Err`: refused
 /// at once. `get` reads the order's fields; `near` is the players near, nearest first (uid, name).
-pub fn request(cmd: &str, get: &dyn Fn(&str) -> String, near: &[(String, String, f32)]) -> Option<Result<(&'static str, Value), String>> {
+pub fn request(
+    cmd: &str,
+    get: &dyn Fn(&str) -> String,
+    near: &[(String, String, f32)],
+    tags: &std::collections::HashMap<String, String>,
+) -> Option<Result<(&'static str, Value), String>> {
     let on = || matches!(get("on").as_str(), "1" | "yes" | "true" | "on");
-    // A player: `uid`, else the one named (`name`), else the nearest.
+    // A player: `uid`, else by passport (the names over heads carry it), else the one named
+    // (`name`), else the nearest.
     let who = || -> Result<String, String> {
-        let (uid, name) = (get("uid"), get("name").to_lowercase());
+        let (uid, name, passport) = (get("uid"), get("name").to_lowercase(), get("passport"));
         let found = if !uid.is_empty() {
             return Ok(uid);
+        } else if !passport.is_empty() {
+            let mark = format!("№{passport}");
+            return tags.iter().find(|(_, t)| t.ends_with(&mark)).map(|(u, _)| u.clone()).ok_or_else(|| "no_player".to_string());
         } else if !name.is_empty() {
             near.iter().find(|(_, n, _)| n.to_lowercase().contains(&name))
         } else {
@@ -426,7 +481,11 @@ pub fn request(cmd: &str, get: &dyn Fn(&str) -> String, near: &[(String, String,
                 Err("bad_service".into())
             }
         }
-        "rp_taxi_duty" => Ok(("taxi_duty", json!({ "on": on() }))),
+        "rp_taxi_duty" => {
+            let want = on();
+            state(|s| s.taxi_duty_asked = Some(want));
+            Ok(("taxi_duty", json!({ "on": want })))
+        }
         "rp_taxi_call" => Ok(("taxi_call", json!({}))),
         "rp_taxi_accept" => match int("id") {
             Some(id) => Ok(("taxi_accept", json!({ "id": id }))),
@@ -465,10 +524,13 @@ mod tests {
     #[test]
     fn the_citys_orders_become_the_servers_ops() {
         let near = vec![("u2".to_string(), "Анна".to_string(), 2.0), ("u3".to_string(), "Борис".to_string(), 4.0)];
-        let r = |cmd: &str, pairs: &[(&str, &str)]| request(cmd, &get(pairs), &near);
+        let tags: std::collections::HashMap<String, String> = [("u3".to_string(), "Борис · №974115".to_string())].into();
+        let r = |cmd: &str, pairs: &[(&str, &str)]| request(cmd, &get(pairs), &near, &tags);
         assert_eq!(r("rp_cuff", &[]), Some(Ok(("cuff", json!({ "uid": "u2" })))), "the nearest");
         assert_eq!(r("rp_uncuff", &[("name", "бор")]), Some(Ok(("uncuff", json!({ "uid": "u3" })))));
-        assert_eq!(request("rp_cuff", &get(&[]), &[]), Some(Err("too_far".into())));
+        assert_eq!(request("rp_cuff", &get(&[]), &[], &tags), Some(Err("too_far".into())));
+        assert_eq!(r("rp_police_fine", &[("passport", "974115"), ("amount", "50"), ("reason", "Шум")]), Some(Ok(("police_fine", json!({ "uid": "u3", "amount": 50, "reason": "Шум" })))), "by passport");
+        assert_eq!(r("rp_cuff", &[("passport", "000000")]), Some(Err("no_player".into())));
         assert_eq!(r("rp_police_fine", &[("amount", "300"), ("reason", "Парковка")]), Some(Ok(("police_fine", json!({ "uid": "u2", "amount": 300, "reason": "Парковка" })))));
         assert_eq!(r("rp_police_fine", &[("amount", "300")]), Some(Err("no_reason".into())));
         assert_eq!(r("rp_sms", &[("to", "123456"), ("text", "Привет")]), Some(Ok(("sms", json!({ "to": "123456", "text": "Привет" })))));
@@ -490,7 +552,14 @@ mod tests {
         let now = Instant::now();
         char_fields(&json!({ "faction": "police", "rank": 2, "rank_title": "Офицер", "on_duty": true, "home": { "id": "break_inn", "name": "Мотель «Брейк Инн»", "pos": [10.0, 20.0, null], "until": 1797400000 } }));
         let k = rp_keys();
-        assert!(k.starts_with("faction=police\nfaction_title=\nrank=2\nrank_title=Офицер\non_duty=1\ncuffed=0\ncuffed_by=\nhome_id=break_inn\nhome_name=Мотель «Брейк Инн»\nhome_x=10.0\nhome_y=20.0\nhome_until=1797400000\n"), "{k}");
+        assert!(k.starts_with("taxi=0\ntaxi_duty=0\nphone=0\nfaction=police\nfaction_title=\nrank=2\nrank_title=Офицер\non_duty=1\ncuffed=0\ncuffed_by=\nhome_id=break_inn\nhome_name=Мотель «Брейк Инн»\nhome_x=10.0\nhome_y=20.0\nhome_until=1797400000\nhome_left_s="), "{k}");
+        welcome(&json!({ "taxi": { "base": 30 } }));
+        assert!(rp_keys().starts_with("taxi=1\ntaxi_duty=0\nphone=1\n"));
+        // A driver on duty: asked, then confirmed.
+        let _ = request("rp_taxi_duty", &get(&[("on", "1")]), &[], &Default::default());
+        assert!(rp_keys().contains("taxi_duty=0"), "not before the server says");
+        answered("rp_taxi_duty", true);
+        assert!(rp_keys().contains("taxi_duty=1"));
         // The taxi: the driver's pick-up marked until the ride begins.
         taxi(&json!({ "state": "accepted", "id": 4, "passenger": { "uid": "u2", "name": "Анна Смирнова" }, "driver": { "uid": "u1", "name": "Иван Петров" }, "pos": [5.0, 6.0, 7.0] }), "Иван Петров");
         assert!(rp_keys().contains("taxi_state=accepted\ntaxi_id=4\ntaxi_role=driver\ntaxi_other=Анна Смирнова\ntaxi_x=5.0\ntaxi_y=6.0\n"));
@@ -503,13 +572,14 @@ mod tests {
         dispatch(&json!({ "service": "police", "from": { "uid": "u9", "name": "Пётр Иванов", "passport": "999000" }, "pos": [30.0, 40.0, 0.0], "text": "Грабят!", "at": 1797300000 }), now);
         assert!(marks(now).iter().any(|m| m.0 == "police" && m.1 == [30.0, 40.0]));
         assert!(!marks(now + DISPATCH_SHOWN).iter().any(|m| m.0 == "police"), "a while only");
-        assert!(sections().contains("[rp_dispatch]\nseq=1\nservice=police\nfrom_name=Пётр Иванов\nfrom_passport=999000\nx=30.0\ny=40.0\ntext=Грабят!\nat=1797300000\n"));
+        assert!(sections().contains("[rp_dispatch]\nseq=1\nservice=police\nname=Пётр Иванов\npassport=999000\nx=30.0\ny=40.0\ntext=Грабят!\nat=1797300000\n"));
         assert!(crate::chat::status_text(true).contains("Пётр Иванов: Грабят!"));
         // An SMS: once even if sent again (the next sign-in's inbox).
         let m = json!({ "id": 11, "from": { "passport": "999000", "name": "Пётр Иванов" }, "text": "Встретимся?", "at": 1797300100 });
         sms(&m);
         sms(&m);
         assert_eq!(sections().matches("[rp_sms]").count(), 1);
+        assert!(sections().contains("[rp_sms]\nseq=1\nid=11\nfrom=999000\nname=Пётр Иванов\ntext=Встретимся?\nat=1797300100\n"));
         assert!(rp_keys().contains("sms_seq=1\ndispatch_seq=1\n"));
         // Cuffs.
         cuffed(&json!({ "active": true, "by": { "uid": "u1", "name": "Офицер Иванов" } }));
@@ -519,11 +589,11 @@ mod tests {
         // Lists.
         homes(&json!({ "list": [{ "id": "break_inn", "name": "Брейк Инн", "pos": [1.0, 2.0, null], "price_day": 150 }], "mine": null, "days_max": 14 }));
         contacts(&json!({ "list": [{ "passport": "999000", "name": "Пётр Иванов", "note": "сосед" }] }));
-        faction(&json!({ "id": "police", "title": "Полиция", "rank": 2, "rank_title": "Офицер", "on_duty": false, "online": [{ "uid": "u1", "name": "Иван Петров", "rank": 2, "on_duty": false }] }));
+        faction(&json!({ "id": "police", "title": "Полиция", "rank": 2, "rank_title": "Офицер", "on_duty": false, "online": [{ "uid": "u1", "name": "Иван Петров", "passport": "123456", "rank": 2, "on_duty": false }] }));
         let st = sections();
         assert!(st.contains("[rp_home]\nid=break_inn\nname=Брейк Инн\nx=1.0\ny=2.0\nprice_day=150\n"), "{st}");
         assert!(st.contains("[rp_contact]\npassport=999000\nname=Пётр Иванов\nnote=сосед\n"));
-        assert!(st.contains("[rp_faction_member]\nuid=u1\nname=Иван Петров\nrank=2\non_duty=0\n"));
+        assert!(st.contains("[rp_member]\nuid=u1\nname=Иван Петров\npassport=123456\nrank=2\non_duty=0\n"));
         let k = rp_keys();
         assert!(k.contains("faction_title=Полиция") && k.contains("on_duty=0") && k.contains("home_id=\n") && k.contains("homes_days_max=14"), "{k}");
         reset();

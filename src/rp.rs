@@ -235,6 +235,7 @@ pub fn welcome(payload: Option<&Value>) {
                     *slot = Some(v);
                 }
             }
+            crate::rpcity::welcome(p);
             // The jobs and licences there are (F10's «Работа» and «Документы»).
             let list = |k: &str| p.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
             s.job_kinds = list("jobs").iter().map(|j| (text_of(j, "id"), text_of(j, "title"))).filter(|j| !j.0.is_empty()).collect();
@@ -944,7 +945,7 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
                 }
                 ("hospital", serde_json::json!({}))
             }
-            other => match crate::rpcity::request(other, &get, &s.near) {
+            other => match crate::rpcity::request(other, &get, &s.near, &s.tags) {
                 Some(r) => r?,
                 None => return Err("unknown command".into()),
             },
@@ -1025,6 +1026,7 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
             Some(code) => format!("{rid}:{cmd}:error:{}", line(code)),
         };
         s.answer_text = text_of(payload, "message");
+        crate::rpcity::answered(&cmd, error.is_none());
         // An order typed in the chat (`/pass`, `/pay`, `/give`): its refusal said there.
         if rid.starts_with("chat")
             && let Some(code) = error
@@ -1352,6 +1354,7 @@ mod tests {
         assert_eq!(crate::chat::send("near", "/sms 777888 Где ты?"), Ok(()));
         assert_eq!(crate::chat::send("near", "/911 Стреляют у пристани"), Ok(()));
         assert_eq!(crate::chat::send("near", "/fine 300"), Err("usage".into()));
+        tags(&json!({ "tags": [{ "uid": "u3", "name": "Борис", "passport": "974115" }] }));
         let ops: Vec<(&str, Value)> = drain().into_iter().map(|(op, mut v)| {
             v.as_object_mut().map(|o| o.remove("rid"));
             (op, v)
@@ -1362,6 +1365,12 @@ mod tests {
             ("sms", json!({ "to": "777888", "text": "Где ты?" })),
             ("call", json!({ "service": "police", "text": "Стреляют у пристани" })),
         ]);
+        // The police's fine by passport (F10 0.48.24 has none: the chat's), once the first is answered.
+        assert_eq!(crate::chat::send("near", "/fine 974115 50 Шум ночью"), Err("busy".into()), "the first fine still waits");
+        assert!(answered(&json!({ "op": "police_fine" }), None));
+        assert_eq!(crate::chat::send("near", "/fine 974115 50 Шум ночью"), Ok(()));
+        let fine = drain().pop().unwrap();
+        assert_eq!((fine.0, fine.1["uid"].clone(), fine.1["amount"].clone(), fine.1["reason"].clone()), ("police_fine", json!("u3"), json!(50), json!("Шум ночью")));
         // The city's keys in [rp], its marks with the job's.
         crate::rpcity::char_fields(&json!({ "home": { "id": "h", "name": "Дом", "pos": [1.0, 2.0, null] } }));
         assert!(status_text(now).contains("cuffed=0\ncuffed_by=\nhome_id=h\nhome_name=Дом\n"));

@@ -22,12 +22,14 @@ server-core's `claude/rp-quick` (383d94c), `crate::rpcity`:
   nearest), `rp_police_fine` (`amount`, `reason`), `rp_sms` (`to`, `text`), `rp_call` (`service`: police, ems,
   taxi; `text`), `rp_taxi_duty` / `rp_taxi_call` / `rp_taxi_accept` (`id`) / `rp_taxi_end` / `rp_taxi_cancel`,
   `rp_homes`, `rp_rent` (`id`, `days`), `rp_rent_end`, `rp_contacts`, `rp_contact_add` / `rp_contact_remove`.
-- **status.ini**: in `[rp]` `faction`, `faction_title`, `rank`, `rank_title`, `on_duty`, `cuffed`,
-  `cuffed_by`, `home_*`, `homes_days_max`, `taxi_*`, `sms_seq`, `dispatch_seq`; sections `[rp_taxi_call]`,
-  `[rp_dispatch]`, `[rp_sms]`, `[rp_home]`, `[rp_contact]`, `[rp_faction_member]`. An SMS and a call are said in
-  the chat too.
-- **The chat**: `/cuff [имя]`, `/uncuff [имя]`, `/fine <сумма> <причина>`, `/sms <паспорт> <текст>`,
-  `/911 <текст>`, `/ems <текст>`, `/taxi`.
+- **status.ini**, as F10 0.48.24 reads it: in `[rp]` `taxi`, `taxi_duty`, `phone`, `taxi_*` (the ride),
+  `faction`, `faction_title`, `rank`, `rank_title`, `on_duty`, `cuffed`, `cuffed_by`, `home_id`, `home_name`,
+  `home_left_s`, `homes_days_max`, `sms_seq`, `dispatch_seq`; sections `[rp_taxi_call]`, `[rp_member]`,
+  `[rp_home]`, `[rp_contact]`, `[rp_sms]` and `[rp_dispatch]` (the last 20 each). An SMS and a call are said
+  in the chat too.
+- **The chat** (F10 has no cuffs and no police fine): `/cuff [имя]`, `/uncuff [имя]`,
+  `/fine <паспорт> <сумма> <причина>` (the passport from the names over heads; without one, the nearest),
+  `/sms <паспорт> <текст>`, `/911 <текст>`, `/ems <текст>`, `/taxi`.
 
 ### linkoarts.19: RP jobs, papers, the passport, the chat's commands
 

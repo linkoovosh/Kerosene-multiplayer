@@ -164,7 +164,7 @@ pub fn send(ch: &str, text: &str) -> Result<(), String> {
 pub const HELP: &str = "/s — крикнуть, /w — шёпотом, /me — действие, /do — обстановка, /try — попытка, \
 /b — не в роли; /pass [имя] — показать паспорт, /pay <паспорт> <сумма> — перевод, /give <сумма> — наличные рядом; \
 /sms <паспорт> <текст>, /911 <текст> — полиция, /ems <текст> — медики, /taxi — вызвать такси; \
-полиция на службе: /cuff [имя], /uncuff [имя], /fine <сумма> <причина>";
+полиция на службе: /cuff [имя], /uncuff [имя], /fine <паспорт> <сумма> <причина>";
 
 static CHAT_ORDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -195,11 +195,15 @@ pub fn command(rest: &str) -> Result<(), String> {
         "cuff" => return rp_order("rp_cuff", &[("name", arg)]),
         "uncuff" => return rp_order("rp_uncuff", &[("name", arg)]),
         "fine" => {
-            let (amount, reason) = arg.split_once(char::is_whitespace).map_or((arg, ""), |(a, r)| (a, r.trim()));
+            // `/fine <паспорт> <сумма> <причина>`, or `/fine <сумма> <причина>` to the nearest.
+            let words: Vec<&str> = arg.split_whitespace().collect();
+            let by_passport = words.len() >= 3 && words[1].parse::<i64>().is_ok();
+            let (passport, amount, at) = if by_passport { (words[0], words[1], 2) } else { ("", words.first().copied().unwrap_or_default(), 1) };
+            let reason = words.get(at..).map(|w| w.join(" ")).unwrap_or_default();
             return if amount.is_empty() || reason.is_empty() {
-                said("usage", "/fine <сумма> <причина>")
+                said("usage", "/fine <паспорт> <сумма> <причина>")
             } else {
-                rp_order("rp_police_fine", &[("amount", amount), ("reason", reason)])
+                rp_order("rp_police_fine", &[("passport", passport), ("amount", amount), ("reason", &reason)])
             };
         }
         "sms" => {
