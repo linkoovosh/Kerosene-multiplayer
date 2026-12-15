@@ -34,6 +34,9 @@ const TEXT_MOST: usize = 256 * 1024;
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Uniform {
     pub job: String,
+    /// LinkoArts: which of the job's uniforms (the server's `look`: `police:<dept>:<division>`, …;
+    /// the job when it says none). Another look of the same job is put on over this one.
+    look: String,
     pub title: String,
     jason: Option<String>,
     lucia: Option<String>,
@@ -83,6 +86,9 @@ struct State {
     rp_since: Option<Instant>,
     /// A line for the log, taken by the fiber.
     note: Option<String>,
+    /// LinkoArts: the uniform going on is put over this one of the same job (the look kept is the
+    /// player's own, from before the first).
+    over: Option<Uniform>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -152,8 +158,11 @@ pub fn received(payload: &Value) {
         (!t.trim().is_empty() && t.len() <= TEXT_MOST).then(|| t.to_string())
     };
     let title = payload.get("name").or_else(|| payload.get("title")).and_then(Value::as_str).unwrap_or_default();
+    let job: String = payload.get("job").and_then(Value::as_str).unwrap_or_default().chars().take(40).collect();
+    let look = payload.get("look").and_then(Value::as_str).map_or_else(|| job.clone(), |l| l.chars().take(80).collect());
     let want = on.then(|| Uniform {
-        job: payload.get("job").and_then(Value::as_str).unwrap_or_default().chars().take(40).collect(),
+        look,
+        job,
         title: title.chars().take(60).collect(),
         jason: text(Lead::Jason),
         lucia: text(Lead::Lucia),
@@ -217,9 +226,24 @@ pub fn step(lead: Option<Lead>, api: bool, idle: bool, rp: bool, now: Instant) -
                 None
             }
             Phase::Worn(worn, who) => {
-                let still = s.want.as_ref().is_some_and(|w| w.job == worn.job) && who == lead;
+                let still = s.want.as_ref().is_some_and(|w| w.job == worn.job && w.look == worn.look) && who == lead;
                 if still {
                     return None;
+                }
+                // The same job's other uniform (a department's division changed): put on over it,
+                // the look kept from before staying the one to come back to.
+                if who == lead
+                    && let Some(want) = s.want.clone().filter(|w| w.job == worn.job)
+                {
+                    // Refused once over this one: it stays until the server says another.
+                    if s.failed.as_ref() == Some(&want.look) {
+                        return None;
+                    }
+                    if let Some(text) = want.text(lead).map(str::to_string) {
+                        s.phase = Phase::Dressing(want, lead);
+                        s.over = Some(worn);
+                        return Some(Do::Wear(lead, text));
+                    }
                 }
                 let (back_lead, text) = s.back.clone()?;
                 s.phase = Phase::Undressing;
@@ -261,9 +285,15 @@ pub fn take_dress() -> Option<Do> {
 pub fn worn(ok: bool) {
     state(|s| match s.phase.clone() {
         Phase::Dressing(want, lead) => {
+            let over = s.over.take();
             if ok {
                 s.note = Some(format!("uniform: {} on", if want.title.is_empty() { &want.job } else { &want.title }));
                 s.phase = Phase::Worn(want, lead);
+            } else if let Some(first) = over {
+                // Still in the first uniform: the look kept stays, put back when the duty ends.
+                s.note = Some(format!("uniform: Modmee did not put the uniform {} on over the first", want.look));
+                s.failed = Some(want.look);
+                s.phase = Phase::Worn(first, lead);
             } else {
                 s.note = Some(format!("uniform: Modmee did not put the uniform of {} on", want.job));
                 s.failed = Some(want.job);
@@ -412,6 +442,43 @@ mod tests {
         // The pack's empty entries: `modmee: {}`: nothing.
         received(&json!({ "job": "taxi", "on": true, "name": "Форма такси", "title": "Форма такси", "modmee": {} }));
         assert_eq!(step(Some(Lead::Jason), true, true, true, at(20)), None);
+    }
+
+    #[test]
+    fn a_departments_other_uniform_is_put_on_over_the_first() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        let j = Some(Lead::Jason);
+        received(&json!({ "on": true, "job": "police", "look": "police:vcpd", "name": "Форма VCPD", "modmee": { "jason": "vcpd" } }));
+        assert_eq!(step(j, true, true, true, at(0)), Some(Do::Read(Lead::Jason)));
+        read(Some("mine".into()));
+        assert_eq!(take_dress(), Some(Do::Wear(Lead::Jason, "vcpd".into())));
+        worn(true);
+        assert_eq!(step(j, true, true, true, at(10)), None);
+        // The division changed: the K9's uniform over the patrol's, the look kept the player's own.
+        received(&json!({ "on": true, "job": "police", "look": "police:vcpd:k9", "name": "Форма K9", "modmee": { "jason": "k9" } }));
+        assert_eq!(step(j, true, true, true, at(20)), Some(Do::Wear(Lead::Jason, "k9".into())));
+        worn(true);
+        assert_eq!(status_keys()[1].1, "Форма K9");
+        assert_eq!(step(j, true, true, true, at(30)), None);
+        received(&json!({ "on": false }));
+        assert_eq!(step(j, true, true, true, at(40)), Some(Do::Wear(Lead::Jason, "mine".into())));
+        worn(true);
+        assert!(!on());
+        // Refused over the first: the player's own look is still the one to come back to.
+        received(&json!({ "on": true, "job": "police", "look": "police:vcpd", "modmee": { "jason": "vcpd" } }));
+        assert_eq!(step(j, true, true, true, at(50)), Some(Do::Read(Lead::Jason)));
+        read(Some("mine".into()));
+        take_dress();
+        worn(true);
+        received(&json!({ "on": true, "job": "police", "look": "police:vcpd:swat", "modmee": { "jason": "swat" } }));
+        assert_eq!(step(j, true, true, true, at(60)), Some(Do::Wear(Lead::Jason, "swat".into())));
+        worn(false);
+        assert_eq!(step(j, true, true, true, at(70)), None, "not asked again");
+        received(&json!({ "on": false }));
+        assert_eq!(step(j, true, true, true, at(80)), Some(Do::Wear(Lead::Jason, "mine".into())));
+        worn(true);
+        assert!(!on());
     }
 
     #[test]

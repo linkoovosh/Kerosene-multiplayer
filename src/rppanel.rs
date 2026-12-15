@@ -494,20 +494,20 @@ mod tests {
         let _rp = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset();
         panel(&json!({ "part": "calls", "keys": { "calls": 1 },
-            "sections": { "rp_call": [{ "id": "c3", "kind": "crash", "title": "ДТП", "text": "Две машины", "name": "Анна Смирнова", "pos": [30.0, 40.0, 0.0], "age_min": 2, "taken": false, "mine": false, "by": "" }] },
+            "sections": { "rp_service_call": [{ "id": "c3", "kind": "crash", "title": "ДТП", "text": "Две машины", "name": "Анна Смирнова", "pos": [30.0, 40.0, 0.0], "age_min": 2, "taken": false, "mine": false, "by": "" }] },
             "marks": [{ "kind": "crash", "name": "ДТП: Анна Смирнова", "pos": [30.0, 40.0] }] }));
         panel(&json!({ "part": "fleet", "keys": { "fleet_at": "fire_salton" },
             "sections": { "rp_fleet": [{ "kind": "engine", "title": "Пожарная машина", "model": "firetruk2", "open": true }] } }));
         panel(&json!({ "part": "units", "sections": { "rp_unit": [{ "id": "engine", "title": "Расчёт", "open": true, "on": true }, { "id": "rescue", "title": "Спасатели", "open": false, "on": false }] } }));
         assert!(rp_keys().contains("calls=1\n") && rp_keys().contains("fleet_at=fire_salton\n"));
         let s = sections(Some([0.0, 0.0, 0.0]));
-        assert!(s.contains("[rp_call]\n") && s.contains("id=c3\n") && s.contains("title=ДТП\n") && s.contains("taken=0\n") && s.contains("dist_m=50\n"), "{s}");
+        assert!(s.contains("[rp_service_call]\n") && s.contains("id=c3\n") && s.contains("title=ДТП\n") && s.contains("taken=0\n") && s.contains("dist_m=50\n"), "{s}");
         assert!(s.contains("[rp_fleet]\n") && s.contains("model=firetruk2\n") && s.contains("open=1\n"), "{s}");
         assert_eq!(s.matches("[rp_unit]").count(), 2);
         assert_eq!(marks().iter().map(|m| crate::places::map_kind(&m.kind)).collect::<Vec<_>>(), ["call"]);
         // Closed: the part comes empty and is gone.
         panel(&json!({ "part": "calls" }));
-        assert!(!sections(None).contains("[rp_call]") && marks().is_empty());
+        assert!(!sections(None).contains("[rp_service_call]") && marks().is_empty());
         reset();
     }
 }

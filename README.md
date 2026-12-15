@@ -62,6 +62,9 @@ shows comes as `rp_panel` parts, written without the mod knowing them.
   detective of CIU and an unmarked car show nothing; `[rp] rank_line, rank_board`.
 - **The city's life**: 18 orders (news and ads, the bank's loans and savings, events, calls taken by a
   service, the navigator); `ok`, `here` as booleans; ATMs look like banks, events like jobs.
+- **Uniform by department**: the server's `uniform` names its `look` (`police:<dept>:<division>`, …): another
+  look of the same job (the division changed) is put on over the first, the player's own look kept to come
+  back to; refused by Modmee, the first stays until the duty ends.
 - **Civil jobs deeper**: below.
 - **The merge**: `rp_panel` keeps 96 parts (was 40); a service's call (`call`, `call_mine`, `crash`, `rescue`)
   has one look on the map; `zone`, `police_parking`, `police_dock` the police's. `multiprobe --load`: the RP's
