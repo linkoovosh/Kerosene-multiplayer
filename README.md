@@ -10,15 +10,19 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
-### linkoarts.19: RP jobs, the passport, the chat's commands
+### linkoarts.19: RP jobs, papers, the passport, the chat's commands
 
 - **The courier** (server-core's `jobs.rs`): `command=rp_job_start` (`job=courier`) and `rp_job_stop`; the
   server's `job` puts the delivery point on the game's map (a `blip_style_objective` mark, Kerosene's way of
-  adding and removing one) and in `status.ini`'s `[rp_job]` (`job`, `title`, `point`, `x`, `y`, `pay`,
-  `earned`, `deliveries`, `hour_left`); the end of a shift takes the mark away. The game has no native to
-  set a waypoint or a route: the player sets one on the mark.
+  adding and removing one) and in `status.ini`'s `[rp]` (`job`, `job_title`, `job_active`, `job_point`,
+  `job_x`, `job_y`, `job_pay`, `job_earned`, `job_deliveries`, `job_hour_left`); the end of a shift takes
+  the mark away and keeps what it earned. The jobs there are: `[rp_job_kind]` (`id`, `title`). The game has
+  no native to set a waypoint or a route: the player sets one on the mark.
+- **Papers** (server-core's `papers.rs`): `[rp]` `licenses` and `fines_due`; `[rp_license]` (`kind`,
+  `title`, `price`) a licence there is; `[rp_fine]` (`id`, `amount`, `reason`, `by`, `at`, `due_s`) a fine
+  unpaid (asked for once when one is owed); `command=rp_license_buy` (`kind`) and `rp_fine_pay` (`id`).
 - **The passport**: `command=rp_show_passport` (`uid`, `name`, or the nearest player) shows it; one shown to
-  this player goes to the chat and, for 30 s, to `[rp_passport]`.
+  this player goes to the chat and to `[rp_passport_shown]` (`seq` grows with each).
 - **The chat's commands** on an RP server: `/s`, `/w`, `/say`, `/me`, `/do`, `/try`, `/b`; `/pass [имя]`,
   `/pay <паспорт> <сумма>`, `/give <сумма>` (to the nearest player) and `/help`. A command refused, at once
   or by the server, is said in the chat.

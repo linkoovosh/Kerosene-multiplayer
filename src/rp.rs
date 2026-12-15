@@ -52,6 +52,9 @@ pub struct Char {
     pub cash: Option<i64>,
     pub bank: Option<i64>,
     pub transfer_left: Option<i64>,
+    /// `char.licenses` (car, air, weapon) and `char.fines_due` (server-core `papers.rs`).
+    pub licenses: Option<Vec<String>>,
+    pub fines_due: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -93,7 +96,9 @@ pub const NEAR: f32 = 10.0;
 /// An order the server has not answered in this long: `timeout`.
 const ANSWER_WAIT: Duration = Duration::from_secs(15);
 /// The orders the build may send.
-const ORDERS: [&str; 13] = [
+const ORDERS: [&str; 15] = [
+    "rp_license_buy",
+    "rp_fine_pay",
     "rp_job_start",
     "rp_job_stop",
     "rp_show_passport",
@@ -163,8 +168,18 @@ struct State {
     peers_down: HashSet<String>,
     /// A job's shift (server-core `jobs.rs`): what the server said last.
     job: Option<JobNow>,
-    /// The last passport shown to this player, and since when.
+    /// The last shift's end: what it earned and its deliveries (`job {active: false, …}`).
+    job_ended: Option<(String, Option<i64>, Option<i64>)>,
+    /// The last passport shown to this player, and its number (grows with each).
     passport: Option<(Value, Instant)>,
+    passport_seq: u64,
+    /// `welcome.rp.jobs` [(id, title)] and `welcome.rp.licenses` [(kind, title, price)].
+    job_kinds: Vec<(String, String)>,
+    license_kinds: Vec<(String, String, i64)>,
+    /// `fines {list, due}`: the fines unpaid (id, amount, reason, by, at, due_s), and whether they
+    /// were asked for with this character.
+    fines: Vec<(i64, i64, String, String, i64, Option<i64>)>,
+    fines_asked: bool,
 }
 
 /// A shift under way: `job {job, title, active, point: {name, pos, radius}, pay, earned, deliveries,
@@ -190,8 +205,6 @@ fn job_moved() {
     JOB_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// How long a passport shown stays in `[rp_passport]`.
-const PASSPORT_SHOWN: Duration = Duration::from_secs(30);
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -222,6 +235,14 @@ pub fn welcome(payload: Option<&Value>) {
                     *slot = Some(v);
                 }
             }
+            // The jobs and licences there are (F10's «Работа» and «Документы»).
+            let list = |k: &str| p.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+            s.job_kinds = list("jobs").iter().map(|j| (text_of(j, "id"), text_of(j, "title"))).filter(|j| !j.0.is_empty()).collect();
+            s.license_kinds = list("licenses")
+                .iter()
+                .map(|l| (text_of(l, "kind"), text_of(l, "title"), l.get("price").and_then(Value::as_i64).unwrap_or(0)))
+                .filter(|l| !l.0.is_empty())
+                .collect();
         }
     });
 }
@@ -412,6 +433,24 @@ pub fn status_text(now: Instant) -> String {
             t.push_str(&format!("{k}={}\n", line(v)));
         }
         t.push_str(&format!("cash={}\nbank={}\ntransfer_left={}\n", num(me.cash), num(me.bank), num(me.transfer_left)));
+        // Papers (server-core `papers.rs`) and the shift (`jobs.rs`), F10's «Документы» and «Работа».
+        t.push_str(&format!("licenses={}\nfines_due={}\n", me.licenses.as_ref().map_or(String::new(), |l| l.join(",")), num(me.fines_due)));
+        if !s.job_kinds.is_empty() || s.job.is_some() || s.job_ended.is_some() {
+            let (job, title, active, point, pay, earned, deliveries, hour_left) = match (&s.job, &s.job_ended) {
+                (Some(j), _) => (j.job.clone(), j.title.clone(), 1, j.point.clone(), j.pay.to_string(), j.earned.to_string(), j.deliveries.to_string(), num(j.hour_left)),
+                (None, Some((job, earned, deliveries))) => (job.clone(), String::new(), 0, String::new(), String::new(), num(*earned), num(*deliveries), String::new()),
+                (None, None) => (String::new(), String::new(), 0, String::new(), String::new(), String::new(), String::new(), String::new()),
+            };
+            let title = if title.is_empty() { s.job_kinds.iter().find(|k| k.0 == job).map(|k| k.1.clone()).unwrap_or_default() } else { title };
+            let (x, y) = s.job.as_ref().map_or((String::new(), String::new()), |j| (format!("{:.1}", j.at[0]), format!("{:.1}", j.at[1])));
+            t.push_str(&format!(
+                "job={}\njob_title={}\njob_active={active}\njob_point={}\njob_x={x}\njob_y={y}\njob_pay={pay}\njob_earned={earned}\njob_deliveries={deliveries}\njob_hour_left={hour_left}\n",
+                line(&job),
+                line(&title),
+                line(&point)
+            ));
+        }
+
         t.push_str(&format!(
             "life={}\nlife_left_s={}\ncan_hospital={}\nmedic_called={}\nmedic_price={}\nhospital_price={}\n",
             if s.down_until.is_some() { "downed" } else { "alive" },
@@ -441,25 +480,17 @@ pub fn status_text(now: Instant) -> String {
                 line(&l.other_name)
             ));
         }
-        if let Some(j) = &s.job {
-            t.push_str(&format!(
-                "[rp_job]\njob={}\ntitle={}\npoint={}\nx={:.1}\ny={:.1}\npay={}\nearned={}\ndeliveries={}\nhour_left={}\n",
-                line(&j.job),
-                line(&j.title),
-                line(&j.point),
-                j.at[0],
-                j.at[1],
-                j.pay,
-                j.earned,
-                j.deliveries,
-                j.hour_left.map_or(String::new(), |h| h.to_string())
-            ));
+        for (id, title) in &s.job_kinds {
+            t.push_str(&format!("[rp_job_kind]\nid={}\ntitle={}\n", line(id), line(title)));
         }
-        if s.passport.as_ref().is_some_and(|(_, at)| now >= *at + PASSPORT_SHOWN) {
-            s.passport = None;
+        for (kind, title, price) in &s.license_kinds {
+            t.push_str(&format!("[rp_license]\nkind={}\ntitle={}\nprice={price}\n", line(kind), line(title)));
+        }
+        for (id, amount, reason, by, at, due_s) in &s.fines {
+            t.push_str(&format!("[rp_fine]\nid={id}\namount={amount}\nreason={}\nby={}\nat={at}\ndue_s={}\n", line(reason), line(by), num(*due_s)));
         }
         if let Some((p, _)) = &s.passport {
-            t.push_str("[rp_passport]\n");
+            t.push_str(&format!("[rp_passport_shown]\nseq={}\n", s.passport_seq));
             for k in ["from", "name", "first_name", "last_name", "passport", "born", "age", "sex"] {
                 t.push_str(&format!("{k}={}\n", text_of(p, k)));
             }
@@ -573,6 +604,8 @@ pub fn character(c: &Value) {
         cash: c.get("cash").and_then(Value::as_i64),
         bank: c.get("bank").and_then(Value::as_i64),
         transfer_left: c.get("transfer_left").and_then(Value::as_i64),
+        licenses: c.get("licenses").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(line).collect()),
+        fines_due: c.get("fines_due").and_then(Value::as_i64),
     };
     if me.first_name.is_empty() {
         let name = text_of(c, "name");
@@ -599,6 +632,13 @@ pub fn character(c: &Value) {
             me.cash = me.cash.or(old.cash);
             me.bank = me.bank.or(old.bank);
             me.transfer_left = me.transfer_left.or(old.transfer_left);
+            me.licenses = me.licenses.or(old.licenses.clone());
+            me.fines_due = me.fines_due.or(old.fines_due);
+        }
+        // Fines owed and no list yet: asked for once with this character.
+        if me.fines_due.is_some_and(|d| d > 0) && !s.fines_asked {
+            s.fines_asked = true;
+            s.outbox.push_back(("fines", serde_json::json!({})));
         }
         if before.is_none_or(|b| b != money(&me)) {
             s.log_want = true;
@@ -773,6 +813,23 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
         }
         let me = s.me.clone();
         let (op, mut payload) = match cmd {
+            "rp_license_buy" => {
+                let kind = get("kind").to_ascii_lowercase();
+                if !s.license_kinds.iter().any(|k| k.0 == kind) && !["car", "air", "weapon"].contains(&kind.as_str()) {
+                    return Err("bad_kind".into());
+                }
+                if me.as_ref().and_then(|m| m.licenses.as_ref()).is_some_and(|l| l.contains(&kind)) {
+                    return Err("have_license".into());
+                }
+                ("license_buy", serde_json::json!({ "kind": kind }))
+            }
+            "rp_fine_pay" => {
+                let Ok(id) = get("id").parse::<i64>() else { return Err("no_fine".into()) };
+                if !s.fines.is_empty() && !s.fines.iter().any(|f| f.0 == id) {
+                    return Err("no_fine".into());
+                }
+                ("fine_pay", serde_json::json!({ "id": id }))
+            }
             "rp_job_start" => {
                 if s.down_until.is_some() {
                     return Err("downed".into());
@@ -964,7 +1021,7 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
         }
         // Money moved: its lines read again (a `char` with the new sums asks too; this, when the
         // server sends none).
-        if error.is_none() && matches!(cmd.as_str(), "rp_give_cash" | "rp_transfer" | "rp_deposit" | "rp_withdraw" | "rp_offer_answer" | "rp_revive" | "rp_hospital") {
+        if error.is_none() && matches!(cmd.as_str(), "rp_give_cash" | "rp_transfer" | "rp_deposit" | "rp_withdraw" | "rp_offer_answer" | "rp_revive" | "rp_hospital" | "rp_license_buy" | "rp_fine_pay") {
             s.log_want = true;
         }
         true
@@ -1022,7 +1079,37 @@ pub fn job(payload: &Value) {
         if moved {
             job_moved();
         }
+        if now.is_none() {
+            let num = |k: &str| payload.get(k).and_then(Value::as_i64);
+            let was = s.job.as_ref().map(|j| j.job.clone()).unwrap_or_default();
+            s.job_ended = Some((was, num("earned"), num("deliveries")));
+        } else {
+            s.job_ended = None;
+        }
         s.job = now;
+    });
+}
+
+/// `fines {list: [{id, amount, reason, by, at, due_s}], due}`: the fines unpaid.
+pub fn fines(payload: &Value) {
+    let list = payload.get("list").and_then(Value::as_array).cloned().unwrap_or_default();
+    let fines: Vec<_> = list
+        .iter()
+        .filter_map(|f| {
+            let num = |k: &str| f.get(k).and_then(Value::as_i64);
+            Some((num("id")?, num("amount").unwrap_or(0), text_of(f, "reason"), text_of(f, "by"), num("at").unwrap_or(0), num("due_s")))
+        })
+        .collect();
+    let due = payload.get("due").and_then(Value::as_i64);
+    state(|s| {
+        if !s.rp {
+            return;
+        }
+        s.fines = fines;
+        s.fines_asked = true;
+        if let (Some(me), Some(due)) = (s.me.as_mut(), due) {
+            me.fines_due = Some(due);
+        }
     });
 }
 
@@ -1039,6 +1126,7 @@ pub fn passport(payload: &Value, now: Instant) {
             return false;
         }
         s.passport = Some((payload.clone(), now));
+        s.passport_seq += 1;
         true
     });
     if shown {
@@ -1137,11 +1225,34 @@ mod tests {
         let drain = || std::iter::from_fn(|| take_outgoing_at(now)).filter(|(op, _)| *op != "money_log").collect::<Vec<_>>();
         reset();
         crate::chat::clear();
-        welcome(Some(&json!({ "mode": "rp" })));
-        character(&json!({ "first_name": "Иван", "last_name": "Петров", "passport": "123456", "cash": 1000, "bank": 5000 }));
+        welcome(Some(&json!({ "mode": "rp", "rp": {
+            "jobs": [{ "id": "courier", "title": "Курьер" }],
+            "licenses": [{ "kind": "car", "title": "водительские права", "price": 400 }, { "kind": "air", "title": "лицензия пилота", "price": 4000 }]
+        } })));
+        character(&json!({ "first_name": "Иван", "last_name": "Петров", "passport": "123456", "cash": 1000, "bank": 5000, "licenses": ["car"], "fines_due": 250 }));
+        assert_eq!(drain(), vec![("fines", json!({}))], "fines owed: the list asked for, once");
+        character(&json!({ "cash": 1000 }));
+        assert!(drain().is_empty());
+        fines(&json!({ "list": [{ "id": 7, "amount": 250, "reason": "Парковка", "by": "Админ", "at": 1797300000, "due_s": 259200 }], "due": 250 }));
+        let st = status_text(now);
+        assert!(st.contains("licenses=car\nfines_due=250\njob=\njob_title=\njob_active=0\n"), "{st}");
+        assert!(st.contains("[rp_job_kind]\nid=courier\ntitle=Курьер\n"), "{st}");
+        assert!(st.contains("[rp_license]\nkind=car\ntitle=водительские права\nprice=400\n[rp_license]\nkind=air\ntitle=лицензия пилота\nprice=4000\n"), "{st}");
+        assert!(st.contains("[rp_fine]\nid=7\namount=250\nreason=Парковка\nby=Админ\nat=1797300000\ndue_s=259200\n"), "{st}");
+        // Papers: a licence bought, a fine paid; checked first.
+        assert_eq!(order("rp_license_buy", &f(&[("kind", "car")]), "l0", now), Err("have_license".into()));
+        assert_eq!(order("rp_license_buy", &f(&[("kind", "boat")]), "l0", now), Err("bad_kind".into()));
+        assert_eq!(order("rp_license_buy", &f(&[("kind", "air")]), "l1", now), Ok(()));
+        assert_eq!(drain(), vec![("license_buy", json!({ "kind": "air", "rid": "l1" }))]);
+        assert!(answered(&json!({ "op": "license_buy", "rid": "l1", "kind": "air" }), None));
+        assert_eq!(order("rp_fine_pay", &f(&[("id", "8")]), "f0", now), Err("no_fine".into()));
+        assert_eq!(order("rp_fine_pay", &f(&[("id", "7")]), "f1", now), Ok(()));
+        assert_eq!(drain(), vec![("fine_pay", json!({ "id": 7, "rid": "f1" }))]);
+        assert!(answered(&json!({ "op": "fine_pay", "rid": "f1", "code": "not_enough" }), Some("not_enough")));
+        assert!(status_text(now).contains("answer=f1:rp_fine_pay:error:not_enough"));
         let _ = drain();
 
-        // A shift: its point on the map and in [rp_job]; a new point moves the mark; the end clears it.
+        // A shift: its point on the map and in [rp]; a new point moves the mark; the end clears it.
         let (rev0, none) = job_point();
         assert!(none.is_none());
         assert_eq!(order("rp_job_start", &[], "j1", now), Ok(()));
@@ -1153,7 +1264,7 @@ mod tests {
         assert!(rev1 > rev0);
         assert_eq!(point, Some(([-132.5, 153.5], "Пристань Вайс-Сити".to_string())));
         let st = status_text(now);
-        assert!(st.contains("[rp_job]\njob=courier\ntitle=Курьер\npoint=Пристань Вайс-Сити\nx=-132.5\ny=153.5\npay=170\nearned=0\ndeliveries=0\nhour_left=5000\n"), "{st}");
+        assert!(st.contains("job=courier\njob_title=Курьер\njob_active=1\njob_point=Пристань Вайс-Сити\njob_x=-132.5\njob_y=153.5\njob_pay=170\njob_earned=0\njob_deliveries=0\njob_hour_left=5000\n"), "{st}");
         job(&json!({ "job": "courier", "active": true, "point": { "name": "Пристань Вайс-Сити", "pos": [-132.5, 153.5, null] }, "pay": 170, "earned": 170, "deliveries": 1 }));
         assert_eq!(job_point().0, rev1, "the same point: the mark stays");
         job(&json!({ "job": "courier", "active": true, "point": { "name": "Колесо обозрения", "pos": [23.7, 128.0, null] }, "pay": 90, "earned": 170, "deliveries": 1 }));
@@ -1162,7 +1273,7 @@ mod tests {
         assert_eq!(drain(), vec![("job_stop", json!({ "rid": "j2" }))]);
         job(&json!({ "active": false, "earned": 260, "deliveries": 2 }));
         assert_eq!(job_point().1, None);
-        assert!(!status_text(now).contains("[rp_job]"));
+        assert!(status_text(now).contains("job=courier\njob_title=Курьер\njob_active=0\njob_point=\njob_x=\njob_y=\njob_pay=\njob_earned=260\njob_deliveries=2\n"), "the last shift's end");
 
         // The passport: to the nearest, to one by name, to none near.
         assert_eq!(order("rp_show_passport", &[], "p0", now), Err("too_far".into()));
@@ -1176,9 +1287,10 @@ mod tests {
         // One shown to this player.
         passport(&json!({ "from": "u2", "name": "Анна Смирнова", "passport": "654321", "born": "1995-03-02", "age": 31, "sex": "f" }), now);
         let st = status_text(now);
-        assert!(st.contains("[rp_passport]\nfrom=u2\nname=Анна Смирнова\n") && st.contains("passport=654321\nborn=1995-03-02\nage=31\nsex=f\n"), "{st}");
+        assert!(st.contains("[rp_passport_shown]\nseq=1\nfrom=u2\nname=Анна Смирнова\n") && st.contains("passport=654321\nborn=1995-03-02\nage=31\nsex=f\n"), "{st}");
         assert!(crate::chat::status_text(true).contains("Анна Смирнова, 31 лет, родилась 1995-03-02, паспорт № 654321"));
-        assert!(!status_text(now + PASSPORT_SHOWN).contains("[rp_passport]"), "shown for a while");
+        passport(&json!({ "from": "u3", "name": "Борис Козлов", "passport": "111222", "sex": "m" }), now);
+        assert!(status_text(now).contains("[rp_passport_shown]\nseq=2\nfrom=u3\n"), "a new one: its number grows");
 
         // The chat's commands.
         assert_eq!(crate::chat::send("near", "/s Стой!"), Ok(()));

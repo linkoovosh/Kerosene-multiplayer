@@ -1488,6 +1488,11 @@ fn handle(
             crate::rp::job(&message.payload);
             Ok(false)
         }
+        // LinkoArts: the RP character's fines unpaid (`crate::rp`).
+        "fines" => {
+            crate::rp::fines(&message.payload);
+            Ok(false)
+        }
         // LinkoArts: a passport another RP player showed (`crate::rp`).
         "passport" => {
             crate::rp::passport(&message.payload, Instant::now());
