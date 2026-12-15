@@ -866,7 +866,11 @@ fn relay(
         // LinkoArts: knocked out on an RP server (`crate::rp`).
         if crate::rp::take_downed() {
             (log)("multi: knocked out: the server is told");
-            ws.send_text(&proto::envelope("downed", json!({})))?;
+            ws.send_text(&proto::envelope("downed", crate::rpems::downed_payload(now)))?;
+        }
+        // LinkoArts: the hurts this player took (`crate::rpems`).
+        while let Some((op, payload)) = crate::rpems::take_outgoing(now) {
+            ws.send_text(&proto::envelope(op, payload))?;
         }
         if crate::progress::take_spawn_ask() {
             (log)("multi: asking the server for its spawn point");
@@ -1554,6 +1558,11 @@ fn handle(
         }
         "seat" => {
             crate::rp::seat(&message.payload);
+            Ok(false)
+        }
+        // LinkoArts: EMS deeper: injuries, a hospital bed, a medic at work (`crate::rpems`).
+        "injury" | "hospital_bed" | "ems_treating" => {
+            crate::rpems::incoming(message.op.as_str(), &message.payload, Instant::now());
             Ok(false)
         }
         // LinkoArts: what the RP server shows in Home / F10 (`crate::rppanel`).

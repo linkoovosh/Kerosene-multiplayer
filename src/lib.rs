@@ -45,6 +45,7 @@ pub mod rpcity;
 pub mod places;
 pub mod fire;
 pub mod rppanel;
+pub mod rpems;
 pub mod saves;
 pub mod modules;
 pub mod looks;

@@ -533,6 +533,7 @@ pub fn status_text(now: Instant) -> String {
         t.push_str(&crate::places::rp_keys());
         t.push_str(&crate::fire::rp_keys());
         t.push_str(&crate::rppanel::rp_keys());
+        t.push_str(&crate::rpems::rp_keys(now));
         // The city's (`crate::rpcity`): the faction and the duty, cuffs, the home, the taxi.
         t.push_str(&crate::rpcity::rp_keys());
 
@@ -1252,6 +1253,7 @@ pub fn reset() {
     crate::fire::reset();
     crate::rppanel::reset();
     crate::police::reset();
+    crate::rpems::reset();
     *CONVOY.lock().unwrap_or_else(|e| e.into_inner()) = (None, None);
     job_moved();
 }

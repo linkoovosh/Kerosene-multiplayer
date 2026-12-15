@@ -35,6 +35,7 @@ mod police_act;
 mod places_act;
 mod convoy_act;
 mod fire_act;
+mod ems_act;
 mod look_act;
 mod hook_keys;
 
@@ -2890,6 +2891,8 @@ static NITRO: Mutex<Option<nitro_act::NitroAct>> = Mutex::new(None);
 static POLICE: Mutex<Option<police_act::PoliceAct>> = Mutex::new(None);
 /// LinkoArts: the RP server's fires, burning for real (`fire_act`).
 static FIRES: Mutex<Option<fire_act::FireAct>> = Mutex::new(None);
+/// LinkoArts: EMS deeper: hurts told, injuries shown (`ems_act`).
+static EMS: Mutex<Option<ems_act::EmsAct>> = Mutex::new(None);
 
 /// The copies made hurtable, the last hit on us (who, when), whether we were dead.
 #[derive(Default)]
@@ -6357,6 +6360,9 @@ unsafe fn tick(
     }
     if let Ok(mut convoy) = CONVOY.lock() {
         unsafe { convoy.get_or_insert_with(Default::default).tick(hook, ped, puppets, now) };
+    }
+    if let Ok(mut ems) = EMS.lock() {
+        unsafe { ems.get_or_insert_with(Default::default).tick(hook, ped, now) };
     }
     part_done(12, &mut part_at);
     if !shared.previewing() {
