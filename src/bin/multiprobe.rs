@@ -148,6 +148,12 @@ fn main() {
     // `probe: jail …`, `probe: offer …`.
     let mut accept_offers = false;
     let mut rp_char: Option<String> = None;
+    // LinkoArts: `--load`: the RP's share of the game's fiber without the game, on the server's
+    // data as it comes: a thread does the RP's calls of a fiber's pass 60 times a second (the
+    // places, the fires, the marks every 500 ms, the ranks over the others, …) and `status.ini`'s
+    // `[rp]` four times a second (the network thread's, holding the RP's locks the fiber waits on);
+    // every 5 s a line `probe: load: …` as the game's `load:`.
+    let mut load = false;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -226,6 +232,7 @@ fn main() {
             "--say-ch" => say_ch = Some(value()),
             "--rp-char" => rp_char = Some(value()),
             "--accept-offers" => accept_offers = true,
+            "--load" => load = true,
             "--give-cash" => {
                 let v = value();
                 let (to, n) = v.rsplit_once(':').unwrap_or((v.as_str(), "0"));
@@ -410,6 +417,10 @@ fn main() {
         });
     }
     std::thread::spawn(move || net::run(netted, live, log));
+    if load {
+        let watched = Arc::clone(&shared);
+        std::thread::spawn(move || rp_load(&watched));
+    }
 
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut last = String::new();
@@ -759,6 +770,74 @@ fn main() {
         shared.peers().len(),
         seen_peer
     );
+}
+
+/// LinkoArts: `--load`: the RP's calls of the game fiber's pass (`game::places_act`, `rp_act`,
+/// `fire_act`, `ranks_act`, `ems_act`, `police_act`), 60 times a second, and `[rp]` of `status.ini`
+/// four times a second; a line every 5 s. The game's own calls are not here: this is the mod's
+/// share of a pass on the server's data, and how long the RP's locks are held for `status.ini`.
+fn rp_load(shared: &Shared) {
+    use kerosene_multi::{depts, fire, places, rp, rpcity, rpems, rppanel, rpranks};
+    const EVERY: Duration = Duration::from_secs(5);
+    let mut since = Instant::now();
+    let (mut passes, mut total, mut worst) = (0u32, Duration::ZERO, Duration::ZERO);
+    let (mut writes, mut w_total, mut w_worst, mut bytes) = (0u32, Duration::ZERO, Duration::ZERO, 0usize);
+    let (mut next_marks, mut next_write) = (Instant::now(), Instant::now());
+    let mut marks = 0usize;
+    loop {
+        std::thread::sleep(Duration::from_millis(16));
+        let now = Instant::now();
+        if rp::is_rp() {
+            let started = Instant::now();
+            places::set_me([100.0, 200.0, 30.0]);
+            let near = places::all();
+            let prompts: usize = near.iter().filter_map(|p| p.use_.as_ref()).map(|u| places::prompt_line(u).len()).sum();
+            let (_, fires) = fire::list();
+            for f in &fires {
+                let _ = fire::flame_points(f.at, f.radius, 6);
+            }
+            let _ = (rp::is_down(), rp::jail_now(now), rpcity::is_cuffed(), rpcity::service_on_duty(), rpems::effects(), rpranks::my_car());
+            for (uid, _) in shared.peers() {
+                let _ = (rpranks::head_of(&uid), rpranks::car_of(&uid));
+            }
+            if now >= next_marks {
+                next_marks = now + Duration::from_millis(500);
+                marks = rp::marks(now).len() + rppanel::marks().len() + depts::zone_marks().len();
+            }
+            let spent = started.elapsed();
+            std::hint::black_box(prompts);
+            passes += 1;
+            total += spent;
+            worst = worst.max(spent);
+            if now >= next_write {
+                next_write = now + Duration::from_millis(250);
+                let started = Instant::now();
+                let text = rp::status_text(now);
+                let spent = started.elapsed();
+                writes += 1;
+                w_total += spent;
+                w_worst = w_worst.max(spent);
+                bytes = text.len();
+            }
+        }
+        if now.duration_since(since) >= EVERY {
+            if passes > 0 {
+                println!(
+                    "probe: load: {:.0} passes a second, {:.3} ms each, the longest {:.2} ms; places {}, marks {}; [rp] {:.3} ms each, the longest {:.2} ms, {} bytes",
+                    passes as f32 / now.duration_since(since).as_secs_f32(),
+                    total.as_secs_f32() * 1000.0 / passes as f32,
+                    worst.as_secs_f32() * 1000.0,
+                    places::all().len(),
+                    marks,
+                    w_total.as_secs_f32() * 1000.0 / writes.max(1) as f32,
+                    w_worst.as_secs_f32() * 1000.0,
+                    bytes,
+                );
+            }
+            since = now;
+            (passes, total, worst, writes, w_total, w_worst) = (0, Duration::ZERO, Duration::ZERO, 0, Duration::ZERO, Duration::ZERO);
+        }
+    }
 }
 
 #[cfg(test)]
