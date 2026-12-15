@@ -252,6 +252,8 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
     let mut want = Want::default();
     let mut backoff = 2u64;
     let mut was_on = false;
+    // LinkoArts: «Нет входа на сервер» was said for this stretch without a token.
+    let mut told_no_token = false;
     loop {
         // LinkoArts: a newer copy of the mod took over (`crate::unload`). This copy's session
         // ended (its epoch moved: the progress was sent as on any leaving); it lets go of the
@@ -320,6 +322,7 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
             }
         }
         let epoch = shared.epoch();
+        let mut no_token = false;
         if let Err(why) = session(&shared, &cfg, &target, &mut want, &live, &log, epoch) {
             if why == CHANGED {
                 // The menu asked for another lobby (or the settings file
@@ -332,7 +335,8 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                 (log)(&format!("multi: {why}"));
                 // LinkoArts: a server that wants a newer release of the mod says so at once; it
                 // will say the same until the launcher updates the mod, so ask far less often.
-                if why.starts_with("mod_outdated") || why.starts_with("pack_outdated") {
+                // (Inside another dial's words too: «no node knows lobby X (mod_outdated: …)».)
+                if why.contains("mod_outdated") || why.contains("pack_outdated") {
                     backoff = backoff.max(30);
                 }
                 // LinkoArts: a mod the server does not let in (`forbidden_mods`): it will say the same
@@ -351,8 +355,15 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                 // LinkoArts: a server that wants a sign-in this game has not got waits for one
                 // (a new `mur_token` from the launcher ends the wait at once); one that sent the
                 // player away is not dialled again until F10 says so.
-                if why.starts_with("auth_required") {
+                if why.contains("auth_required") {
                     backoff = backoff.max(30);
+                }
+                // LinkoArts: no token at all: said once, and not dialled again until the settings
+                // file (where the launcher writes one) or F10 says otherwise (`NO_TOKEN_WAIT`).
+                no_token = has_no_token(&why);
+                if no_token && !told_no_token {
+                    told_no_token = true;
+                    (log)("multi: no sign-in token: waiting for the launcher to write one");
                 }
                 let sent_away = sent_away(&why);
                 if sent_away {
@@ -366,7 +377,7 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                     s.error = why.clone();
                     s.players.clear();
                     s.role.clear();
-                    s.note = format!("Multi: {why}");
+                    s.note = if no_token { format!("{NO_SIGN_IN_TITLE}: {NO_SIGN_IN_TEXT}") } else { format!("Multi: {why}") };
                     s.account.waiting.clear();
                 });
                 if sent_away {
@@ -377,13 +388,14 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                 shared.clear_remotes();
                 // LinkoArts: the lobby this game made closed while we were out
                 // (nobody stayed in it): the next round makes a new one.
-                if want.made.is_some() && lobbies_gone(&why) {
+                // (A sign-in that failed is said in the same words, and is not a closed lobby.)
+                if want.made.is_some() && lobbies_gone(&why) && !no_token {
                     (log)("multi: the lobby this game made is closed; making a new one");
                     want.made = None;
                 }
                 // A rename keeps its lobby or stops: it never creates one in
                 // its place, which is what the player asked not to happen.
-                if want.rejoin && lobbies_gone(&why) {
+                if want.rejoin && lobbies_gone(&why) && !no_token {
                     want.rejoin = false;
                     want.idle = true;
                     shared.update(|s| {
@@ -395,19 +407,24 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
         } else {
             want.rejoin = false;
         }
+        if !no_token {
+            told_no_token = false;
+        }
         // A session that lasted is not a failure loop: start the wait over.
         if started.elapsed() > Duration::from_secs(30) {
             backoff = 2;
         }
         let jitter = Duration::from_millis(u64::from((started.elapsed().subsec_nanos()) % 1000));
-        let wait = Duration::from_secs(backoff) + jitter;
-        (log)(&format!("multi: retrying in {} s", wait.as_secs()));
+        let wait = if no_token { NO_TOKEN_WAIT } else { Duration::from_secs(backoff) + jitter };
+        if !no_token {
+            (log)(&format!("multi: retrying in {} s", wait.as_secs()));
+        }
         shared.update(|s| s.connected = false);
         // LinkoArts: an order from F10 (or a settings change) ends the wait,
         // rather than sitting up to 30 s behind a failed dial.
         let (epoch, version) = (shared.epoch(), live.version());
         let until = Instant::now() + wait;
-        while Instant::now() < until && shared.epoch() == epoch && live.version() == version {
+        while Instant::now() < until && shared.epoch() == epoch && live.version() == version && !crate::unload::retired() {
             std::thread::sleep(Duration::from_millis(100));
         }
         if shared.epoch() != epoch || live.version() != version {
@@ -1732,6 +1749,23 @@ const WELCOME_WAIT: Duration = Duration::from_millis(800);
 /// How long a sign-in may take: the server asks MurCHAT about a `mur_token`.
 const LOGIN_WAIT: Duration = Duration::from_secs(15);
 
+/// LinkoArts: what the player is told, once, when a server wants a sign-in and this game has
+/// no token at all: on the screen (the status' note) and in F10's account part (`auth_message`;
+/// the chat is written only in a lobby, so not there).
+const NO_SIGN_IN_TITLE: &str = "Нет входа на сервер";
+const NO_SIGN_IN_TEXT: &str = "откройте лаунчер, войдите через MurCHAT и нажмите «Играть»";
+
+/// How long a dial with no token waits for the launcher to write one before it looks again
+/// anyway: a new token (or any change of the settings file, or an order from F10) ends the
+/// wait at once.
+const NO_TOKEN_WAIT: Duration = Duration::from_secs(600);
+
+/// Whether a dial ended for want of any token to sign in with (`greet`'s `auth_required`, as it
+/// is or inside the lobby search's words: «no node knows lobby X (auth_required: …)»).
+fn has_no_token(why: &str) -> bool {
+    why.contains("auth_required: no sign-in (no_token)")
+}
+
 /// How often a LinkoArts server is told again what is loaded in the game.
 const MODULES_EVERY: Duration = Duration::from_secs(120);
 
@@ -1911,6 +1945,8 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
         }
     }
     let (code, why) = failed;
+    // LinkoArts: no token at all: what to do, for F10's account part.
+    let why = if code == "no_token" && why.is_empty() { format!("{NO_SIGN_IN_TITLE}: {NO_SIGN_IN_TEXT}") } else { why };
     shared.update(|s| {
         s.account.need_login = true;
         s.account.auth_error = code.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(40).collect();
@@ -2707,6 +2743,14 @@ mod tests {
     }
 
     #[test]
+    fn only_a_dial_with_no_token_at_all_waits_for_the_launcher() {
+        assert!(super::has_no_token("auth_required: no sign-in (no_token)"));
+        assert!(super::has_no_token("no node knows lobby RPLOBD (auth_required: no sign-in (no_token))"));
+        assert!(!super::has_no_token("auth_required: no sign-in (invalid_token)"), "a refused token is forgotten: the next dial says no_token");
+        assert!(!super::has_no_token("mod_outdated: release 30"));
+    }
+
+    #[test]
     fn a_server_that_requires_a_sign_in_this_game_has_not_got_says_so() {
         // `greet` resets the RP state (`crate::rp::welcome`) and the progress: these tests and
         // theirs never overlap (always in this order: perks, rp, progress, lead).
@@ -2722,6 +2766,7 @@ mod tests {
         let account = shared.status().account;
         assert!(account.need_login);
         assert_eq!(account.auth_error, "no_token");
+        assert_eq!(account.auth_message, "Нет входа на сервер: откройте лаунчер, войдите через MurCHAT и нажмите «Играть»");
         assert!(account.welcome.is_some(), "the greeting is shown all the same");
 
         // Optional: the game plays without one.

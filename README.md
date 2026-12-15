@@ -10,6 +10,17 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.25: «Нет входа на сервер» once, and a wait for the launcher's token
+
+- A server that wants a sign-in, with no token at all in this game: «Нет входа на сервер: откройте лаунчер,
+  войдите через MurCHAT и нажмите «Играть»» once on the screen and as `[account] auth_message` for F10; the
+  mod then dials again only when the settings file changes (the launcher's new token), F10 orders, or after
+  10 minutes, not every 30 s.
+- The longer waits after `auth_required` and `mod_outdated` work again: the lobby search wraps those words
+  («no node knows lobby X (…)»), which the old check missed.
+- Checked with a bot against server-core 1a98dde: one dial with no token, then quiet; the token written, it
+  signed in at once.
+
 ### linkoarts.24: with server-core's law (1a98dde): the car shop, its places, aircraft from the garage
 
 - `car_shop {list}` as `[rp_car]` (F10 0.48.28's «Автосалон»).
