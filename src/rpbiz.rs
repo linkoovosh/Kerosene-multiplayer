@@ -460,7 +460,8 @@ fn hash_of(v: Option<&Value>) -> Option<u32> {
 
 /// `item_effect {item, effect, amount, weapon?, ammo?, vehicle?, nitro?}`: what the fiber does
 /// (`heal`, `armor`, `repair`, `weapon`, `ammo`); `refuel` and `drunk` are only said (the mod has
-/// no fuel and no drunkenness); `nitro` is kept for the car's nitro ([`nitro`]).
+/// no fuel and no drunkenness); `nitro` goes on the car's nitro (`crate::nitro`, kept in
+/// [`nitro`] too), `nitro_fill` fills its tank.
 fn item_effect(payload: &Value) {
     let amount = payload.get("amount").and_then(Value::as_i64).unwrap_or(0);
     let effect = match val(payload, "effect").as_str() {
@@ -484,8 +485,25 @@ fn item_effect(payload: &Value) {
             if let Some(n) = Nitro::parse(payload.get("nitro")) {
                 state(|s| s.nitro = Some((val(payload, "vehicle"), n)));
                 // On the car out at once (`crate::nitro`), not only from its next `vehicle_spawn`.
-                crate::nitro::fitted(&val(payload, "vehicle"), crate::nitro::Spec { charges: n.charges, boost: n.boost, recharge_s: n.recharge_s });
-                crate::chat::local("info", "Нитро", &format!("Установлено: зарядов — {}, перезарядка {} с.", n.charges, n.recharge_s));
+                if let Some(spec) = crate::nitro::Spec::parse(payload.get("nitro")) {
+                    crate::nitro::fitted(&val(payload, "vehicle"), spec);
+                    let text = format!(
+                        "Нитро {} уровня установлено: баллон на {} с, полный за {} с. За рулём держите клавишу нитро (Левый Shift).",
+                        spec.level,
+                        spec.capacity() as u32,
+                        spec.recharge_s
+                    );
+                    crate::chat::local("info", "Нитро", &text);
+                }
+            }
+            None
+        }
+        // A workshop's fill (the contract «нитро-система», §3): the tank full and cool.
+        "nitro_fill" => {
+            if crate::nitro::filled(&val(payload, "vehicle")) {
+                crate::chat::local("info", "Нитро", "Баллон нитро заправлен.");
+            } else {
+                crate::chat::local("warn", "Нитро", "На этой машине нет нитро: сначала поставьте его в мастерской.");
             }
             None
         }
@@ -951,6 +969,9 @@ mod tests {
     fn an_items_effect_is_the_fibers_or_only_said() {
         let _rp = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _chat = crate::chat::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _nitro = crate::nitro::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::nitro::set_mode(crate::nitro::Mode::Rp);
+        crate::nitro::reset();
         reset();
         crate::chat::clear();
         let now = Instant::now();
@@ -978,7 +999,15 @@ mod tests {
         assert_eq!(Nitro::parse(Some(&json!({ "charges": 0 }))), None);
         assert_eq!(Nitro::parse(Some(&json!({ "charges": 50, "boost": 9.0, "recharge_s": 1 }))), Some(Nitro { charges: 10, boost: 3.0, recharge_s: 5 }));
         let chat = crate::chat::status_text(true);
-        assert!(chat.contains("Бак полон.") && chat.contains("Вы выпили.") && chat.contains("Установлено: зарядов — 3, перезарядка 60 с."), "{chat}");
+        assert!(chat.contains("Бак полон.") && chat.contains("Вы выпили.") && chat.contains("Нитро 2 уровня установлено: баллон на 6 с, полный за 60 с."), "{chat}");
+        // A workshop's fill: the car out with nitro is filled; none out, said so.
+        assert_eq!(got(json!({ "item": "nitro_fill", "effect": "nitro_fill", "amount": 100, "vehicle": 7 })), None);
+        assert!(crate::chat::status_text(true).contains("На этой машине нет нитро"));
+        crate::nitro::spawned(&json!({ "id": 7, "nitro": { "level": 2, "charges": 3, "boost": 1.15, "recharge_s": 60 } }));
+        crate::nitro::attach(70);
+        assert_eq!(got(json!({ "item": "nitro_fill", "effect": "nitro_fill", "amount": 100, "vehicle": 7 })), None);
+        assert!(crate::chat::status_text(true).contains("Баллон нитро заправлен."));
+        crate::nitro::set_mode(crate::nitro::Mode::Off);
         reset();
     }
 }

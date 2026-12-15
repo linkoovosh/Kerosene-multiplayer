@@ -4271,6 +4271,8 @@ unsafe fn ride_along(
         world_sync::dress_ride(hook, cfg, &mut puppet.sync, car, &ride);
         // LinkoArts: its light bar and spotlight (`crate::police`).
         police_act::heard(car, &ride);
+        // LinkoArts: its nitro's flame (`crate::nitro`).
+        nitro_act::heard(car, &ride);
     }
     true
 }
@@ -5585,6 +5587,11 @@ unsafe fn solo_tick(hook: &Hook, shared: &Shared, cfg: &Config, spawner: &mut cr
     thread_local! {
         static NEXT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     }
+    // LinkoArts: a car's nitro (`crate::nitro`): every frame, any car the player drives.
+    if let Ok(mut nitro) = NITRO.lock() {
+        let ped = unsafe { entity_of(hook, id::PLAYER_PED_ID, &[]) };
+        unsafe { nitro.get_or_insert_with(Default::default).tick(hook, cfg, ped, None, now) };
+    }
     if NEXT.with(|n| n.get().is_some_and(|at| now < at)) {
         return;
     }
@@ -5671,6 +5678,8 @@ unsafe fn tick(
         let vehicle = vehicle.map(|ride| unsafe { sync.own_car(hook, cfg, car_in, ride, now) });
         // LinkoArts: and with a service car's light bar and spotlight (`crate::police`).
         let vehicle = vehicle.map(|ride| police_act::outgoing(car_in, ride));
+        // And with its nitro's flame (`crate::nitro`).
+        let vehicle = vehicle.map(nitro_act::outgoing);
         PART_WORST[17].fetch_max(car_at.elapsed().as_nanos() as u64, Ordering::Relaxed);
         own_car = if seat.is_none() { car_in } else { None };
         if car_in.is_none() && !dead {
@@ -5748,7 +5757,7 @@ unsafe fn tick(
     unsafe { biz_act::tick(hook, spawner, perks, ped, now) };
     // LinkoArts: an RP server's knockout, hospital and jail (`crate::rp`).
     unsafe { rp.tick(hook, perks, ped, now) };
-    // LinkoArts: a car's nitro on an RP server (`crate::nitro`).
+    // LinkoArts: a car's nitro (`crate::nitro`): in a lobby any car, on an RP server a tuned one.
     if let Ok(mut nitro) = NITRO.lock() {
         unsafe { nitro.get_or_insert_with(Default::default).tick(hook, cfg, ped, perks.bought(), now) };
     }

@@ -378,6 +378,10 @@ pub struct Ride {
     /// LinkoArts: where the car's spotlight falls, when it is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sl: Option<[f32; 3]>,
+    /// LinkoArts: the car's nitro burns now (`crate::nitro`): its level, 1–3, the flame's size.
+    /// The others draw the flame on their copy.
+    #[serde(default, skip_serializing_if = "is_zero8")]
+    pub nx: u8,
 }
 
 impl Ride {
@@ -751,6 +755,15 @@ mod tests {
         // And an older mod's car reads as one with nothing open, broken or on.
         let old: Ride = serde_json::from_str(r#"{"m":"1234","p":[0,0,0],"h":0}"#).unwrap();
         assert_eq!(old, Ride::at(0x1234, [0.0; 3], 0.0));
+    }
+
+    #[test]
+    fn a_cars_nitro_flame_rides_with_it_only_while_it_burns() {
+        let burning = Ride { nx: 3, ..Ride::at(0x1234, [0.0; 3], 0.0) };
+        let text = serde_json::to_string(&burning).unwrap();
+        assert!(text.contains(r#""nx":3"#), "{text}");
+        assert_eq!(serde_json::from_str::<Ride>(&text).unwrap().nx, 3);
+        assert!(!serde_json::to_string(&Ride::at(0x1234, [0.0; 3], 0.0)).unwrap().contains("nx"));
     }
 
     #[test]

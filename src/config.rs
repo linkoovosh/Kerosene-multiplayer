@@ -153,8 +153,15 @@ pub struct Config {
     /// The camera type it is made with (`0`: the one Kerosene's freecam found, then
     /// `DEFAULT_SCRIPTED_CAMERA`).
     pub preview_cam_hash: u32,
-    /// LinkoArts: the key of a car's nitro on an RP server (`crate::nitro`), held in the car.
+    /// LinkoArts: a car's nitro (`crate::nitro`): on (single player and a lobby: any car; an RP
+    /// server: a car tuned at a workshop), the key held at the wheel, its gauge over the minimap,
+    /// the camera's kick and shake, the game's own nitrous kept to the tank (its gauge, its flame).
+    pub nitro: bool,
     pub nitro_key: String,
+    /// Where its gauge is: 1 over the minimap (bottom left), 2 bottom right, 0 none.
+    pub nitro_hud: u8,
+    pub nitro_fx: bool,
+    pub nitro_native: bool,
     /// LinkoArts: a service car's keys on an RP server (`crate::police`): the light bar and the
     /// siren, the spotlight; and the police's tablet (F10's page).
     pub siren_key: String,
@@ -215,7 +222,11 @@ impl Default for Config {
             token_server: String::new(),
             preview_camera: false,
             preview_cam_hash: 0,
+            nitro: true,
             nitro_key: "lshift".into(),
+            nitro_hud: 1,
+            nitro_fx: true,
+            nitro_native: true,
             siren_key: "g".into(),
             spot_key: "l".into(),
             tablet_key: "b".into(),
@@ -316,7 +327,23 @@ impl Config {
                     let digits = value.trim_start_matches("0x").trim_start_matches("0X");
                     cfg.preview_cam_hash = u32::from_str_radix(digits, 16).unwrap_or(0);
                 }
-                "nitro_key" => cfg.nitro_key = value.to_ascii_lowercase(),
+                "nitro" => cfg.nitro = on(value),
+                // Not E: at the wheel E is the places' key (and the game's way out of the car).
+                "nitro_key" => {
+                    cfg.nitro_key = match value.to_ascii_lowercase() {
+                        k if k == "e" => "lshift".into(),
+                        k => k,
+                    }
+                }
+                "nitro_hud" => {
+                    cfg.nitro_hud = match value.trim().to_ascii_lowercase().as_str() {
+                        "2" | "right" => 2,
+                        v if on(v) => 1,
+                        _ => 0,
+                    }
+                }
+                "nitro_fx" => cfg.nitro_fx = on(value),
+                "nitro_native" => cfg.nitro_native = on(value),
                 "siren_key" => cfg.siren_key = value.to_ascii_lowercase(),
                 "spot_key" => cfg.spot_key = value.to_ascii_lowercase(),
                 "tablet_key" => cfg.tablet_key = value.to_ascii_lowercase(),
@@ -523,9 +550,18 @@ impl Config {
              preview_camera={}\n\
              # The camera type for it (hex); 0: the one Kerosene's freecam uses.\n\
              preview_cam_hash=0x{:08X}\n\
-             # LinkoArts: on an RP server, the key of a car's nitro (bought at the car shop):\n\
-             # lshift, x, a letter, 0x.. (not e: e is the places' key).  0: none.\n\
+             # LinkoArts: a car's nitro: 1 on (single player and a lobby: any car, level 2;\n\
+             # an RP server: only a car tuned at a workshop, levels 1-3), 0 off.\n\
+             nitro={}\n\
+             # Its key, held at the wheel: lshift, x, a letter, 0x.. (not e: e is the\n\
+             # places' key).  0: none.\n\
              nitro_key={}\n\
+             # Its gauge: 1 over the minimap (bottom left), 2 bottom right, 0 none.\n\
+             nitro_hud={}\n\
+             # The camera's kick and shake; the game's own nitrous kept to the tank (its\n\
+             # gauge and flame).  1 on, 0 off.\n\
+             nitro_fx={}\n\
+             nitro_native={}\n\
              \n\
              # LinkoArts: on an RP server, a service on duty at the wheel: the light bar\n\
              # (with the siren, the lights alone, off) and the spotlight, which lights\n\
@@ -581,7 +617,11 @@ impl Config {
             c.token_server,
             if c.preview_camera { 1 } else { 0 },
             c.preview_cam_hash,
+            if c.nitro { 1 } else { 0 },
             c.nitro_key,
+            c.nitro_hud,
+            if c.nitro_fx { 1 } else { 0 },
+            if c.nitro_native { 1 } else { 0 },
             c.siren_key,
             c.spot_key,
             c.tablet_key,
@@ -854,5 +894,18 @@ mod tests {
         assert_eq!(cfg.token_server, "95.1.2.3:7790");
         assert_eq!((cfg.mur_token.as_str(), cfg.mur_token_server.as_str(), cfg.token.as_str()), ("abc.def", "linkoarst-murchat.ru", "t-30"));
         assert_eq!(Config::parse(&cfg.to_text()), cfg);
+    }
+
+    #[test]
+    fn nitro_is_on_by_default_its_key_is_left_shift_and_never_e() {
+        let c = Config::default();
+        assert!(c.nitro && c.nitro_hud == 1 && c.nitro_fx && c.nitro_native);
+        assert_eq!(c.nitro_key, "lshift");
+        assert_eq!(Config::parse("nitro_key=E\n").nitro_key, "lshift", "E is the places' key");
+        assert_eq!(Config::parse("nitro_key=X\n").nitro_key, "x");
+        let off = Config::parse("nitro=0\nnitro_hud=off\nnitro_fx=0\nnitro_native=no\n");
+        assert!(!off.nitro && off.nitro_hud == 0 && !off.nitro_fx && !off.nitro_native);
+        assert_eq!(Config::parse("nitro_hud=2\n").nitro_hud, 2);
+        assert_eq!(Config::parse(&off.to_text()), off);
     }
 }
