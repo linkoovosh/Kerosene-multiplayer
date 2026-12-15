@@ -782,16 +782,21 @@ fn rp_load(shared: &Shared) {
     let mut since = Instant::now();
     let (mut passes, mut total, mut worst) = (0u32, Duration::ZERO, Duration::ZERO);
     let (mut writes, mut w_total, mut w_worst, mut bytes) = (0u32, Duration::ZERO, Duration::ZERO, 0usize);
-    let (mut next_marks, mut next_write) = (Instant::now(), Instant::now());
+    let (mut next_marks, mut next_write, mut next_list) = (Instant::now(), Instant::now(), Instant::now());
     let mut marks = 0usize;
+    let mut near: Vec<places::Place> = Vec::new();
     loop {
         std::thread::sleep(Duration::from_millis(16));
         let now = Instant::now();
         if rp::is_rp() {
             let started = Instant::now();
+            // As `places_act`: the list read every 250 ms, the prompt of the one place in reach.
             places::set_me([100.0, 200.0, 30.0]);
-            let near = places::all();
-            let prompts: usize = near.iter().filter_map(|p| p.use_.as_ref()).map(|u| places::prompt_line(u).len()).sum();
+            if now >= next_list {
+                next_list = now + Duration::from_millis(250);
+                near = places::all();
+            }
+            let prompts = near.iter().find_map(|p| p.use_.as_ref()).map_or(0, |u| places::prompt_line(u).len());
             let (_, fires) = fire::list();
             for f in &fires {
                 let _ = fire::flame_points(f.at, f.radius, 6);
