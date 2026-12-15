@@ -394,6 +394,27 @@ mod tests {
     }
 
     #[test]
+    fn server_core_433fd71s_message_is_read() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        // `uniform_json` of server-core 433fd71: name and title the same, a text only for a lead
+        // with one in the pack.
+        received(&json!({ "job": "ems", "on": true, "name": "Форма EMS", "title": "Форма EMS", "modmee": { "jason": "medic j" } }));
+        assert_eq!(step(Some(Lead::Lucia), true, true, true, at(0)), None, "no text for Lucia");
+        assert_eq!(step(Some(Lead::Jason), true, true, true, at(0)), Some(Do::Read(Lead::Jason)));
+        read(Some("his".into()));
+        assert_eq!(take_dress(), Some(Do::Wear(Lead::Jason, "medic j".into())));
+        worn(true);
+        assert_eq!((status_keys()[0].1.as_str(), status_keys()[1].1.as_str()), ("ems", "Форма EMS"));
+        received(&json!({ "job": "ems", "on": false }));
+        assert_eq!(step(Some(Lead::Jason), true, true, true, at(10)), Some(Do::Wear(Lead::Jason, "his".into())));
+        worn(true);
+        // The pack's empty entries: `modmee: {}`: nothing.
+        received(&json!({ "job": "taxi", "on": true, "name": "Форма такси", "title": "Форма такси", "modmee": {} }));
+        assert_eq!(step(Some(Lead::Jason), true, true, true, at(20)), None);
+    }
+
+    #[test]
     fn no_text_for_this_lead_or_a_refusal_changes_nothing() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear();

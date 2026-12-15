@@ -10,6 +10,24 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.28: a profession's uniform on a shift; a car's nitro on a key
+
+The contract «РП-форма-нитро-мод-договор-15.12.md», agreed with server-core (rp-places-more 433fd71):
+- **Uniform**: the server's `uniform {job, on: true, name, title, modmee: {jason?, lucia?}}` when a shift (courier,
+  trucker, taxi) or a duty (police, EMS, lawyer) begins: the look worn is read from Modmee (`current_text`) and kept,
+  also in `Multi\uniform_back.txt`, then the uniform's text (a whole Modmee file from the RP pack) is put on
+  (`wear_text`). `{job, on: false}` (the end; a knockout or the jail end it too): the look kept is put back. A game
+  closed in uniform: the look back 10 s after entering the RP world, unless the server says a shift goes on. No text
+  for the player's lead: nothing changes. While it is on, saving the look and putting a saved look on answer
+  `uniform_on` (a uniform never becomes the player's look). Others see it as any look. `[rp] uniform`,
+  `uniform_title`. The pack's texts are taken in game (a Modmee slot saved, the file whole).
+- **Nitro**: `nitro {charges, boost, recharge_s}` on a car in `vehicles` and in `ok vehicle_spawn`: the car made
+  next for the garage carries it; at its wheel `nitro_key` (left Shift by default, a new setting; not E) pushes it
+  forward for 2 s a charge (a few m/s more a second, up to 70 m/s); a charge comes back every `recharge_s`.
+  `[rp] nitro` (`charges/max`), `nitro_ready_s`; `[rp_vehicle] nitro`. Its purchase is the server's (to come).
+- Checked: unit tests on server-core 433fd71's messages (the uniform on and off, one lead's text, the pack's empty
+  entries), the nitro's charges and their return. In game: to check (Modmee's entry, the push).
+
 ### linkoarts.27: no drop every few minutes; Home's lists and the balance kept over a redial
 
 - **The drop**: on the RP server the connection broke every 1–6 minutes with «Указанные данные не могут быть
