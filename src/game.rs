@@ -35,6 +35,7 @@ mod police_act;
 mod crime_act;
 mod jobcar_act;
 mod places_act;
+mod ranks_act;
 mod convoy_act;
 mod fire_act;
 mod ems_act;
@@ -2886,6 +2887,8 @@ unsafe fn replay_shots(hook: &Hook, shared: &Shared, puppets: &HashMap<String, P
 static FIGHT: Mutex<Option<Fight>> = Mutex::new(None);
 /// LinkoArts: the RP places in the world (`places_act`).
 static PLACES: Mutex<Option<places_act::PlacesAct>> = Mutex::new(None);
+/// LinkoArts: RP ranks seen in the world: over cars, and the service cars' look (`ranks_act`).
+static RANKS: Mutex<Option<ranks_act::RanksAct>> = Mutex::new(None);
 /// LinkoArts: the RP convoy, led and seated by the police (`convoy_act`).
 static CONVOY: Mutex<Option<convoy_act::ConvoyAct>> = Mutex::new(None);
 /// LinkoArts: a car's nitro (`nitro_act`).
@@ -6369,6 +6372,9 @@ unsafe fn tick(
     }
     if !shared.previewing() {
         unsafe { name_tags(hook, &peers, puppets) };
+        if let Ok(mut ranks) = RANKS.lock() {
+            unsafe { ranks.get_or_insert_with(Default::default).tick(hook, ped, &peers, puppets, now) };
+        }
         // LinkoArts: the RP places: rings, signs, the key to hold, the shift's waypoint.
         if let Ok(mut places) = PLACES.lock() {
             unsafe { places.get_or_insert_with(Default::default).tick(hook, ped, now) };
@@ -8080,10 +8086,12 @@ unsafe fn name_tags(hook: &Hook, peers: &[(String, crate::share::Peer)], puppets
             text(hook, &label, x + 0.0012, y + 0.0016, size, alpha.min(0xB0), 1); // black, a shadow
             text(hook, &label, x, y, size, (ink::TEXT & 0xFFFF_FF00) | alpha, 1);
         }
+        // LinkoArts: a member's rank on duty, over their name (`ranks_act`).
+        let rows = unsafe { ranks_act::over_name(hook, uid, x, y, size, alpha) };
         // LinkoArts: the player's stars, over their name.
         let stars = crate::sync::stars(peer.gun.wl);
         if !stars.is_empty() {
-            let up = y - size * 1.35;
+            let up = y - size * 1.35 * (1.0 + rows);
             unsafe {
                 text(hook, &stars, x + 0.0012, up + 0.0016, size, alpha.min(0xB0), 1);
                 text(hook, &stars, x, up, size, (ink::WARN & 0xFFFF_FF00) | alpha, 1);

@@ -583,6 +583,8 @@ pub fn status_text(now: Instant) -> String {
         // The businesses' (`crate::rpbiz`): where this player works, a robbery, the inventory.
         t.push_str(&crate::rpbiz::rp_keys(now));
         t.push_str(&crate::jobs::rp_keys());
+        // LinkoArts: this player's rank line and board (`crate::rpranks`).
+        t.push_str(&crate::rpranks::rp_keys());
 
         t.push_str(&format!(
             "life={}\nlife_left_s={}\ncan_hospital={}\nmedic_called={}\nmedic_price={}\nhospital_price={}\n",

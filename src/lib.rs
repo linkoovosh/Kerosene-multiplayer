@@ -42,6 +42,7 @@ pub mod share;
 pub mod pack;
 pub mod rp;
 pub mod rpcity;
+pub mod rpranks;
 pub mod places;
 pub mod fire;
 pub mod rppanel;
