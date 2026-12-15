@@ -41,6 +41,7 @@ pub mod proto;
 pub mod share;
 pub mod pack;
 pub mod rp;
+pub mod saves;
 pub mod modules;
 pub mod looks;
 pub mod lead;

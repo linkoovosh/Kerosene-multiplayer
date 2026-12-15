@@ -293,6 +293,22 @@ impl Commands {
     }
 }
 
+/// LinkoArts: whether F10 may join the server at `nodes_url` on this start's saves profile
+/// (`crate::saves`): refused (and said in the chat) when its saves are another server's.
+fn saves_allow(profile: Option<&str>, nodes_url: &str) -> Result<(), String> {
+    match crate::saves::join(profile, &crate::account::server_address(nodes_url)) {
+        crate::saves::Join::Allowed => Ok(()),
+        crate::saves::Join::Unguarded => {
+            crate::saves::warn_once();
+            Ok(())
+        }
+        crate::saves::Join::Refused => {
+            crate::chat::local("warn", "Сохранения", crate::saves::REFUSED);
+            Err("saves_profile".into())
+        }
+    }
+}
+
 /// Hands one order to the net thread.  `Ok` means it was taken: what came of a
 /// join shows in `state`, `code` and `room` of the status file a moment later.
 pub fn obey(order: Order, live: &Live, shared: &Shared) -> Result<(), String> {
@@ -352,6 +368,8 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
             } else {
                 format!("http://{server}/nodes.json")
             };
+            // LinkoArts: a server only on its own saves (`crate::saves`).
+            saves_allow(crate::saves::profile().as_deref(), &cfg.nodes_url)?;
             cfg.max_players = 30;
             cfg.outfit_sync = true;
             live.save(&cfg);
@@ -696,6 +714,19 @@ mod tests {
                 fields: vec![("first_name".into(), "Иван".into()), ("last_name".into(), "Петров".into()), ("born".into(), "1990-05-12".into()), ("sex".into(), "m".into())]
             })
         );
+    }
+
+    #[test]
+    fn f10_joins_a_server_only_on_its_own_saves() {
+        let rp = "https://linkoarst-murchat.ru/linkoarts/rp/nodes.json";
+        let official = "https://linkoarst-murchat.ru/linkoarts/online/nodes.json";
+        assert_eq!(saves_allow(Some("rp"), rp), Ok(()));
+        assert_eq!(saves_allow(Some("online"), official), Ok(()));
+        assert_eq!(saves_allow(Some("online"), "http://95.12.34.56:7790/nodes.json"), Ok(()));
+        assert_eq!(saves_allow(Some("online"), rp), Err("saves_profile".into()), "the official one's saves, to RP");
+        assert_eq!(saves_allow(Some("rp"), official), Err("saves_profile".into()));
+        assert_eq!(saves_allow(Some(""), official), Err("saves_profile".into()), "single player's saves");
+        assert_eq!(saves_allow(None, rp), Ok(()), "an older launcher: warned, not refused");
     }
 
     #[test]

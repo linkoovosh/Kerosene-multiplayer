@@ -1735,6 +1735,12 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
         crate::progress::guest(&key);
         return Ok(());
     }
+    // LinkoArts: what this server puts on the player reaches the game's saves; a start with no
+    // saves profile at all keeps them apart from nothing (`crate::saves`).
+    if crate::saves::profile().is_none() {
+        (log)("multi: no saves profile in this start (an older launcher): the game's autosave writes the single-player saves");
+        crate::saves::warn_once();
+    }
     // The file as it is now: the launcher may have written a new token since the dial.
     let now = live.config();
     let server = account::Server { nodes_url: &cfg.nodes_url, name: &name, node_id };

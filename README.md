@@ -10,6 +10,19 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.17: a server only on its own saves
+
+- What a server with accounts puts on the player (its money, weapons, place, look, Jason or Lucia) reaches
+  the game's saves through the game's own autosave. The build keeps them apart by a saves profile chosen at
+  the start (`LARP_SAVES_PROFILE`, which LinkoArts Launcher sets as `VICTORY_SAVES_PROFILE`): `rp` for the
+  RP server, `online` for another server with accounts, the single-player saves otherwise. The F10 «Online»
+  tab joined another server in the game, so an RP character was written into the official server's saves
+  and the other way round, or into the single-player ones.
+- F10 now joins the RP server only on the profile `rp`, any other server only on `online`; else it does not
+  join and says «Чтобы играть на этом сервере, запустите его из лаунчера (у него свои сохранения)».
+- A start with no such variable at all (an older launcher, or the game started without it) is not refused,
+  but says once «Обновите лаунчер, иначе онлайн запишется в сюжетные сохранения».
+
 ### linkoarts.16: no stutter every second online
 
 - Whether the game's memory may be read is asked of the working set (`QueryWorkingSetEx`, about a
