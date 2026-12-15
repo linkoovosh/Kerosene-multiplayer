@@ -265,7 +265,11 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
         for command in shared.take_commands() {
             want.apply(command, &shared, &live, &log);
         }
-        let cfg = want.effective(&live.config());
+        let mut cfg = want.effective(&live.config());
+        // LinkoArts: a single-player start (`crate::saves::solo`): never online, whatever the file says.
+        if crate::saves::solo() {
+            cfg.enabled = false;
+        }
         // LinkoArts: the public list once each time the mod is switched on
         // (at startup too), so F10 has one before it asks.
         if cfg.enabled && !was_on && live.has_lobbies_file() {
@@ -285,7 +289,9 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                 s.lobby.clear();
                 s.error.clear();
                 s.account.offline();
-                s.note = if cfg.enabled {
+                s.note = if crate::saves::solo() {
+                    "Multi: одиночная игра (онлайн — из лаунчера)".into()
+                } else if cfg.enabled {
                     "Multi: out of the lobby (F10 > Linkomods > Party)".into()
                 } else {
                     "Multi: off (F10 > Linkomods > Party)".into()

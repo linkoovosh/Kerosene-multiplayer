@@ -582,6 +582,10 @@ pub fn status_text(state: &AccountState) -> String {
     let mut text = String::new();
     let line = |text: &mut String, k: &str, v: &str| text.push_str(&format!("{k}={}\n", one_line(v)));
     let w = state.welcome.as_ref();
+    // LinkoArts: a single-player start (`crate::saves::solo`): Home's Jason or Lucia only.
+    if crate::saves::solo() {
+        return solo_text();
+    }
     if w.is_none() && state.signed.is_none() && state.kicked.is_empty() && state.auth_error.is_empty() {
         return text;
     }
@@ -639,6 +643,15 @@ pub fn status_text(state: &AccountState) -> String {
     text
 }
 
+/// `[account]` of a single-player start: no server (`accounts=off`), and Jason or Lucia for Home.
+pub fn solo_text() -> String {
+    let mut text = String::from("[account]\naccounts=off\n");
+    for (k, v) in crate::lead::status_keys() {
+        text.push_str(&format!("{k}={}\n", one_line(&v)));
+    }
+    text
+}
+
 /// A value that stays on its line.
 fn one_line(value: &str) -> String {
     value.chars().map(|c| if c == '\r' || c == '\n' { ' ' } else { c }).collect()
@@ -660,6 +673,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_single_player_start_writes_home_its_jason_or_lucia_only() {
+        let text = solo_text();
+        assert!(text.starts_with("[account]\naccounts=off\nlead="), "{text}");
+        assert!(text.contains("\nlead_can=") && text.contains("\nlead_answer="), "{text}");
+        assert!(!text.contains("signed_in") && !text.contains("money"), "nothing of a server");
+    }
 
     fn welcome(accounts: &str, price: Option<i64>) -> Welcome {
         let mut payload = json!({

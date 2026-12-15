@@ -57,6 +57,22 @@ pub fn join(profile: Option<&str>, server_address: &str) -> Join {
     if profile == want { Join::Allowed } else { Join::Refused }
 }
 
+/// LinkoArts: a single-player start (the launcher sets the profile empty, 0.8.22): the mod is
+/// there for Home (Jason or Lucia through Kerosene) and nothing of the online is done: no server,
+/// no lobby, no reading of bodies. The variable is read once: the launcher sets it at the start.
+pub fn solo() -> bool {
+    static SOLO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SOLO.get_or_init(|| is_solo(profile().as_deref()))
+}
+
+/// The profile set, and empty: the single-player saves.
+pub fn is_solo(profile: Option<&str>) -> bool {
+    profile == Some("")
+}
+
+/// What F10 is told when it asks for the online in a single-player start.
+pub const SOLO: &str = "Онлайн — из лаунчера: эта игра запущена как одиночная.";
+
 static WARNED: AtomicBool = AtomicBool::new(false);
 
 /// [`OLD_LAUNCHER`] in the game's chat, once a start.
@@ -83,6 +99,13 @@ mod tests {
         assert_eq!(join(Some(""), rp), Join::Refused, "single player's saves");
         assert_eq!(join(Some(""), official), Join::Refused);
         assert_eq!(join(None, rp), Join::Unguarded, "no variable at all: an older launcher");
+    }
+
+    #[test]
+    fn an_empty_profile_is_a_single_player_start() {
+        assert!(is_solo(Some("")));
+        assert!(!is_solo(None), "no variable: an older launcher, online as before");
+        assert!(!is_solo(Some("online")) && !is_solo(Some("rp")));
     }
 
     #[test]

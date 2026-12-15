@@ -5286,21 +5286,81 @@ unsafe extern "system" fn script_main() {
                 now,
             )
         };
-        unsafe { looks.tick(hook, shared, now) };
+        if !crate::saves::solo() {
+            unsafe { looks.tick(hook, shared, now) };
+        }
         if now >= next_keys {
             next_keys = now + Duration::from_millis(500);
             // From the greeting on (signing in, making an RP character), not only in a lobby.
             let locked = shared.status().account.menu_locked();
             unsafe { hook_keys.tick(hook, locked) };
         }
-        // Said only in a lobby: alone there is nothing of ours to weigh.
+        // Said only in a lobby: alone there is nothing of ours to weigh (a single-player start's
+        // light pass too, to see that it weighs nothing).
         if let Some(line) = load.add(now.elapsed(), Instant::now())
-            && shared.status().connected
+            && (crate::saves::solo() || shared.status().connected)
         {
             log_line(hook, &line);
         }
         unsafe { (hook.script_wait)(0) };
     }
+}
+
+/// LinkoArts: Jason or Lucia (`crate::lead`): who the player is, and a swap asked for, to Kerosene
+/// (four times a second; the kept lead only once the player is back in the world and in place).
+unsafe fn lead_tick(hook: &Hook, shared: &Shared, ped: Entity, now: Instant) {
+    thread_local! {
+        static LEAD_NEXT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
+    if !ped.valid() || LEAD_NEXT.with(|n| n.get().is_some_and(|at| now < at)) {
+        return;
+    }
+    LEAD_NEXT.with(|n| n.set(Some(now + Duration::from_millis(250))));
+    let local = shared.local();
+    let model = local.as_ref().map_or(0, |l| l.model);
+    let in_vehicle = local.as_ref().is_some_and(|l| l.vehicle.is_some() || l.seat.is_some());
+    let placed = shared.status().in_world && !crate::progress::restore_waiting();
+    crate::lead::seen(crate::lead::Lead::of_model(model), in_vehicle || !placed, crate::addon::lead_supported());
+    if let Some(to) = crate::lead::take_ask() {
+        log_line(hook, &format!("lead: swapping into {} (Kerosene)", to.word()));
+        if let Err(why) = crate::addon::switch_lead(to)
+            && let Some(text) = crate::lead::done(false, why)
+        {
+            crate::chat::local("warn", "Персонаж", &text);
+        }
+    }
+}
+
+/// LinkoArts: a single-player start's pass: four times a second the player (its model and car, for
+/// Jason or Lucia), whether it is in the world (`perks_act`) and Home's swap; nothing of the online.
+unsafe fn solo_tick(hook: &Hook, shared: &Shared, cfg: &Config, spawner: &mut create::Spawner, perks: &mut perks_act::PerksAct, now: Instant) {
+    thread_local! {
+        static NEXT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
+    if NEXT.with(|n| n.get().is_some_and(|at| now < at)) {
+        return;
+    }
+    NEXT.with(|n| n.set(Some(now + Duration::from_millis(250))));
+    let ped = unsafe { entity_of(hook, id::PLAYER_PED_ID, &[]) };
+    if ped.valid() {
+        let car_in = unsafe { vehicle_in(hook, ped) };
+        let hp = unsafe { health(hook, ped) };
+        shared.set_local(Some(Local {
+            p: unsafe { coords(hook, ped) },
+            h: unsafe { heading(hook, ped) },
+            hp,
+            alive: hp > 0 && !unsafe { dead_or_dying(hook, ped) },
+            at: now,
+            vehicle: if car_in.is_some() { unsafe { ride_of(hook, ped) } } else { None },
+            gun: Gun::default(),
+            model: unsafe { cell(hook, id::GET_ENTITY_MODEL, &ped.cells()) },
+            seat: None,
+        }));
+    } else {
+        shared.set_local(None);
+    }
+    unsafe { perks.tick(hook, cfg, spawner, ped, now) };
+    unsafe { lead_tick(hook, shared, ped, now) };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5324,6 +5384,11 @@ unsafe fn tick(
     dt: f32,
     now: Instant,
 ) {
+    // LinkoArts: a single-player start (`crate::saves::solo`): Home's Jason or Lucia only.
+    if crate::saves::solo() {
+        unsafe { solo_tick(hook, shared, cfg, spawner, perks, now) };
+        return;
+    }
     // The local player, which only we are authoritative on.
     let mut part_at = Instant::now();
     let ped = unsafe { entity_of(hook, id::PLAYER_PED_ID, &[]) };
@@ -5430,27 +5495,7 @@ unsafe fn tick(
     unsafe { progress.tick(hook, shared, spawner, perks, ped, now) };
     // LinkoArts: an RP server's knockout, hospital and jail (`crate::rp`).
     unsafe { rp.tick(hook, perks, ped, now) };
-    // LinkoArts: Jason or Lucia (`crate::lead`): who the player is, and a swap asked for, to Kerosene
-    // (four times a second; the kept lead only once the player is back in the world and in place).
-    thread_local! {
-        static LEAD_NEXT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-    }
-    if ped.valid() && LEAD_NEXT.with(|n| n.get().is_none_or(|at| now >= at)) {
-        LEAD_NEXT.with(|n| n.set(Some(now + Duration::from_millis(250))));
-        let local = shared.local();
-        let model = local.as_ref().map_or(0, |l| l.model);
-        let in_vehicle = local.as_ref().is_some_and(|l| l.vehicle.is_some() || l.seat.is_some());
-        let placed = shared.status().in_world && !crate::progress::restore_waiting();
-        crate::lead::seen(crate::lead::Lead::of_model(model), in_vehicle || !placed, crate::addon::lead_supported());
-        if let Some(to) = crate::lead::take_ask() {
-            log_line(hook, &format!("lead: swapping into {} (Kerosene)", to.word()));
-            if let Err(why) = crate::addon::switch_lead(to)
-                && let Some(text) = crate::lead::done(false, why)
-            {
-                crate::chat::local("warn", "Персонаж", &text);
-            }
-        }
-    }
+    unsafe { lead_tick(hook, shared, ped, now) };
     part_done(19, &mut part_at);
     // The world's peds and vehicles: ours out when we are the host, the host's
     // in when we are a client.

@@ -26,6 +26,12 @@ LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 - **The chat's commands** on an RP server: `/s`, `/w`, `/say`, `/me`, `/do`, `/try`, `/b`; `/pass [имя]`,
   `/pay <паспорт> <сумма>`, `/give <сумма>` (to the nearest player) and `/help`. A command refused, at once
   or by the server, is said in the chat.
+- **Single player** (LinkoArts Launcher 0.8.22 loads the mod there again, with an empty
+  `VICTORY_SAVES_PROFILE`): the mod is there for Home's «Сменить персонажа» (Jason or Lucia, through
+  Kerosene) and nothing of the online is done: no server and no lobby, whatever `settings.ini` says; four
+  times a second the player's model and car, whether they are in the world, and the swap, nothing else
+  (the `load:` line says what that costs, every 10 s); F10's online orders are refused (`solo`);
+  `status.ini`'s `[account]` holds only `accounts=off` and the lead's keys.
 
 ### linkoarts.18: «Мои облики»
 

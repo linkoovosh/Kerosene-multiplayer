@@ -335,7 +335,18 @@ fn admin_only(shared: &Shared) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether an order is the online's (refused in a single-player start): all but Home's Jason or
+/// Lucia, switching off and leaving.
+pub fn online_order(order: &Order) -> bool {
+    !matches!(order, Order::SwitchLead | Order::Enabled(false) | Order::Leave)
+}
+
 pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result<(), String> {
+    // LinkoArts: a single-player start (`crate::saves::solo`): nothing of the online, Home's own
+    // (Jason or Lucia) is.
+    if crate::saves::solo() && online_order(&order) {
+        return Err("solo".into());
+    }
     // Creating or joining a lobby is what switching on is for: an order to do
     // either while the mod is off switches it on first.
     let switch_on = || {
@@ -728,6 +739,10 @@ mod tests {
         // LinkoArts: Home's «Сменить персонажа».
         assert_eq!(order("id=4\ncommand=switch_lead\n"), Ok(Order::SwitchLead));
         assert_eq!(order("id=8\ncommand=look_use\nlook=12\n"), Ok(Order::LookUse { look: 12 }));
+        // A single-player start keeps Home's Jason or Lucia only (and switching off, leaving).
+        assert!(!online_order(&Order::SwitchLead) && !online_order(&Order::Enabled(false)) && !online_order(&Order::Leave));
+        assert!(online_order(&Order::Enabled(true)) && online_order(&Order::JoinServer { server: "x:1".into(), code: "ONLINE".into() }));
+        assert!(online_order(&Order::Create { public: false }) && online_order(&Order::LookUse { look: 1 }));
         assert_eq!(order("id=9\ncommand=look_use\nlook=x\n"), Err("bad look".into()));
         // LinkoArts: an RP window's order: its own fields kept for `crate::rp::order`.
         assert_eq!(
