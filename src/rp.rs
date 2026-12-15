@@ -743,6 +743,8 @@ pub fn character(c: &Value) {
                 s.outbox.push_back(("faction", serde_json::json!({})));
             }
         }
+        // The businesses' part (`business`): the job, the shift, one's own.
+        crate::rpbiz::character(c);
         // Home's «Недвижимость» and «Гараж» (`crate::rppanel`): their lists, once.
         if s.rp {
             s.outbox.extend(crate::rppanel::first_asks());
@@ -1721,6 +1723,9 @@ mod tests {
         assert!(status_text(now).contains("biz_shift=0\n"));
         assert!(answered(&json!({ "op": "biz_shift", "rid": "s1" }), None));
         assert!(status_text(now).contains("biz_shift=1\n"));
+        // The server ended the shift and says so with the character.
+        character(&json!({ "business": { "owned": ["shop_ocean"], "job": null, "shift": null } }));
+        assert!(status_text(now).contains("biz_owned=shop_ocean\n") && status_text(now).contains("biz_shift=0\n"));
         // F10's mark on a business: by the places, else by the list.
         assert_eq!(order("rp_mark", &f(&[("what", "biz"), ("id", "shop_ocean")]), "k1", now), Ok(()));
         assert_eq!(crate::places::take_mark(), Some(([10.0, 0.0], Some(5.0), "Магазин 24/7".to_string())));

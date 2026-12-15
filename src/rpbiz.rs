@@ -5,7 +5,7 @@
 //!
 //! * In: `biz_list`, `biz` (one business's card), `biz_manage` (its owner's page), `biz_log`,
 //!   `inventory`, `supply_orders` (a trucker's), `biz_rob`, `biz_alarm`, `item_effect`
-//!   ([`received`]).
+//!   ([`received`]); `char`'s `business` ([`character`]): the job, the shift, one's own.
 //! * Out: F10's `rp_*` orders ([`request`]) as the server's ops, the name without `rp_`, the keys
 //!   as they are: `price`, `qty`, `amount`, `wage`, `vehicle` as numbers, `open`, `on`, `express`
 //!   as booleans. Sent and answered as `crate::rp`'s are; a list asked for is answered by the list.
@@ -106,9 +106,12 @@ struct State {
     asked: bool,
     list: Vec<(Row, Option<[f32; 2]>)>,
     max: Option<i64>,
+    /// This character's own businesses, their ids (`char.business.owned`, `biz_list.mine`).
+    owned: Vec<String>,
     /// Where this player works: id, name, role, wage.
     job: Option<(String, String, String, String)>,
-    /// On a shift at one's business (asked for, and confirmed by the server's `ok`).
+    /// On a shift at a business (the server's `char` says; before it, the `ok` of the shift
+    /// asked for).
     shift: bool,
     shift_asked: Option<bool>,
     card: Option<Card>,
@@ -167,6 +170,15 @@ fn left(until: Instant, now: Instant) -> u64 {
     until.saturating_duration_since(now).as_secs()
 }
 
+/// Businesses' ids (`owned`, `mine`): none with a comma, they are written as one line.
+fn ids(v: Option<&Value>) -> Option<Vec<String>> {
+    Some(v?.as_array()?.iter().filter_map(Value::as_str).map(|id| line(id).replace(',', "")).filter(|id| !id.is_empty()).take(MOST_ROWS).collect())
+}
+
+fn job_of(j: &Value) -> (String, String, String, String) {
+    (val(j, "id"), val(j, "name"), val(j, "role"), val(j, "wage"))
+}
+
 fn yes(v: &str) -> bool {
     matches!(v, "1" | "yes" | "true" | "on")
 }
@@ -191,6 +203,25 @@ pub fn first_asks() -> Vec<(&'static str, Value)> {
         s.asked = true;
         vec![("biz_list", json!({})), ("inventory", json!({}))]
     })
+}
+
+/// `char`'s `business {owned: [id…], job: {id, name, role, wage} | null, shift: id | null}`, in
+/// every `char` of a server with businesses: sent again when the character is hired, fired, quits,
+/// is paid another wage, starts a shift, or the server ends one (80 m walked away, no money for the
+/// wage, the business sold). What it says of the job and the shift is so, whatever an `ok` or a
+/// list said before. A `char` without it (an older server) changes nothing.
+pub fn character(c: &Value) {
+    let Some(b) = c.get("business").filter(|b| b.is_object()) else { return };
+    let owned = ids(b.get("owned"));
+    let job = b.get("job").filter(|j| j.is_object()).map(job_of);
+    let shift = b.get("shift").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty());
+    state(|s| {
+        if let Some(owned) = owned {
+            s.owned = owned;
+        }
+        s.job = job;
+        s.shift = shift;
+    });
 }
 
 /// One of the server's messages about the businesses; `false`: `op` is none of them.
@@ -227,16 +258,20 @@ fn biz_list(payload: &Value) {
     let list: Vec<_> =
         payload.get("list").and_then(Value::as_array).into_iter().flatten().take(MOST_ROWS).map(|b| (row(b, &KEYS), at_of(b.get("pos")))).collect();
     let job = payload.get("job").filter(|j| j.is_object());
+    let owned = ids(payload.get("mine"));
     state(|s| {
         s.listed = true;
         s.list = list;
         s.max = payload.get("max").and_then(Value::as_i64);
+        if let Some(owned) = owned {
+            s.owned = owned;
+        }
         if payload.get("job").is_some() {
-            s.job = job.map(|j| (val(j, "id"), val(j, "name"), val(j, "role"), val(j, "wage")));
+            s.job = job.map(job_of);
         }
         // The shift, when the server says it with the job (`on_shift`); with no job and no
         // business of one's own there is none.
-        let mine = s.list.iter().any(|(r, _)| r.iter().any(|(k, v)| *k == "mine" && !v.is_empty()));
+        let mine = !s.owned.is_empty() || s.list.iter().any(|(r, _)| r.iter().any(|(k, v)| *k == "mine" && !v.is_empty()));
         match job.and_then(|j| j.get("on_shift")).and_then(Value::as_bool) {
             Some(on) => s.shift = on,
             None if s.job.is_none() && !mine => s.shift = false,
@@ -521,8 +556,8 @@ pub fn marks(now: Instant) -> Vec<(&'static str, [f32; 2], String)> {
     state(|s| s.alarms.iter().filter(|a| now < a.seen + ALARM_SHOWN).map(|a| ("police", a.at, format!("Тревога: {}", a.name))).collect())
 }
 
-/// `[rp]`'s keys: `business`, where this player works and the shift, a robbery under way, the
-/// inventory's size, the supply hauled.
+/// `[rp]`'s keys: `business`, one's own businesses, where this player works and the shift, a
+/// robbery under way, the inventory's size, the supply hauled.
 pub fn rp_keys(now: Instant) -> String {
     let places = crate::places::has_kind("business");
     state(|s| {
@@ -537,8 +572,9 @@ pub fn rp_keys(now: Instant) -> String {
         let (id, name, role, wage) = s.job.clone().unwrap_or_default();
         let (rob, rob_left) = s.rob.as_ref().map_or((String::new(), String::new()), |(id, until)| (id.clone(), left(*until, now).to_string()));
         format!(
-            "business=1\nbiz_max={}\nbiz_job={id}\nbiz_job_name={name}\nbiz_job_role={role}\nbiz_job_wage={wage}\nbiz_shift={}\nbiz_rob={rob}\nbiz_rob_left_s={rob_left}\ninventory_max={}\nsupply_mine={}\n",
+            "business=1\nbiz_max={}\nbiz_owned={}\nbiz_job={id}\nbiz_job_name={name}\nbiz_job_role={role}\nbiz_job_wage={wage}\nbiz_shift={}\nbiz_rob={rob}\nbiz_rob_left_s={rob_left}\ninventory_max={}\nsupply_mine={}\n",
             num(s.max),
+            s.owned.join(","),
             u8::from(s.shift),
             num(s.inventory_max),
             s.supply_mine
@@ -763,7 +799,7 @@ mod tests {
         assert!(t.contains("[rp_biz]\nid=bar_1\nname=Бар «Малибу»\nbtype=bar\ntype_title=Бар\narea=Вайс-Пойнт\nprice=400000\ntax_day=1200\nowned=0\nowner=\nopen=1\nmine=worker\ndist_m=50\n"), "{t}");
         assert_eq!(
             rp_keys(now),
-            "business=1\nbiz_max=2\nbiz_job=bar_1\nbiz_job_name=Бар «Малибу»\nbiz_job_role=worker\nbiz_job_wage=300\nbiz_shift=0\nbiz_rob=\nbiz_rob_left_s=\ninventory_max=\nsupply_mine=\n"
+            "business=1\nbiz_max=2\nbiz_owned=\nbiz_job=bar_1\nbiz_job_name=Бар «Малибу»\nbiz_job_role=worker\nbiz_job_wage=300\nbiz_shift=0\nbiz_rob=\nbiz_rob_left_s=\ninventory_max=\nsupply_mine=\n"
         );
         assert_eq!(find("bar_1"), Some(([30.0, 40.0], "Бар «Малибу»".to_string())));
         // The shift: asked, then confirmed; a job quit ends it.
@@ -827,6 +863,35 @@ mod tests {
         assert!(!received("biz_fire", &json!({}), now), "an order's name is no message");
         reset();
         crate::places::reset();
+    }
+
+    #[test]
+    fn the_chars_business_says_the_job_the_shift_and_ones_own() {
+        let _rp = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        crate::places::reset();
+        let now = Instant::now();
+        assert!(received("biz_list", &json!({ "list": [], "mine": ["shop_crosstown"], "max": 2, "job": null }), now));
+        assert!(rp_keys(now).contains("biz_owned=shop_crosstown\n"), "the list's own");
+        // A shift on by the server's `ok`; then the server ends it (80 m walked away): `char`.
+        let _ = request("rp_biz_shift", &f(&[("on", "1")]));
+        answered("rp_biz_shift", &json!({ "op": "biz_shift" }), true);
+        assert!(rp_keys(now).contains("biz_shift=1\n"));
+        character(&json!({ "cash": 100 }));
+        assert!(rp_keys(now).contains("biz_owned=shop_crosstown\n") && rp_keys(now).contains("biz_shift=1\n"), "an older server's `char` changes nothing");
+        character(&json!({ "business": { "owned": ["shop_crosstown", "bar_rosas"], "job": null, "shift": null } }));
+        assert!(rp_keys(now).contains("biz_owned=shop_crosstown,bar_rosas\nbiz_job=\nbiz_job_name=\nbiz_job_role=\nbiz_job_wage=\nbiz_shift=0\n"), "{}", rp_keys(now));
+        // Hired, and on a shift there: the four keys of the job.
+        character(&json!({ "business": { "owned": [], "job": { "id": "bar_rosas", "name": "Rosa's Cocktail Bar", "role": "worker", "wage": 150 }, "shift": "bar_rosas" } }));
+        assert!(rp_keys(now).contains("biz_owned=\nbiz_job=bar_rosas\nbiz_job_name=Rosa's Cocktail Bar\nbiz_job_role=worker\nbiz_job_wage=150\nbiz_shift=1\n"), "{}", rp_keys(now));
+        // A list that came before the news is no word against `char`'s after it.
+        assert!(received("biz_list", &json!({ "list": [], "mine": [], "max": 2, "job": null }), now));
+        character(&json!({ "business": { "owned": [], "job": { "id": "bar_rosas", "name": "Rosa's Cocktail Bar", "role": "manager", "wage": 450 }, "shift": null } }));
+        assert!(rp_keys(now).contains("biz_job=bar_rosas\nbiz_job_name=Rosa's Cocktail Bar\nbiz_job_role=manager\nbiz_job_wage=450\nbiz_shift=0\n"));
+        // Fired.
+        character(&json!({ "business": { "owned": [], "job": null, "shift": null } }));
+        assert!(rp_keys(now).contains("biz_job=\nbiz_job_name=\nbiz_job_role=\nbiz_job_wage=\nbiz_shift=0\n"));
+        reset();
     }
 
     #[test]
