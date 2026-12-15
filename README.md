@@ -27,6 +27,7 @@ world-sync's contract «РП-полиция-выборы-панель-мод-д�
 - **Property and the garage** as server-core's `estate.rs` sends them: `[rp_property]`, `[rp_owned]`,
   `[rp_vehicle]`, `property`, `garage`; a car out of the garage (`ok vehicle_spawn {model}`) put beside the
   player as a bought one is.
+- **The car shop** (F10 0.48.28): server-core's `car_shop {list}` as `[rp_car]` (`model`, `name`, `group`, `price`).
 - **server-core's places**: `label`, `step`/`hint`, `menu` (`[rp] open` for F10 to open the bank, the city
   hall or the car shop), a refusal `too_far` with the place to go to (the waypoint), `heal {}`.
 

@@ -208,6 +208,17 @@ pub fn vehicles(payload: &Value) {
     put("vehicles".into(), part);
 }
 
+/// server-core's `car_shop {list: [{model, name, group, price}]}`: `[rp_car]` (F10 0.48.28's
+/// «Автосалон»).
+pub fn car_shop(payload: &Value) {
+    let mut part = Part::default();
+    for c in payload.get("list").and_then(Value::as_array).into_iter().flatten().take(MOST_ROWS * 3) {
+        let kv = ["model", "name", "group", "price"].iter().map(|k| (k.to_string(), num(c, k))).collect();
+        part.sections.push(("rp_car".into(), kv, None));
+    }
+    put("car_shop".into(), part);
+}
+
 /// `[rp]`'s keys: `property`, `garage`, `property_tax_days_max`, then every part's.
 pub fn rp_keys() -> String {
     state(|s| {
@@ -361,6 +372,8 @@ mod tests {
         assert!(t.contains("[rp_owned]\nid=g1\nname=Бокс\nkind=garage\ntax_day=20\ntax_left_s=86400\ntax_due=0\nsell_price=15000\n"), "{t}");
         assert!(t.contains("[rp_vehicle]\nid=7\nname=Pegassi\nplate=LA123\nstate=garage\nfee=0\nmodel=pegassi\nsell_price=\n"), "{t}");
         assert_eq!(find("flat1"), Some(([1.0, 1.0], "Квартира".to_string())));
+        car_shop(&json!({ "list": [{ "model": "pegassi", "name": "Pegassi Zentorno", "group": "super", "price": 250000 }] }));
+        assert!(sections(None).contains("[rp_car]\nmodel=pegassi\nname=Pegassi Zentorno\ngroup=super\nprice=250000\n"));
         reset();
     }
 

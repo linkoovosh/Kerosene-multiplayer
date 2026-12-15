@@ -1546,6 +1546,10 @@ fn handle(
             crate::rppanel::vehicles(&message.payload);
             Ok(false)
         }
+        "car_shop" => {
+            crate::rppanel::car_shop(&message.payload);
+            Ok(false)
+        }
         // LinkoArts: a hospital's care (server-core's places): the fiber restores the health.
         "heal" => {
             crate::rp::heal_now();
