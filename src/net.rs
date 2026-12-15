@@ -304,6 +304,7 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
             shared.clear_remotes();
             // LinkoArts: out of the server: nothing of its RP stays (`crate::rp`).
             crate::rp::reset();
+            crate::rpranks::reset();
             backoff = 2;
             std::thread::sleep(Duration::from_millis(200));
             continue;
@@ -1505,10 +1506,12 @@ fn handle(
         // knockout and jail.
         "char_tags" => {
             crate::rp::tags(&message.payload);
+            crate::rpranks::tags(&message.payload);
             Ok(false)
         }
         "char" => {
             crate::rp::character(&message.payload);
+            crate::rpranks::mine(&message.payload);
             rp_char(&message.payload);
             Ok(false)
         }
@@ -1541,6 +1544,7 @@ fn handle(
         }
         "faction" => {
             crate::rpcity::faction(&message.payload);
+            crate::rpranks::faction(&message.payload);
             Ok(false)
         }
         "homes" => {

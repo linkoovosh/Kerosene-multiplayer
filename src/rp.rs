@@ -530,6 +530,8 @@ pub fn status_text(now: Instant) -> String {
         t.push_str(&crate::rppanel::rp_keys());
         // The city's (`crate::rpcity`): the faction and the duty, cuffs, the home, the taxi.
         t.push_str(&crate::rpcity::rp_keys());
+        // LinkoArts: this player's rank line and board (`crate::rpranks`).
+        t.push_str(&crate::rpranks::rp_keys());
 
         t.push_str(&format!(
             "life={}\nlife_left_s={}\ncan_hospital={}\nmedic_called={}\nmedic_price={}\nhospital_price={}\n",
