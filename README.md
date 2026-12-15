@@ -72,13 +72,17 @@ shows comes as `rp_panel` parts, written without the mod knowing them.
 - **Uniform by department**: the server's `uniform` names its `look` (`police:<dept>:<division>`, …): another
   look of the same job (the division changed) is put on over the first, the player's own look kept to come
   back to; refused by Modmee, the first stays until the duty ends.
+- **The car's radio across a character swap** (`src/radio.rs`, `game/radio_act.rs`; solo and online): the game
+  turned the radio on (to the new lead's station) when Jason and Lucia swapped in a car; the station held 1.5 s
+  before the swap is put back (`_CHANGE_ENTITY_RADIO_STATION`, `OFF` for one off) and kept for 4 s; the volume is
+  the game's setting, not touched (`radio:` lines in the log, with the loudness).
 - **Nitro on a key** (one system for single player, a lobby and the RP) and **civil jobs deeper**: below.
 - **The merge**: `rp_panel` keeps 96 parts (was 40); the places 800 (was 400: the merged server's welcome has
   404, one player's list more), more dropped and said once in the log (`places: … dropped`); a service's call (`call`, `call_mine`, `crash`, `rescue`)
   has one look on the map; `zone`, `police_parking`, `police_dock` the police's. `multiprobe --load`: the RP's
   calls of a fiber's pass on a server's data, 60 a second, and `[rp]` four times a second, a line `probe:
   load: …` every 5 s (the mod's share of the script thread without the game).
-- Checked: 339 unit tests (each branch's, on its contract's messages), the release build; every one of the mod's 210
+- Checked: 346 unit tests (each branch's, on its contract's messages), the release build; every one of the mod's 210
   RP orders is an op of the merged server (LinkoArts-Server `claude/rp-merge-all-32d6cf` 06be57e). Three bots
   with `--load` on that server (310 places, 260 marks, `[rp]` 88 KB): the RP's share of a pass 0.04–0.05 ms, the
   longest 0.5–1.2 ms; `[rp]` 0.6–0.7 ms (once, all three bots at once, a pass of 27 ms and `[rp]` of 53 ms: the
