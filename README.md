@@ -10,32 +10,7 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
-### Nitro on a key: one system for single player, a lobby and the RP
-
-`src/nitro.rs` (the tank, the heat, who may have it) and `src/game/nitro_act.rs` (the push, the flame, the
-camera, the gauge), the contract «нитро-система-договор-15.12.md». LinkoArts Launcher's VISE script
-`linkoarts_nitro.luau` is no longer needed: the mod does it everywhere.
-- **Where**: single player and a lobby that is not RP: any car the player drives, level 2. An RP server: only
-  the garage's car tuned at a workshop (`nitro {level, charges, boost, recharge_s}`, levels 1–3 for $8 000,
-  $18 000, $35 000; kept on the server with the car); no tuning, no nitro (the game's own nitrous of such a car
-  is kept empty).
-- **The key** `nitro_key` (left Shift by default; `e` is refused: it is the places' key), **held** at the wheel:
-  the driver, a car on its wheels, not in the air, not a boat, an aircraft, a train or a bicycle, faster than
-  20 km/h. It adds `8 m/s² × boost` along the car up to `60 + 8 × level` m/s (245–302 km/h).
-- **A tank** of `charges × 2 s` (4, 6, 8 s by level), filling again 1.5 s after the key is let go, from empty
-  to full in `recharge_s` (90, 60, 45 s); a workshop's fill (`item_effect {effect: nitro_fill}`) fills it at
-  once. **Heat**: 5 s held without a break overheats it, locked until it cools (about 3 s).
-- **Seen**: a blue and orange flame of light at the car's tail, flickering (the mod's own lights, as the police's
-  bar); the others see it on their copy (`Ride.nx`, the level while it burns; an older mod ignores it). The
-  camera's push-in when it starts (`CamPushInNeutral`), the hand shake while it burns, the pad's rumble
-  (`nitro_fx`). The game's own nitrous of that car is kept to the tank (`nitro_native`: its gauge, and its own
-  button burns from the same tank).
-- **The gauge** (`nitro_hud`: 1 over the minimap, 2 bottom right, 0 none): «НИТРО II», the key, the tank (blue,
-  cyan while it burns, green full), the heat under it, «ПЕРЕГРЕВ».
-- `settings.ini`: `nitro`, `nitro_key`, `nitro_hud`, `nitro_fx`, `nitro_native`. `[rp]`: `nitro` (`<percent>/100`),
-  `nitro_ready_s`, `nitro_level`, `nitro_heat`, `nitro_on`.
-
-### linkoarts.29: the RP's branches together: police tools and departments, complaints, fire and rangers, EMS, crime, businesses, civil jobs, ranks, the city's life
+### linkoarts.29: the RP's branches together: police tools and departments, complaints, fire and rangers, EMS, crime, businesses, civil jobs, ranks, the city's life, the state; nitro on a key
 
 Nine RP branches of the mod, each made against its own server branch and contract (the notes'
 «РП-*-договор-15.12.md»), merged on .28 into one release, with what none of them did: the police
@@ -97,13 +72,13 @@ shows comes as `rp_panel` parts, written without the mod knowing them.
 - **Uniform by department**: the server's `uniform` names its `look` (`police:<dept>:<division>`, …): another
   look of the same job (the division changed) is put on over the first, the player's own look kept to come
   back to; refused by Modmee, the first stays until the duty ends.
-- **Civil jobs deeper**: below.
+- **Nitro on a key** (one system for single player, a lobby and the RP) and **civil jobs deeper**: below.
 - **The merge**: `rp_panel` keeps 96 parts (was 40); the places 800 (was 400: the merged server's welcome has
   404, one player's list more), more dropped and said once in the log (`places: … dropped`); a service's call (`call`, `call_mine`, `crash`, `rescue`)
   has one look on the map; `zone`, `police_parking`, `police_dock` the police's. `multiprobe --load`: the RP's
   calls of a fiber's pass on a server's data, 60 a second, and `[rp]` four times a second, a line `probe:
   load: …` every 5 s (the mod's share of the script thread without the game).
-- Checked: 331 unit tests (each branch's, on its contract's messages), the release build; every one of the mod's 210
+- Checked: 339 unit tests (each branch's, on its contract's messages), the release build; every one of the mod's 210
   RP orders is an op of the merged server (LinkoArts-Server `claude/rp-merge-all-32d6cf` 06be57e). Three bots
   with `--load` on that server (310 places, 260 marks, `[rp]` 88 KB): the RP's share of a pass 0.04–0.05 ms, the
   longest 0.5–1.2 ms; `[rp]` 0.6–0.7 ms (once, all three bots at once, a pass of 27 ms and `[rp]` of 53 ms: the
@@ -111,6 +86,31 @@ shows comes as `rp_panel` parts, written without the mod knowing them.
   all of it (the light bar and the beam, the fires and the water, the injuries' look, the black market's
   weapons, the businesses' signs and effects, the ranks over heads and cars, the department car's livery and
   its taking away, the dotted zones).
+
+#### Nitro on a key: one system for single player, a lobby and the RP
+
+`src/nitro.rs` (the tank, the heat, who may have it) and `src/game/nitro_act.rs` (the push, the flame, the
+camera, the gauge), the contract «нитро-система-договор-15.12.md». LinkoArts Launcher's VISE script
+`linkoarts_nitro.luau` is no longer needed: the mod does it everywhere.
+- **Where**: single player and a lobby that is not RP: any car the player drives, level 2. An RP server: only
+  the garage's car tuned at a workshop (`nitro {level, charges, boost, recharge_s}`, levels 1–3 for $8 000,
+  $18 000, $35 000; kept on the server with the car); no tuning, no nitro (the game's own nitrous of such a car
+  is kept empty).
+- **The key** `nitro_key` (left Shift by default; `e` is refused: it is the places' key), **held** at the wheel:
+  the driver, a car on its wheels, not in the air, not a boat, an aircraft, a train or a bicycle, faster than
+  20 km/h. It adds `8 m/s² × boost` along the car up to `60 + 8 × level` m/s (245–302 km/h).
+- **A tank** of `charges × 2 s` (4, 6, 8 s by level), filling again 1.5 s after the key is let go, from empty
+  to full in `recharge_s` (90, 60, 45 s); a workshop's fill (`item_effect {effect: nitro_fill}`) fills it at
+  once. **Heat**: 5 s held without a break overheats it, locked until it cools (about 3 s).
+- **Seen**: a blue and orange flame of light at the car's tail, flickering (the mod's own lights, as the police's
+  bar); the others see it on their copy (`Ride.nx`, the level while it burns; an older mod ignores it). The
+  camera's push-in when it starts (`CamPushInNeutral`), the hand shake while it burns, the pad's rumble
+  (`nitro_fx`). The game's own nitrous of that car is kept to the tank (`nitro_native`: its gauge, and its own
+  button burns from the same tank).
+- **The gauge** (`nitro_hud`: 1 over the minimap, 2 bottom right, 0 none): «НИТРО II», the key, the tank (blue,
+  cyan while it burns, green full), the heat under it, «ПЕРЕГРЕВ».
+- `settings.ini`: `nitro`, `nitro_key`, `nitro_hud`, `nitro_fx`, `nitro_native`. `[rp]`: `nitro` (`<percent>/100`),
+  `nitro_ready_s`, `nitro_level`, `nitro_heat`, `nitro_on`.
 
 #### Civil jobs deeper: the work vehicle, the mechanic, orders, levels, taxi tariffs
 
