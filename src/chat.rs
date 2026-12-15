@@ -166,7 +166,8 @@ pub const HELP: &str = "/s — крикнуть, /w — шёпотом, /me — 
 /sms <паспорт> <текст>, /911 <текст> — полиция, /ems <текст> — медики, /taxi — вызвать такси; \
 задержанному: /lawyer — потребовать адвоката, /silent — право молчать; \
 полиция на службе: /cuff [имя], /uncuff [имя], /escort [имя] — вести за собой, /seat [имя] — посадить в свою машину, \
-/unseat [имя] — высадить, /fine <паспорт> <сумма> <причина>";
+/unseat [имя] — высадить, /fine <паспорт> <сумма> <причина>; с комплектом: /r <текст> — рация службы, \
+/d <текст> — рация департамента";
 
 static CHAT_ORDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -200,6 +201,14 @@ pub fn command(rest: &str) -> Result<(), String> {
         "unescort" => return rp_order("rp_escort", &[("name", arg), ("on", "0")]),
         "seat" => return rp_order("rp_seat", &[("name", arg)]),
         "unseat" => return rp_order("rp_unseat", &[("name", arg)]),
+        // LinkoArts: the service's radio (`crate::police`).
+        "r" | "radio" | "р" | "рация" | "d" | "dep" | "д" => {
+            let ch = if matches!(word.to_lowercase().as_str(), "d" | "dep" | "д") { "d" } else { "f" };
+            return match crate::police::radio_fields(ch, arg) {
+                Ok(_) => rp_order("rp_radio", &[("ch", ch), ("text", arg)]),
+                Err(_) => said("usage", "/r <текст> — рация службы, /d <текст> — департамента"),
+            };
+        }
         "lawyer" | "адвокат" => return rp_order("rp_lawyer_ask", &[]),
         "silent" | "молчу" => return rp_order("rp_silent", &[("on", "1")]),
         "fine" => {

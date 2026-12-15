@@ -371,6 +371,13 @@ pub struct Ride {
     /// is what makes a police or a taxi car of a plain model in this game. `0`: none read.
     #[serde(default, skip_serializing_if = "is_zero32")]
     pub pr: u32,
+    /// LinkoArts: a service car's light bar, the mod's own (`crate::police`): 1 with the siren,
+    /// 2 the lights alone. The RP server passes it on only from a service on duty.
+    #[serde(default, skip_serializing_if = "is_zero8")]
+    pub lb: u8,
+    /// LinkoArts: where the car's spotlight falls, when it is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sl: Option<[f32; 3]>,
 }
 
 impl Ride {

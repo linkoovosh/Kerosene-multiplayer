@@ -685,7 +685,7 @@ unsafe fn set_armour_value(hook: &Hook, ped: Entity, value: f32) {
 }
 
 /// One weapon back with its ammo (the game's own item give, as a puppet's gun is given).
-unsafe fn give_weapon(hook: &Hook, spawner: &mut create::Spawner, ped: Entity, w: Weapon) {
+pub(super) unsafe fn give_weapon(hook: &Hook, spawner: &mut create::Spawner, ped: Entity, w: Weapon) {
     let [a, b] = ped.cells();
     let had = unsafe { cell(hook, nid::HAS_PED_GOT_WEAPON, &[a, b, u64::from(w.id), 0, 0]) } & 0xFF != 0;
     if !had && let Err(why) = spawner.give(hook, ped, w.id) {

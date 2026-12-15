@@ -31,6 +31,7 @@ mod wallet;
 mod story_debug;
 mod rp_act;
 mod nitro_act;
+mod police_act;
 mod places_act;
 mod convoy_act;
 mod look_act;
@@ -2884,6 +2885,8 @@ static PLACES: Mutex<Option<places_act::PlacesAct>> = Mutex::new(None);
 static CONVOY: Mutex<Option<convoy_act::ConvoyAct>> = Mutex::new(None);
 /// LinkoArts: a car's nitro (`nitro_act`).
 static NITRO: Mutex<Option<nitro_act::NitroAct>> = Mutex::new(None);
+/// LinkoArts: the police's tools: the kit, a service car's light bar and spotlight (`police_act`).
+static POLICE: Mutex<Option<police_act::PoliceAct>> = Mutex::new(None);
 
 /// The copies made hurtable, the last hit on us (who, when), whether we were dead.
 #[derive(Default)]
@@ -4250,6 +4253,8 @@ unsafe fn ride_along(
         }
         // LinkoArts: its doors, windows, health, siren and version, as its driver's game has them.
         world_sync::dress_ride(hook, cfg, &mut puppet.sync, car, &ride);
+        // LinkoArts: its light bar and spotlight (`crate::police`).
+        police_act::heard(car, &ride);
     }
     true
 }
@@ -5649,6 +5654,8 @@ unsafe fn tick(
         // LinkoArts: the car goes out with its doors, windows, health, siren and version.
         let car_at = Instant::now();
         let vehicle = vehicle.map(|ride| unsafe { sync.own_car(hook, cfg, car_in, ride, now) });
+        // LinkoArts: and with a service car's light bar and spotlight (`crate::police`).
+        let vehicle = vehicle.map(|ride| police_act::outgoing(car_in, ride));
         PART_WORST[17].fetch_max(car_at.elapsed().as_nanos() as u64, Ordering::Relaxed);
         own_car = if seat.is_none() { car_in } else { None };
         if car_in.is_none() && !dead {
@@ -5726,6 +5733,10 @@ unsafe fn tick(
     // LinkoArts: a car's nitro on an RP server (`crate::nitro`).
     if let Ok(mut nitro) = NITRO.lock() {
         unsafe { nitro.get_or_insert_with(Default::default).tick(hook, cfg, ped, perks.bought(), now) };
+    }
+    // LinkoArts: the police's tools (`crate::police`).
+    if let Ok(mut police) = POLICE.lock() {
+        unsafe { police.get_or_insert_with(Default::default).tick(hook, cfg, spawner, ped, now) };
     }
     unsafe { lead_tick(hook, shared, ped, now) };
     part_done(19, &mut part_at);

@@ -181,6 +181,12 @@ pub fn cuffed(payload: &Value) {
     state(|s| s.cuffed = on.then_some(by));
 }
 
+/// On duty in a service whose cars carry a light bar (`crate::police`): the police, the medics,
+/// the firemen. The server passes the lights on only from those it knows to be.
+pub fn service_on_duty() -> bool {
+    state(|s| s.on_duty && matches!(s.faction.as_str(), "police" | "ems" | "fire"))
+}
+
 /// Whether this player is in handcuffs now (the fiber holds them).
 pub fn is_cuffed() -> bool {
     state(|s| s.cuffed.is_some())

@@ -155,6 +155,11 @@ pub struct Config {
     pub preview_cam_hash: u32,
     /// LinkoArts: the key of a car's nitro on an RP server (`crate::nitro`), held in the car.
     pub nitro_key: String,
+    /// LinkoArts: a service car's keys on an RP server (`crate::police`): the light bar and the
+    /// siren, the spotlight; and the police's tablet (F10's page).
+    pub siren_key: String,
+    pub spot_key: String,
+    pub tablet_key: String,
 }
 
 impl Default for Config {
@@ -211,6 +216,9 @@ impl Default for Config {
             preview_camera: false,
             preview_cam_hash: 0,
             nitro_key: "lshift".into(),
+            siren_key: "g".into(),
+            spot_key: "l".into(),
+            tablet_key: "b".into(),
         }
     }
 }
@@ -309,6 +317,9 @@ impl Config {
                     cfg.preview_cam_hash = u32::from_str_radix(digits, 16).unwrap_or(0);
                 }
                 "nitro_key" => cfg.nitro_key = value.to_ascii_lowercase(),
+                "siren_key" => cfg.siren_key = value.to_ascii_lowercase(),
+                "spot_key" => cfg.spot_key = value.to_ascii_lowercase(),
+                "tablet_key" => cfg.tablet_key = value.to_ascii_lowercase(),
                 "legs_test" => {
                     if let Ok(n) = value.parse::<u8>() {
                         cfg.legs_test = n.min(2);
@@ -515,6 +526,13 @@ impl Config {
              # LinkoArts: on an RP server, the key of a car's nitro (bought at the car shop):\n\
              # lshift, x, a letter, 0x.. (not e: e is the places' key).  0: none.\n\
              nitro_key={}\n\
+             \n\
+             # LinkoArts: on an RP server, a service on duty at the wheel: the light bar\n\
+             # (with the siren, the lights alone, off) and the spotlight, which lights\n\
+             # what the camera looks at; and the police's tablet (F10).  0: none.\n\
+             siren_key={}\n\
+             spot_key={}\n\
+             tablet_key={}\n\
 ",
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
@@ -564,6 +582,9 @@ impl Config {
             if c.preview_camera { 1 } else { 0 },
             c.preview_cam_hash,
             c.nitro_key,
+            c.siren_key,
+            c.spot_key,
+            c.tablet_key,
         )
     }
 }
