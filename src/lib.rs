@@ -43,6 +43,7 @@ pub mod pack;
 pub mod rp;
 pub mod rpcity;
 pub mod places;
+pub mod fire;
 pub mod rppanel;
 pub mod saves;
 pub mod modules;

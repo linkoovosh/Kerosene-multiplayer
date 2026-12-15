@@ -136,6 +136,30 @@ unsafe fn give_preset(hook: &Hook, car: Entity, preset: u32) -> bool {
     true
 }
 
+/// A service's car in its version (`crate::perks::Dress`): `preset` by its hash when the car's kit
+/// has it not already; else `n`: the kit's own preset of that number (round its count), the fire
+/// engine's by its station. Returns how many presets the kit has and the one put on (`0`: none).
+pub(super) unsafe fn dress(hook: &Hook, car: Entity, preset: Option<u32>, n: Option<u32>) -> (usize, u32) {
+    let kit: Vec<u32> = unsafe { hashes(hook, nid::GET_POSSIBLE_PRESETS, car) }.into_iter().filter(|p| !BODYLESS.contains(p)).collect();
+    let pick = dress_pick(&kit, preset, n);
+    if pick != 0 {
+        let [a, b] = car.cells();
+        unsafe { call(hook, nid::APPLY_PRESET, &[a, b, u64::from(pick)]) };
+    }
+    (kit.len(), pick)
+}
+
+/// Which preset a service's car is given: see [`dress`].
+fn dress_pick(kit: &[u32], preset: Option<u32>, n: Option<u32>) -> u32 {
+    match (preset.filter(|p| *p != 0 && !BODYLESS.contains(p)), n) {
+        // Of the car's kit already: the car is that version as the game made it.
+        (Some(p), _) if kit.contains(&p) => 0,
+        (Some(p), _) => p,
+        (None, Some(n)) if !kit.is_empty() => kit[n as usize % kit.len()],
+        _ => 0,
+    }
+}
+
 /// Turns a copy's siren on or off with the native `settings.ini` names, when it names one.
 pub(super) unsafe fn siren(hook: &Hook, cfg: &Config, car: Entity, on: bool) {
     let Some(native) = crate::config::native_id(&cfg.siren_native) else { return };
@@ -604,5 +628,24 @@ pub(super) unsafe fn explode(hook: &Hook, shot: &crate::proto::Shot, me: Option<
             nid::ADD_EXPLOSION,
             &[xy, z, kind as u32 as u64, u64::from(damage.to_bits()), 1, 0, u64::from(1.0f32.to_bits())],
         );
+    }
+}
+
+#[cfg(test)]
+mod dress_tests {
+    use super::*;
+
+    #[test]
+    fn a_services_car_takes_its_version_by_hash_or_by_number() {
+        let kit = [0x1111_1111, 0x2222_2222, 0x3333_3333];
+        // The police's boat: a preset of another kit is put on; of its own kit, the car is so already.
+        assert_eq!(dress_pick(&kit, Some(0x283E_04D0), None), 0x283E_04D0);
+        assert_eq!(dress_pick(&kit, Some(0x2222_2222), None), 0);
+        assert_eq!(dress_pick(&kit, Some(BODYLESS[0]), None), 0, "never one without a body");
+        // The fire engine by its station: the kit's own, round its count.
+        assert_eq!(dress_pick(&kit, None, Some(1)), 0x2222_2222);
+        assert_eq!(dress_pick(&kit, None, Some(7)), 0x2222_2222);
+        assert_eq!(dress_pick(&[], None, Some(3)), 0, "no kit read: as the game made it");
+        assert_eq!(dress_pick(&kit, None, None), 0);
     }
 }

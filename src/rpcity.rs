@@ -23,7 +23,7 @@ pub const DISPATCH_SHOWN: Duration = Duration::from_secs(600);
 const DISPATCH_MOST: usize = 20;
 const SMS_MOST: usize = 20;
 /// The services a call goes to.
-pub const SERVICES: [&str; 3] = ["police", "ems", "taxi"];
+pub const SERVICES: [&str; 5] = ["police", "ems", "fire", "ranger", "taxi"];
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Taxi {
@@ -48,6 +48,10 @@ struct Dispatch {
     text: String,
     when: u64,
     seen: Instant,
+    /// What it is about (`fire`, `crash`, `water`, `park`), when the server says.
+    kind: String,
+    /// The server keeps the call (`call`: its number) and marks it itself (`rp_panel`'s `calls`).
+    kept: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,6 +90,11 @@ struct State {
     /// This player drives a taxi (asked for, and confirmed by the server's `ok`).
     taxi_duty: bool,
     taxi_duty_asked: Option<bool>,
+    /// The unit on duty (`char.unit`: the fire service's `engine`, `rescue`, the rangers' `park`, `trail`).
+    unit: String,
+    unit_title: String,
+    /// `welcome.rp.season` (`summer` / `winter`): the rangers' winter cars.
+    season: String,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -128,7 +137,10 @@ pub fn reset() {
 
 /// `welcome.rp`: whether the server has the city's taxi (and with it the phone).
 pub fn welcome(rp: &Value) {
-    state(|s| s.taxi_there = rp.get("taxi").is_some_and(Value::is_object));
+    state(|s| {
+        s.taxi_there = rp.get("taxi").is_some_and(Value::is_object);
+        s.season = text_of(rp, "season");
+    });
 }
 
 /// Whether the server has the city (its `welcome.rp` said so, or a `taxi` came).
@@ -167,6 +179,10 @@ pub fn char_fields(c: &Value) {
         }
         if let Some(d) = c.get("on_duty").and_then(Value::as_bool) {
             s.on_duty = d;
+        }
+        if c.get("unit").is_some() {
+            s.unit = text_of(c, "unit");
+            s.unit_title = text_of(c, "unit_title");
         }
         if let Some(h) = c.get("home") {
             s.home = h.is_object().then(|| (text_of(h, "id"), text_of(h, "name"), place(h.get("pos")), h.get("until").and_then(Value::as_i64)));
@@ -300,14 +316,12 @@ pub fn dispatch(payload: &Value, now: Instant) {
         text: text_of(payload, "text"),
         when: payload.get("at").and_then(Value::as_u64).unwrap_or(0),
         seen: now,
+        kind: text_of(payload, "kind"),
+        kept: payload.get("call").is_some_and(|c| !c.is_null()),
     };
-    let title = match service.as_str() {
-        "police" => "Вызов полиции",
-        "ems" => "Вызов медиков",
-        "taxi" => "Вызов такси",
-        _ => "Вызов",
-    };
-    let said = format!("{}: {}", d.name, if d.text.is_empty() { "без слов" } else { &d.text });
+    let title = call_title(&service, &d.kind);
+    let name = if d.name.is_empty() { "Диспетчер" } else { d.name.as_str() };
+    let said = format!("{}: {}", name, if d.text.is_empty() { "без слов" } else { &d.text });
     state(|s| {
         s.dispatch_seq += 1;
         s.dispatches.push_back(Dispatch { seq: s.dispatch_seq, ..d });
@@ -316,6 +330,21 @@ pub fn dispatch(payload: &Value, now: Instant) {
         }
     });
     crate::chat::local("warn", title, &said);
+}
+
+/// A call's name by its service and what it is about (`kind`, the fire service's and the park's).
+pub fn call_title(service: &str, kind: &str) -> &'static str {
+    match (service, kind) {
+        (_, "fire") => "Пожар",
+        (_, "crash") => "ДТП",
+        (_, "water") => "Спасение на воде",
+        (_, "park") | ("ranger", _) => "Вызов рейнджеров",
+        ("police", _) => "Вызов полиции",
+        ("ems", _) => "Вызов медиков",
+        ("fire", _) => "Вызов пожарных",
+        ("taxi", _) => "Вызов такси",
+        _ => "Вызов",
+    }
 }
 
 /// The id of the home rented, if one is.
@@ -334,6 +363,7 @@ pub fn home_places() -> Vec<crate::places::Place> {
             at,
             z: None,
             radius: 3.0,
+            reach: None,
             kind_title: String::new(),
             use_: None,
         };
@@ -365,11 +395,14 @@ pub fn marks(now: Instant) -> Vec<(&'static str, [f32; 2], String)> {
         {
             out.push(("taxi", at, format!("Пассажир {}", t.other)));
         }
-        for d in s.dispatches.iter().filter(|d| now < d.seen + DISPATCH_SHOWN) {
+        // A call the server keeps is marked by its own list (`rp_panel`'s `calls`) until it is closed.
+        for d in s.dispatches.iter().filter(|d| !d.kept && now < d.seen + DISPATCH_SHOWN) {
             if let Some(at) = d.at {
                 let kind = match d.service.as_str() {
                     "police" => "police",
                     "ems" => "ems",
+                    "fire" => "fire",
+                    "ranger" => "ranger",
                     _ => "taxi_call",
                 };
                 out.push((kind, at, d.name.clone()));
@@ -419,6 +452,7 @@ pub fn rp_keys() -> String {
             line(&taxi.message)
         ));
         t.push_str(&format!("sms_seq={}\ndispatch_seq={}\n", s.sms_seq, s.dispatch_seq));
+        t.push_str(&format!("unit={}\nunit_title={}\nseason={}\n", line(&s.unit), line(&s.unit_title), line(&s.season)));
         t
     })
 }
@@ -435,13 +469,15 @@ pub fn sections() -> String {
         for d in &s.dispatches {
             let (x, y) = xy(d.at);
             t.push_str(&format!(
-                "[rp_dispatch]\nseq={}\nservice={}\nname={}\npassport={}\nx={x}\ny={y}\ntext={}\nat={}\n",
+                "[rp_dispatch]\nseq={}\nservice={}\nname={}\npassport={}\nx={x}\ny={y}\ntext={}\nat={}\nkind={}\ntitle={}\n",
                 d.seq,
                 line(&d.service),
                 line(&d.name),
                 line(&d.passport),
                 line(&d.text),
-                d.when
+                d.when,
+                line(&d.kind),
+                call_title(&d.service, &d.kind)
             ));
         }
         for m in &s.sms {
@@ -526,7 +562,14 @@ pub fn request(
         "rp_call" => {
             let service = get("service").to_lowercase();
             if SERVICES.contains(&service.as_str()) {
-                Ok(("call", json!({ "service": service, "text": get("text") })))
+                // What it is about, for the fire service (`fire`, `crash`, `water`); the server
+                // sends it to those who answer such calls.
+                let kind = get("kind").to_lowercase();
+                let mut call = json!({ "service": service, "text": get("text") });
+                if !kind.is_empty() && kind.len() <= 16 && kind.bytes().all(|b| b.is_ascii_lowercase()) {
+                    call["kind"] = json!(kind);
+                }
+                Ok(("call", call))
             } else {
                 Err("bad_service".into())
             }
@@ -586,7 +629,9 @@ mod tests {
         assert_eq!(r("rp_sms", &[("to", "123456"), ("text", "Привет")]), Some(Ok(("sms", json!({ "to": "123456", "text": "Привет" })))));
         assert_eq!(r("rp_sms", &[("to", "12 34"), ("text", "x")]), Some(Err("no_passport".into())));
         assert_eq!(r("rp_call", &[("service", "EMS"), ("text", "Ранен")]), Some(Ok(("call", json!({ "service": "ems", "text": "Ранен" })))));
-        assert_eq!(r("rp_call", &[("service", "fire")]), Some(Err("bad_service".into())));
+        assert_eq!(r("rp_call", &[("service", "fire"), ("kind", "Crash"), ("text", "Две машины")]), Some(Ok(("call", json!({ "service": "fire", "kind": "crash", "text": "Две машины" })))));
+        assert_eq!(r("rp_call", &[("service", "ranger")]), Some(Ok(("call", json!({ "service": "ranger", "text": "" })))));
+        assert_eq!(r("rp_call", &[("service", "navy")]), Some(Err("bad_service".into())));
         assert_eq!(r("rp_duty", &[("on", "1")]), Some(Ok(("duty", json!({ "on": true })))));
         assert_eq!(r("rp_taxi_accept", &[("id", "4")]), Some(Ok(("taxi_accept", json!({ "id": 4 })))));
         assert_eq!(r("rp_rent", &[("id", "break_inn"), ("days", "3")]), Some(Ok(("rent", json!({ "id": "break_inn", "days": 3 })))));
@@ -646,6 +691,31 @@ mod tests {
         assert!(st.contains("[rp_member]\nuid=u1\nname=Иван Петров\npassport=123456\nrank=2\non_duty=0\n"));
         let k = rp_keys();
         assert!(k.contains("faction_title=Полиция") && k.contains("on_duty=0") && k.contains("home_id=\n") && k.contains("homes_days_max=14"), "{k}");
+        reset();
+    }
+
+    #[test]
+    fn the_fire_services_and_the_rangers_calls_and_units() {
+        let _rp = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _chat = crate::chat::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let now = Instant::now();
+        welcome(&json!({ "taxi": { "base": 30 }, "season": "winter" }));
+        char_fields(&json!({ "faction": "fire", "rank": 2, "rank_title": "Пожарный", "on_duty": true, "unit": "rescue", "unit_title": "Спасатели" }));
+        assert!(rp_keys().contains("unit=rescue\nunit_title=Спасатели\nseason=winter\n"), "{}", rp_keys());
+        // A `char` without the unit (an older server's, or a part of it) leaves it as it is.
+        char_fields(&json!({ "rank": 3 }));
+        assert!(rp_keys().contains("unit=rescue\n"));
+        char_fields(&json!({ "unit": null, "unit_title": null }));
+        assert!(rp_keys().contains("unit=\nunit_title=\n"));
+        // A fire the dispatcher tells of: kept by the server (`call`), so marked by its list, not here.
+        dispatch(&json!({ "service": "fire", "kind": "fire", "call": 4, "from": { "uid": null, "name": "Диспетчер", "passport": null }, "pos": [30.0, 40.0, 0.0], "text": "Горит: АЗС", "at": 1797300000 }), now);
+        assert!(marks(now).is_empty());
+        assert!(sections().contains("[rp_dispatch]\nseq=1\nservice=fire\nname=Диспетчер\npassport=\nx=30.0\ny=40.0\ntext=Горит: АЗС\nat=1797300000\nkind=fire\ntitle=Пожар\n"), "{}", sections());
+        // One an older server does not keep is marked here, as the police's are.
+        dispatch(&json!({ "service": "ranger", "from": { "name": "Анна Смирнова" }, "pos": [1.0, 2.0, 0.0], "text": "Заблудилась" }), now);
+        assert_eq!(marks(now), vec![("ranger", [1.0, 2.0], "Анна Смирнова".to_string())]);
+        assert_eq!([("fire", "crash"), ("fire", "water"), ("fire", ""), ("ranger", ""), ("police", "park"), ("ems", ""), ("navy", "")].map(|(s, k)| call_title(s, k)), ["ДТП", "Спасение на воде", "Вызов пожарных", "Вызов рейнджеров", "Вызов рейнджеров", "Вызов медиков", "Вызов"]);
         reset();
     }
 }

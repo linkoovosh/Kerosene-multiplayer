@@ -34,6 +34,7 @@ mod nitro_act;
 mod police_act;
 mod places_act;
 mod convoy_act;
+mod fire_act;
 mod look_act;
 mod hook_keys;
 
@@ -2887,6 +2888,8 @@ static CONVOY: Mutex<Option<convoy_act::ConvoyAct>> = Mutex::new(None);
 static NITRO: Mutex<Option<nitro_act::NitroAct>> = Mutex::new(None);
 /// LinkoArts: the police's tools: the kit, a service car's light bar and spotlight (`police_act`).
 static POLICE: Mutex<Option<police_act::PoliceAct>> = Mutex::new(None);
+/// LinkoArts: the RP server's fires, burning for real (`fire_act`).
+static FIRES: Mutex<Option<fire_act::FireAct>> = Mutex::new(None);
 
 /// The copies made hurtable, the last hit on us (who, when), whether we were dead.
 #[derive(Default)]
@@ -6346,6 +6349,10 @@ unsafe fn tick(
         // LinkoArts: the RP places: rings, signs, the key to hold, the shift's waypoint.
         if let Ok(mut places) = PLACES.lock() {
             unsafe { places.get_or_insert_with(Default::default).tick(hook, ped, now) };
+        }
+        // LinkoArts: the RP server's fires: the game's own flames, the engine's water.
+        if let Ok(mut fires) = FIRES.lock() {
+            unsafe { fires.get_or_insert_with(Default::default).tick(hook, ped, now) };
         }
     }
     if let Ok(mut convoy) = CONVOY.lock() {

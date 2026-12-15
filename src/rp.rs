@@ -531,6 +531,7 @@ pub fn status_text(now: Instant) -> String {
         let job_place = s.job.as_ref().map(place_of);
         t.push_str(&crate::places::job_keys(job_place.as_ref(), s.job.as_ref().map(|j| (j.step.as_str(), j.hint.as_str()))));
         t.push_str(&crate::places::rp_keys());
+        t.push_str(&crate::fire::rp_keys());
         t.push_str(&crate::rppanel::rp_keys());
         // The city's (`crate::rpcity`): the faction and the duty, cuffs, the home, the taxi.
         t.push_str(&crate::rpcity::rp_keys());
@@ -1132,6 +1133,12 @@ fn take_outgoing_at(now: Instant) -> Option<(&'static str, Value)> {
         {
             return Some(next);
         }
+        // Water on a fire, a fire seen (`crate::fire`).
+        if s.rp
+            && let Some(next) = crate::fire::take_out()
+        {
+            return Some(next);
+        }
         if s.rp && s.log_want && s.me.is_some() && s.log_sent.is_none_or(|t| now >= t + LOG_EVERY) {
             s.log_want = false;
             s.log_sent = Some(now);
@@ -1160,6 +1167,9 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
         // An aircraft (server-core: `item: "spawn_air"`, `air: true`) is made as a bought one is.
         let air = payload.get("air").and_then(Value::as_bool) == Some(true) || text_of(payload, "item") == "spawn_air";
         let item = if air { "spawn_air" } else { "spawn_car" };
+        // A service's car or boat (the fleet): in its version, a preset by its hash or its number.
+        let hash = |k: &str| payload.get(k).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+        crate::perks::set_dress(&format!("garage-{rid}"), crate::perks::Dress { preset: hash("preset"), n: hash("preset_n") });
         crate::perks::granted(&serde_json::json!({ "item": item, "arg": model, "grant": format!("garage-{rid}") }));
     }
     // A refusal `too_far` with the place to go (server-core's places): its waypoint.
@@ -1167,6 +1177,11 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
         && let Some(place) = payload.get("place")
     {
         crate::places::mark_at(place);
+    }
+    // The fiber's own water and fires seen (`crate::fire`): not waited for, a refusal not said.
+    if rid.starts_with("fire-") {
+        crate::fire::answered(payload, error);
+        return true;
     }
     // A place's key (`crate::places`): not waited for; a refusal is said in the chat.
     if rid.starts_with("chat-place-") {
@@ -1234,6 +1249,7 @@ pub fn reset() {
     state(|s| *s = State::default());
     crate::rpcity::reset();
     crate::places::reset();
+    crate::fire::reset();
     crate::rppanel::reset();
     crate::police::reset();
     *CONVOY.lock().unwrap_or_else(|e| e.into_inner()) = (None, None);
@@ -1320,6 +1336,7 @@ fn place_of(j: &JobNow) -> crate::places::Place {
         at: j.at,
         z: j.z,
         radius: j.radius,
+        reach: None,
         kind_title: j.title.clone(),
         use_: j.use_.clone(),
     }

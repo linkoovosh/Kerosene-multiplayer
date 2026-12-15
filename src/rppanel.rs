@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::sync::Mutex;
 
 /// The most parts, entries of a section and marks kept.
-const MOST_PARTS: usize = 24;
+const MOST_PARTS: usize = 40;
 const MOST_ROWS: usize = 100;
 const MOST_MARKS: usize = 50;
 
@@ -276,7 +276,7 @@ pub fn find(id: &str) -> Option<([f32; 2], String)> {
 
 /// F10's orders sent through as they are (0.48.26: property, garage; 0.48.27: elections, the
 /// licence test, applications, the arrest and the lawyer; the police's convoy): `rp_<op>` → `<op>`.
-pub const THROUGH: [&str; 31] = [
+pub const THROUGH: [&str; 37] = [
     "rp_property_buy",
     "rp_property_sell",
     "rp_property_tax",
@@ -308,6 +308,14 @@ pub const THROUGH: [&str; 31] = [
     "rp_case_release",
     "rp_heal",
     "rp_job_deliver",
+    // The services (fire, the police's units, the park's rangers): the unit, a car or a boat of the
+    // station's, a 911 call taken or closed, a fire put out or reported from F10.
+    "rp_unit_set",
+    "rp_fleet_take",
+    "rp_call_take",
+    "rp_call_close",
+    "rp_fire_douse",
+    "rp_fire_seen",
 ];
 
 /// Complaints about faction employees and internal affairs (server `complaints.rs`, F10 0.48.32):
@@ -414,5 +422,38 @@ mod tests {
         assert_eq!(request("rp_case_book", &f(&[("uid", "u2"), ("charges", "1.1,2.3")])), Some(("case_book", json!({ "uid": "u2", "charges": "1.1,2.3" }))));
         assert_eq!(request("rp_exam_answer", &f(&[("q", "2"), ("id", "b")])), Some(("exam_answer", json!({ "q": 2, "id": "b" }))));
         assert_eq!(request("rp_nothing", &[]), None);
+    }
+
+    #[test]
+    fn the_services_orders_go_through() {
+        let f = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        assert_eq!(request("rp_unit_set", &f(&[("unit", "rescue")])), Some(("unit_set", json!({ "unit": "rescue" }))));
+        assert_eq!(request("rp_fleet_take", &f(&[("kind", "engine"), ("rid", "x")])), Some(("fleet_take", json!({ "kind": "engine" }))));
+        assert_eq!(request("rp_call_take", &f(&[("id", "c12")])), Some(("call_take", json!({ "id": "c12" }))));
+        assert_eq!(request("rp_call_close", &f(&[("id", "c12")])), Some(("call_close", json!({ "id": "c12" }))));
+        assert_eq!(request("rp_fire_douse", &[]), Some(("fire_douse", json!({}))));
+        assert_eq!(request("rp_fire_seen", &[]), Some(("fire_seen", json!({}))));
+    }
+
+    #[test]
+    fn the_calls_and_the_stations_cars_are_sections_of_their_own() {
+        let _rp = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        panel(&json!({ "part": "calls", "keys": { "calls": 1 },
+            "sections": { "rp_call": [{ "id": "c3", "kind": "crash", "title": "ДТП", "text": "Две машины", "name": "Анна Смирнова", "pos": [30.0, 40.0, 0.0], "age_min": 2, "taken": false, "mine": false, "by": "" }] },
+            "marks": [{ "kind": "crash", "name": "ДТП: Анна Смирнова", "pos": [30.0, 40.0] }] }));
+        panel(&json!({ "part": "fleet", "keys": { "fleet_at": "fire_salton" },
+            "sections": { "rp_fleet": [{ "kind": "engine", "title": "Пожарная машина", "model": "firetruk2", "open": true }] } }));
+        panel(&json!({ "part": "units", "sections": { "rp_unit": [{ "id": "engine", "title": "Расчёт", "open": true, "on": true }, { "id": "rescue", "title": "Спасатели", "open": false, "on": false }] } }));
+        assert!(rp_keys().contains("calls=1\n") && rp_keys().contains("fleet_at=fire_salton\n"));
+        let s = sections(Some([0.0, 0.0, 0.0]));
+        assert!(s.contains("[rp_call]\n") && s.contains("id=c3\n") && s.contains("title=ДТП\n") && s.contains("taken=0\n") && s.contains("dist_m=50\n"), "{s}");
+        assert!(s.contains("[rp_fleet]\n") && s.contains("model=firetruk2\n") && s.contains("open=1\n"), "{s}");
+        assert_eq!(s.matches("[rp_unit]").count(), 2);
+        assert_eq!(marks().iter().map(|m| crate::places::map_kind(&m.kind)).collect::<Vec<_>>(), ["call"]);
+        // Closed: the part comes empty and is gone.
+        panel(&json!({ "part": "calls" }));
+        assert!(!sections(None).contains("[rp_call]") && marks().is_empty());
+        reset();
     }
 }
