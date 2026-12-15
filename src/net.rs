@@ -1593,6 +1593,8 @@ fn handle(
         // the rank on it, its livery).
         "fleet_car" => {
             crate::rpranks::fleet_car(&message.payload);
+            // Given back (`despawn`): the car is taken away (`crate::depts`).
+            crate::depts::fleet_car(&message.payload);
             Ok(false)
         }
         "homes" => {

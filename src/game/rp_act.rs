@@ -182,7 +182,8 @@ impl RpAct {
         if now < since + MARKS_AFTER {
             return;
         }
-        let areas: Vec<_> = crate::rppanel::marks().into_iter().filter(|m| m.radius.is_some()).collect();
+        // LinkoArts: and this officer's department's polygons, dotted along their edges (`crate::depts`).
+        let areas: Vec<_> = crate::rppanel::marks().into_iter().filter(|m| m.radius.is_some()).chain(crate::depts::zone_marks()).collect();
         if areas.len() != self.areas.len() || areas.iter().zip(&self.areas).any(|(w, (m, _))| w != m) {
             unsafe { self.unarea(hook) };
             for a in areas {

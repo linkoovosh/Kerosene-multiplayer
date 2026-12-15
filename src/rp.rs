@@ -268,6 +268,7 @@ pub fn welcome(payload: Option<&Value>) {
     // The places (`crate::places`): the server's list, or none off an RP server.
     crate::places::set_list(if rp { prices.as_ref().and_then(|p| p.get("places")) } else { None });
     crate::rppanel::welcome(if rp { prices.as_ref() } else { None });
+    crate::depts::welcome(if rp { prices.as_ref() } else { None });
     crate::rpbiz::welcome();
     state(|s| {
         if !rp {
@@ -1262,7 +1263,15 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
         let item = if air { "spawn_air" } else { "spawn_car" };
         // A service's car or boat (the fleet): in its version, a preset by its hash or its number.
         let hash = |k: &str| payload.get(k).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
-        crate::perks::set_dress(&format!("garage-{rid}"), crate::perks::Dress { preset: hash("preset"), n: hash("preset_n") });
+        // A police department's car (`dept_car`, the departments'): its preset is the
+        // department's livery (`null`: an unmarked one, left as the model is); remembered as the
+        // service's, taken away when the server takes it back (`crate::depts`).
+        let dept_car = payload.get("dept_car").filter(|d| d.is_object());
+        let dept_preset = dept_car.and_then(|d| d.get("preset")).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+        if dept_car.is_some() {
+            crate::depts::service_grant(&format!("garage-{rid}"));
+        }
+        crate::perks::set_dress(&format!("garage-{rid}"), crate::perks::Dress { preset: hash("preset").or(dept_preset), n: hash("preset_n") });
         crate::perks::granted(&serde_json::json!({ "item": item, "arg": model, "grant": format!("garage-{rid}") }));
     }
     // A refusal `too_far` with the place to go (server-core's places): its waypoint.
@@ -1350,6 +1359,7 @@ pub fn reset() {
     crate::crime::reset();
     crate::rpbiz::reset();
     crate::jobs::reset();
+    crate::depts::reset();
     *CONVOY.lock().unwrap_or_else(|e| e.into_inner()) = (None, None);
     job_moved();
 }

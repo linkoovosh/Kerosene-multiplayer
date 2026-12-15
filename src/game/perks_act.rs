@@ -46,6 +46,9 @@ const TRACKERS: [u32; 6] = [0x8BC8_BE8D, 0x3A40_2C7E, 0xBCD8_A25F, 0x6CFD_DD3E, 
 
 /// How often the waypoint and the player's state are read for `perks::check`.
 const WORLD_EVERY: Duration = Duration::from_millis(500);
+/// LinkoArts: a department car given back is deleted at most this long after, the player out of
+/// it or not (`crate::depts`).
+const GIVE_BACK_MOST: Duration = Duration::from_secs(4);
 /// A purchase not carried out in this long is given up (the player is put back where they were).
 const JOB_MOST: Duration = Duration::from_secs(25);
 /// How long a model may take to stream in.
@@ -70,6 +73,10 @@ pub(super) struct PerksAct {
     bought: Option<Entity>,
     /// LinkoArts: how putting the player back where they left went (`crate::progress`), once.
     restored: Option<Result<(), &'static str>>,
+    /// LinkoArts: the police department's car out (`crate::depts`), and one being taken away
+    /// (the player put out of it first) since when.
+    service: Option<Entity>,
+    taking: Option<(Entity, Instant)>,
 }
 
 struct Job {
@@ -94,6 +101,8 @@ struct Spawn {
     next_seat: Instant,
     /// A service's car: the version it is made in (`crate::perks::Dress`).
     dress: Option<crate::perks::Dress>,
+    /// LinkoArts: a police department's car (`crate::depts`): taken away when the server takes it back.
+    service: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -130,7 +139,7 @@ struct Move {
 
 impl PerksAct {
     pub(super) fn new(now: Instant) -> PerksAct {
-        PerksAct { next_world: now, job: None, bought: None, restored: None }
+        PerksAct { next_world: now, job: None, bought: None, restored: None, service: None, taking: None }
     }
 
     /// Whether a purchase or a putting back is under way.
@@ -187,6 +196,7 @@ impl PerksAct {
             {
                 self.bought = None;
             }
+            unsafe { self.give_back(hook, ped, now) };
         }
         if self.job.is_none() {
             let Some(grant) = perks::take() else { return };
@@ -237,6 +247,39 @@ impl PerksAct {
         }
     }
 
+    /// LinkoArts: the server took the department car back (`fleet_car {car: null, despawn: true}`,
+    /// `crate::depts`): the player is put out of it (the game's own way, then set beside it), and
+    /// it is deleted; after [`GIVE_BACK_MOST`] it is deleted all the same.
+    unsafe fn give_back(&mut self, hook: &Hook, ped: Entity, now: Instant) {
+        if crate::depts::despawn()
+            && let Some(car) = self.service.take()
+        {
+            log_line(hook, "depts: the department car taken back: taken away");
+            self.taking = Some((car, now));
+        }
+        let Some((car, since)) = self.taking else { return };
+        if !unsafe { exists(hook, car) } {
+            self.taking = None;
+        } else if ped.valid() && unsafe { vehicle_in(hook, ped) } == Some(car) && now < since + GIVE_BACK_MOST {
+            let [a, b] = ped.cells();
+            if now < since + Duration::from_millis(1200) {
+                unsafe { call(hook, id::CLEAR_PED_TASKS_IMMEDIATELY, &[a, b, 0, 0]) };
+            } else {
+                let p = unsafe { coords(hook, car) };
+                let [xy, zw] = pack([p[0] + 3.0, p[1], p[2] + 0.5]);
+                unsafe { call(hook, id::SET_ENTITY_COORDS_NO_OFFSET, &[a, b, xy, zw, 0, 0, 0, 0]) };
+            }
+            return;
+        } else {
+            unsafe { delete(hook, car) };
+            log_line(hook, &format!("depts: the department car deleted ({} s)", now.duration_since(since).as_secs()));
+            self.taking = None;
+        }
+        if self.bought == Some(car) {
+            self.bought = None;
+        }
+    }
+
     unsafe fn start(&mut self, hook: &Hook, ped: Entity, grant: Grant, now: Instant) -> Result<Job, (Grant, &'static str)> {
         let work = match &grant.act {
             Act::Spawn { model, kind } => {
@@ -246,7 +289,17 @@ impl PerksAct {
                 if key == 0 || (!valid && !vehicle) {
                     return Err((grant, "no_model"));
                 }
-                Work::Spawn(Spawn { key, kind: *kind, asked: None, made: None, tries: 0, seat_tries: 0, next_seat: now, dress: crate::perks::take_dress(&grant.grant) })
+                Work::Spawn(Spawn {
+                    key,
+                    kind: *kind,
+                    asked: None,
+                    made: None,
+                    tries: 0,
+                    seat_tries: 0,
+                    next_seat: now,
+                    dress: crate::perks::take_dress(&grant.grant),
+                    service: crate::depts::is_service(&grant.grant),
+                })
             }
             Act::Place { p, heading } => {
                 Work::Move(unsafe { begin_move(hook, ped, *p, p[2] != 0.0, Some(heading.to_radians()), now) })
@@ -330,6 +383,8 @@ impl PerksAct {
             let (kit, worn) = unsafe { super::world_sync::dress(hook, car, d.preset, d.n) };
             log_line(hook, &format!("perks: a service's vehicle: asked preset {:#010X} n {}, its kit has {kit}, put on {worn:#010X}", d.preset.unwrap_or(0), d.n.map_or(-1, i64::from)));
         }
+        // LinkoArts: a police department's car, remembered to be taken away (`crate::depts`).
+        self.service = spawn.service.then_some(car);
         // The last one goes, once the player is out of it (just put in the new one).
         if let Some(old) = self.bought.replace(car)
             && old != car

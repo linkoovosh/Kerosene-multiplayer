@@ -222,7 +222,7 @@ pub fn map_kind(kind: &str) -> &'static str {
         "job" | "courier" | "trucker" | "supply" | "bus" | "garbage" | "builder" | "electrician" | "fisher" | "lumberjack" | "farmer"
         | "pilot" | "collector" | "mechanic" => "job",
         "taxi" => "taxi",
-        "police" | "search" | "suspect" => "police",
+        "police" | "search" | "suspect" | "zone" | "police_parking" | "police_dock" => "police",
         "jail" => "jail",
         "lawyer" => "taxi_call",
         // The city's life (server-core rp-city-life): ATMs, the news office, events.

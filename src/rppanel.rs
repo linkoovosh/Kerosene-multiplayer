@@ -263,6 +263,11 @@ pub fn sections(me: Option<[f32; 3]>) -> String {
 }
 
 /// The fiber: every part's marks.
+/// A key of `[rp]` some part gave (`dept` of the part `department`), the last part's.
+pub fn key(name: &str) -> Option<String> {
+    state(|s| s.parts.iter().rev().find_map(|(_, p)| p.keys.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())))
+}
+
 pub fn marks() -> Vec<Mark> {
     state(|s| s.parts.iter().flat_map(|(_, p)| p.marks.clone()).collect())
 }
@@ -364,6 +369,7 @@ pub fn request(cmd: &str, fields: &[(String, String)]) -> Option<(&'static str, 
         .iter()
         .chain(COMPLAINTS.iter())
         .chain(crate::rpems::THROUGH.iter())
+        .chain(crate::depts::THROUGH.iter())
         .find(|c| **c == cmd)?
         .strip_prefix("rp_")?;
     let mut payload = json!({});
