@@ -307,12 +307,25 @@ pub const THROUGH: [&str; 31] = [
     "rp_job_deliver",
 ];
 
+/// Complaints about faction employees and internal affairs (server `complaints.rs`, F10 0.48.32):
+/// sent through as they are. A list of their own, so the orders of other pages do not move with them.
+pub const COMPLAINTS: [&str; 8] = [
+    "rp_complaints",
+    "rp_complaint_stats",
+    "rp_complaint_check",
+    "rp_complaint_file",
+    "rp_complaint_take",
+    "rp_complaint_decide",
+    "rp_complaint_appeal",
+    "rp_complaint_judge",
+];
+
 /// Keys that are numbers to the server.
 const NUMBERS: [&str; 6] = ["days", "tax", "q", "rank", "amount", "seat"];
 
 /// An F10 order sent through: `None` when it is none of [`THROUGH`].
 pub fn request(cmd: &str, fields: &[(String, String)]) -> Option<(&'static str, Value)> {
-    let op = THROUGH.iter().find(|c| **c == cmd)?.strip_prefix("rp_")?;
+    let op = THROUGH.iter().chain(COMPLAINTS.iter()).find(|c| **c == cmd)?.strip_prefix("rp_")?;
     let mut payload = json!({});
     for (k, v) in fields {
         if !good_name(k, 40) || k == "rid" {
@@ -332,7 +345,7 @@ pub fn request(cmd: &str, fields: &[(String, String)]) -> Option<(&'static str, 
 
 /// Lists asked for, answered by the list itself (no `ok`).
 pub fn is_list(op: &str) -> bool {
-    matches!(op, "properties" | "vehicles" | "car_shop")
+    matches!(op, "properties" | "vehicles" | "car_shop" | "complaints" | "complaint_stats")
 }
 
 #[cfg(test)]
@@ -354,6 +367,18 @@ mod tests {
         assert_eq!(sections(None), "");
         assert!(marks().is_empty());
         reset();
+    }
+
+    #[test]
+    fn complaints_go_through_with_their_keys_and_the_lists_need_no_ok() {
+        let f = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let (op, p) = request("rp_complaint_file", &[f("passport", "123456"), f("ago_min", "15"), f("text", "Грубость"), f("rid", "x")]).unwrap();
+        assert_eq!(op, "complaint_file");
+        assert_eq!(p, json!({ "passport": "123456", "ago_min": "15", "text": "Грубость" }));
+        let (op, p) = request("rp_complaint_decide", &[f("id", "7"), f("verdict", "fine"), f("amount", "300")]).unwrap();
+        assert_eq!((op, p["amount"].clone(), p["id"].clone()), ("complaint_decide", json!(300), json!("7")));
+        assert!(request("rp_complaint_delete", &[]).is_none());
+        assert!(is_list("complaints") && is_list("complaint_stats") && !is_list("complaint_file"));
     }
 
     #[test]
