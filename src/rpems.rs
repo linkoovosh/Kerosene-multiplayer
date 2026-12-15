@@ -262,6 +262,8 @@ mod tests {
 
     #[test]
     fn hurts_merge_and_the_knockout_knows_its_cause() {
+        // `crate::rp::reset` resets this module too: not while another test of `rp` runs.
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset();
         let t = Instant::now();
         hurt("beat", "torso", 4.0, t);

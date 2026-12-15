@@ -58,6 +58,7 @@ pub mod unload;
 pub mod uniform;
 pub mod nitro;
 pub mod police;
+pub mod crime;
 pub mod ws;
 
 #[cfg(windows)]

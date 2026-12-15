@@ -502,7 +502,10 @@ pub fn status_text(now: Instant) -> String {
         let jail = s.jail.as_ref().map(|j| j.until);
         let mut t = String::from("[rp]\nmode=rp\n");
         // LinkoArts: the profession's uniform worn (`crate::uniform`).
-        for (k, v) in crate::uniform::status_keys().into_iter().chain(crate::nitro::status_keys()).chain(crate::police::status_keys()) {
+        for (k, v) in crate::uniform::status_keys().into_iter().chain(crate::nitro::status_keys())
+            .chain(crate::police::status_keys())
+            .chain(crate::crime::status_keys())
+        {
             t.push_str(&format!("{k}={}\n", line(&v)));
         }
         t.push_str(&format!("need_char={}\n", u8::from(s.need_char && s.me.is_none())));
@@ -1079,7 +1082,10 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
             other => match crate::rpcity::request(other, &get, &s.near, &s.tags) {
                 Some(r) => r?,
                 // F10's orders sent through as they are (`crate::rppanel`).
-                None => match crate::police::request(other, fields).or_else(|| crate::rppanel::request(other, fields)) {
+                None => match match crate::police::request(other, fields) {
+                    Some(r) => Some(r),
+                    None => crate::crime::request(other, fields, &s.near, &s.tags).transpose()?.or_else(|| crate::rppanel::request(other, fields)),
+                } {
                     Some(r) => r,
                     None => return Err("unknown command".into()),
                 },
@@ -1254,6 +1260,7 @@ pub fn reset() {
     crate::rppanel::reset();
     crate::police::reset();
     crate::rpems::reset();
+    crate::crime::reset();
     *CONVOY.lock().unwrap_or_else(|e| e.into_inner()) = (None, None);
     job_moved();
 }

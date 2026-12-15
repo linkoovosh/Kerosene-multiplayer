@@ -32,6 +32,7 @@ mod story_debug;
 mod rp_act;
 mod nitro_act;
 mod police_act;
+mod crime_act;
 mod places_act;
 mod convoy_act;
 mod fire_act;
@@ -2893,6 +2894,8 @@ static POLICE: Mutex<Option<police_act::PoliceAct>> = Mutex::new(None);
 static FIRES: Mutex<Option<fire_act::FireAct>> = Mutex::new(None);
 /// LinkoArts: EMS deeper: hurts told, injuries shown (`ems_act`).
 static EMS: Mutex<Option<ems_act::EmsAct>> = Mutex::new(None);
+/// LinkoArts: the black market's weapons on an RP server (`crime_act`).
+static CRIME: Mutex<Option<crime_act::CrimeAct>> = Mutex::new(None);
 
 /// The copies made hurtable, the last hit on us (who, when), whether we were dead.
 #[derive(Default)]
@@ -5743,6 +5746,10 @@ unsafe fn tick(
     // LinkoArts: the police's tools (`crate::police`).
     if let Ok(mut police) = POLICE.lock() {
         unsafe { police.get_or_insert_with(Default::default).tick(hook, cfg, spawner, ped, now) };
+    }
+    // LinkoArts: the black market's weapons (`crate::crime`).
+    if let Ok(mut crime) = CRIME.lock() {
+        unsafe { crime.get_or_insert_with(Default::default).tick(hook, spawner, ped, now) };
     }
     unsafe { lead_tick(hook, shared, ped, now) };
     part_done(19, &mut part_at);
