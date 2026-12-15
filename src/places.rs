@@ -1,0 +1,357 @@
+//! LinkoArts: the RP server's places in the world (the owner, 15.12: «в самой игре отмечать места,
+//! что куда доставлять и что где нужно сделать и какую клавишу зажать … летающие таблички»).
+//!
+//! A place is where something is done: a job's point, a home, a hospital, a shop.  Each is drawn
+//! by the fiber (`game::places_act`): a mark on the map, a ring on the ground of its radius, a
+//! sign over it (its name and what is done there) seen from [`SIGN_RANGE`] metres, and, for one
+//! with something to do, the key to hold in the corner while the player is in the ring.  Held to
+//! the end, the place's own op goes to the server, which checks the distance itself.
+//!
+//! Where they come from (world-sync's contract, «РП-места-таблички-клавиши-мод-договор-15.12.md»):
+//! * `welcome.rp.places` and `places {list}` (the whole list again): `{id, kind, name, pos: [x, y,
+//!   z|null], radius, sign, action, args, key, hold_ms, prompt}`;
+//! * the shift's point (`job.point`, `crate::rp`), with the same `action`, `key`, `hold_ms`,
+//!   `prompt` when its delivery is made by a key (`job_deliver`);
+//! * the homes to rent (`homes`, `crate::rpcity`) and the one rented.
+
+use serde_json::{Value, json};
+use std::sync::Mutex;
+
+/// How far a place's sign is seen, metres; nearer than [`SIGN_FULL`] it is drawn whole.
+pub const SIGN_RANGE: f32 = 80.0;
+pub const SIGN_FULL: f32 = 50.0;
+/// The most places kept from the server.
+const MOST: usize = 200;
+/// The most distinct ops a server's places may name (each kept for the life of the game).
+const MOST_OPS: usize = 64;
+
+/// What is done at a place: the op sent when its key is held long enough.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Use {
+    pub action: &'static str,
+    pub args: Value,
+    /// The key's virtual-key code and its name as the prompt shows it.
+    pub vk: u8,
+    pub key: String,
+    pub hold_ms: u32,
+    pub prompt: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    /// What is done here, the sign's second line.
+    pub sign: String,
+    pub at: [f32; 2],
+    /// The height the server gave; `None`: the fiber finds the ground.
+    pub z: Option<f32>,
+    pub radius: f32,
+    pub kind_title: String,
+    pub use_: Option<Use>,
+}
+
+#[derive(Default)]
+struct State {
+    /// The server's own list.
+    server: Vec<Place>,
+    /// Where this player stands (the fiber says), for the distances in `status.ini`.
+    me: Option<[f32; 3]>,
+    /// A mark asked for by F10 (`rp_mark`), for the fiber to put on the map.
+    mark: Option<([f32; 2], Option<f32>, String)>,
+    /// A key held to its end, for the net thread to send: (op, payload).
+    used: Vec<(&'static str, Value)>,
+    used_seq: u64,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+static OPS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(State::default))
+}
+
+/// One line of text for status.ini.
+fn line(v: &str) -> String {
+    v.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+fn text_of(v: &Value, k: &str, most: usize) -> String {
+    line(v.get(k).and_then(Value::as_str).unwrap_or_default()).chars().take(most).collect()
+}
+
+/// An op a server names, kept once: `[a-z0-9_]`, 1–32 characters.
+fn op_of(name: &str) -> Option<&'static str> {
+    if name.is_empty() || name.len() > 32 || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+        return None;
+    }
+    let mut ops = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(op) = ops.iter().find(|o| **o == name) {
+        return Some(op);
+    }
+    if ops.len() >= MOST_OPS {
+        return None;
+    }
+    let op: &'static str = Box::leak(name.to_string().into_boxed_str());
+    ops.push(op);
+    Some(op)
+}
+
+/// A key's name to its virtual-key code: a letter, a digit or F1–F12 (`E` when none is given).
+pub fn vk_of(key: &str) -> Option<u8> {
+    let k = key.trim().to_ascii_uppercase();
+    let k = if k.is_empty() { "E".to_string() } else { k };
+    let b = k.as_bytes();
+    match b {
+        [c] if c.is_ascii_uppercase() || c.is_ascii_digit() => Some(*c),
+        [b'F', rest @ ..] => std::str::from_utf8(rest).ok()?.parse::<u8>().ok().filter(|n| (1..=12).contains(n)).map(|n| 0x6F + n),
+        _ => None,
+    }
+}
+
+/// `action`, `args`, `key`, `hold_ms`, `prompt` of a place (or a job's point); `None` without an action.
+pub fn use_of(v: &Value, fallback_prompt: &str) -> Option<Use> {
+    let action = op_of(v.get("action").and_then(Value::as_str)?)?;
+    let key = Some(text_of(v, "key", 4).to_ascii_uppercase()).filter(|k| !k.is_empty()).unwrap_or_else(|| "E".into());
+    let vk = vk_of(&key)?;
+    let args = v.get("args").filter(|a| a.is_object()).cloned().unwrap_or_else(|| json!({}));
+    let hold_ms = v.get("hold_ms").and_then(Value::as_u64).unwrap_or(1000).min(10_000) as u32;
+    let prompt = Some(text_of(v, "prompt", 80)).filter(|p| !p.is_empty()).unwrap_or_else(|| fallback_prompt.to_string());
+    Some(Use { action, args, vk, key, hold_ms, prompt })
+}
+
+/// `[x, y, z|null]`.
+pub fn at_of(v: Option<&Value>) -> Option<([f32; 2], Option<f32>)> {
+    let a = v?.as_array()?;
+    let (x, y) = (a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32);
+    let z = a.get(2).and_then(Value::as_f64).map(|z| z as f32).filter(|z| z.is_finite());
+    (x.is_finite() && y.is_finite()).then_some(([x, y], z))
+}
+
+fn parse(v: &Value) -> Option<Place> {
+    let id = text_of(v, "id", 64);
+    let (at, z) = at_of(v.get("pos"))?;
+    if id.is_empty() {
+        return None;
+    }
+    let sign = text_of(v, "sign", 120);
+    Some(Place {
+        kind: Some(text_of(v, "kind", 24).to_ascii_lowercase()).filter(|k| !k.is_empty()).unwrap_or_else(|| "place".into()),
+        name: text_of(v, "name", 80),
+        radius: v.get("radius").and_then(Value::as_f64).map_or(3.0, |r| r as f32).clamp(0.5, 50.0),
+        kind_title: text_of(v, "kind_title", 40),
+        use_: use_of(v, &sign),
+        sign,
+        at,
+        z,
+        id,
+    })
+}
+
+/// `welcome.rp.places` or `places {list}`: the server's whole list, again.
+pub fn set_list(list: Option<&Value>) {
+    let places: Vec<Place> = list.and_then(Value::as_array).map_or(Vec::new(), |l| l.iter().filter_map(parse).take(MOST).collect());
+    state(|s| s.server = places);
+}
+
+pub fn reset() {
+    state(|s| *s = State::default());
+}
+
+/// Every place there is now: the server's, then the shift's point and the homes (a server's own
+/// place of the same id wins).
+pub fn all() -> Vec<Place> {
+    if !crate::rp::is_rp() {
+        return Vec::new();
+    }
+    let job = crate::rp::job_place();
+    let homes = crate::rpcity::home_places();
+    let server = state(|s| s.server.clone());
+    joined(server, job, homes)
+}
+
+fn joined(server: Vec<Place>, job: Option<Place>, homes: Vec<Place>) -> Vec<Place> {
+    let mut out = server;
+    for p in job.into_iter().chain(homes) {
+        if !out.iter().any(|o| o.id == p.id) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// A place's kind as the map draws it (`game::rp_act`'s styles and icons).
+pub fn map_kind(kind: &str) -> &'static str {
+    match kind {
+        "job" | "courier" | "trucker" => "job",
+        "taxi" => "taxi",
+        "police" => "police",
+        "jail" => "jail",
+        "ems" | "hospital" => "ems",
+        "home" => "rent",
+        "property" => "property",
+        "garage" => "garage",
+        "bank" => "bank",
+        "shop" | "license" => "shop",
+        _ => "place",
+    }
+}
+
+/// The places the map shows besides the shift's point and the home rented (marked by `crate::rp` and
+/// `crate::rpcity` themselves): the server's, and the homes to rent.
+pub fn map_marks() -> Vec<(&'static str, [f32; 2], String)> {
+    if !crate::rp::is_rp() {
+        return Vec::new();
+    }
+    let homes = crate::rpcity::home_places();
+    let mine = crate::rpcity::home_id();
+    let server = state(|s| s.server.clone());
+    joined(server, None, homes)
+        .into_iter()
+        .filter(|p| mine.as_deref() != Some(p.id.as_str()))
+        .map(|p| (map_kind(&p.kind), p.at, p.name))
+        .collect()
+}
+
+/// The fiber: where this player stands.
+pub fn set_me(p: [f32; 3]) {
+    state(|s| s.me = Some(p));
+}
+
+fn flat(a: [f32; 2], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
+
+/// `[rp_place]` sections (F10 0.48.26: `id`, `kind`, `name`, `dist_m`; world-sync's `sign`,
+/// `kind_title`, `key`), nearest first. Called under `crate::rp`'s lock: given the shift's point.
+pub fn sections(job: Option<Place>) -> String {
+    let homes = crate::rpcity::home_places();
+    let (server, me) = state(|s| (s.server.clone(), s.me));
+    let mut list: Vec<(Option<f32>, Place)> = joined(server, job, homes).into_iter().map(|p| (me.map(|m| flat(p.at, m)), p)).collect();
+    list.sort_by(|a, b| a.0.unwrap_or(f32::MAX).total_cmp(&b.0.unwrap_or(f32::MAX)));
+    let mut t = String::new();
+    for (d, p) in list {
+        t.push_str(&format!(
+            "[rp_place]\nid={}\nkind={}\nname={}\nsign={}\nkind_title={}\nkey={}\ndist_m={}\n",
+            p.id,
+            p.kind,
+            p.name,
+            p.sign,
+            p.kind_title,
+            p.use_.as_ref().map_or("", |u| u.key.as_str()),
+            d.map_or(String::new(), |d| format!("{:.0}", d))
+        ));
+    }
+    t
+}
+
+/// What the shift asks of the player now (F10 0.48.26: `job_step`, `job_key`, `job_dist_m`,
+/// `job_hint`): `go` to the point, `hold` the key in it, `wait` in it for the server's pay.
+pub fn job_keys(job: Option<&Place>) -> String {
+    let me = state(|s| s.me);
+    let Some(p) = job else { return "job_step=\njob_key=\njob_dist_m=\njob_hint=\n".into() };
+    let d = me.map(|m| flat(p.at, m));
+    let inside = d.is_some_and(|d| d <= p.radius);
+    let key = p.use_.as_ref().map_or(String::new(), |u| u.key.clone());
+    let (step, hint) = match (&p.use_, inside) {
+        (_, false) => ("go", format!("Едьте к метке: {}", p.name)),
+        (Some(u), true) => ("hold", format!("Зажмите {} — {}", u.key, u.prompt)),
+        (None, true) => ("wait", "Вы на месте, ждите оплату".to_string()),
+    };
+    format!("job_step={step}\njob_key={key}\njob_dist_m={}\njob_hint={}\n", d.map_or(String::new(), |d| format!("{:.0}", d)), line(&hint))
+}
+
+/// F10's `rp_mark` (`what=place`, `id`): the place marked as the game's waypoint (the game draws
+/// the route). `no_place` when there is no such place.
+pub fn mark(what: &str, id: &str) -> Result<(), String> {
+    if !matches!(what, "" | "place" | "property" | "vehicle") {
+        return Err("no_place".into());
+    }
+    let found = all().into_iter().find(|p| p.id == id).ok_or_else(|| "no_place".to_string())?;
+    state(|s| s.mark = Some((found.at, found.z, found.name)));
+    Ok(())
+}
+
+/// The fiber: a mark F10 asked for, once.
+pub fn take_mark() -> Option<([f32; 2], Option<f32>, String)> {
+    state(|s| s.mark.take())
+}
+
+/// The fiber: a place's key was held to its end; its op goes to the server.
+pub fn used(u: &Use, id: &str) {
+    let mut payload = u.args.clone();
+    if !payload.is_object() {
+        payload = json!({});
+    }
+    payload["id"] = json!(id);
+    state(|s| {
+        s.used_seq += 1;
+        payload["rid"] = json!(format!("chat-place-{}", s.used_seq));
+        s.used.push((u.action, payload));
+    });
+}
+
+/// The net thread: the next place's op to send.
+pub fn take_used() -> Option<(&'static str, Value)> {
+    state(|s| (!s.used.is_empty()).then(|| s.used.remove(0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_servers_places_are_read_and_their_keys_known() {
+        // The RP state's lock: `crate::rp` and `crate::rpcity` share what is read here.
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(vk_of("e"), Some(b'E'));
+        assert_eq!(vk_of(""), Some(b'E'));
+        assert_eq!(vk_of("F5"), Some(0x74));
+        assert_eq!(vk_of("F13"), None);
+        assert_eq!(vk_of("Ctrl"), None);
+        reset();
+        set_list(Some(&json!([
+            { "id": "courier_hq", "kind": "Courier", "name": "Курьерская служба", "pos": [1.0, 2.0, null], "radius": 3,
+              "sign": "Курьер: возьмите заказ", "action": "job_start", "args": { "job": "courier" }, "key": "e", "hold_ms": 800, "prompt": "начать смену" },
+            { "id": "hospital", "kind": "hospital", "name": "Больница", "pos": [5.0, 6.0, 7.0], "action": "Bad Op!" },
+            { "id": "", "pos": [0.0, 0.0] },
+            { "id": "nowhere" }
+        ])));
+        let list = state(|s| s.server.clone());
+        assert_eq!(list.len(), 2);
+        let hq = &list[0];
+        assert_eq!((hq.kind.as_str(), hq.z, hq.radius), ("courier", None, 3.0));
+        let u = hq.use_.as_ref().unwrap();
+        assert_eq!((u.action, u.vk, u.key.as_str(), u.hold_ms, u.prompt.as_str()), ("job_start", b'E', "E", 800, "начать смену"));
+        assert_eq!(list[1].z, Some(7.0));
+        assert!(list[1].use_.is_none(), "an op that is no op is no use");
+        // Held to the end: the op with the place's args, its id and a rid the chat answers.
+        used(u, "courier_hq");
+        assert_eq!(take_used(), Some(("job_start", json!({ "job": "courier", "id": "courier_hq", "rid": "chat-place-1" }))));
+        assert_eq!(take_used(), None);
+        // Nearest first, with the distance once the fiber says where the player is.
+        set_me([1.0, 5.0, 0.0]);
+        let t = sections(None);
+        assert!(t.starts_with("[rp_place]\nid=courier_hq\nkind=courier\nname=Курьерская служба\nsign=Курьер: возьмите заказ\nkind_title=\nkey=E\ndist_m=3\n"), "{t}");
+        reset();
+    }
+
+    #[test]
+    fn the_shifts_step_follows_where_the_player_is() {
+        // The RP state's lock: `crate::rp` and `crate::rpcity` share what is read here.
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        assert_eq!(job_keys(None), "job_step=\njob_key=\njob_dist_m=\njob_hint=\n");
+        let u = use_of(&json!({ "action": "job_deliver", "prompt": "доставить заказ" }), "");
+        let mut p = Place { id: "job".into(), kind: "courier".into(), name: "Пристань".into(), sign: String::new(), at: [0.0, 0.0], z: None, radius: 10.0, kind_title: String::new(), use_: u };
+        set_me([100.0, 0.0, 0.0]);
+        assert_eq!(job_keys(Some(&p)), "job_step=go\njob_key=E\njob_dist_m=100\njob_hint=Едьте к метке: Пристань\n");
+        set_me([3.0, 4.0, 0.0]);
+        assert_eq!(job_keys(Some(&p)), "job_step=hold\njob_key=E\njob_dist_m=5\njob_hint=Зажмите E — доставить заказ\n");
+        p.use_ = None;
+        assert_eq!(job_keys(Some(&p)), "job_step=wait\njob_key=\njob_dist_m=5\njob_hint=Вы на месте, ждите оплату\n");
+        reset();
+    }
+}

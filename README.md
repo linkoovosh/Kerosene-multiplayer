@@ -10,6 +10,26 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.22: the RP places in the world: rings, signs, the key to hold, the route
+
+`crate::places`, `game::places_act` (world-sync's contract, «РП-места-таблички-клавиши-мод-договор»):
+- **Where from**: `welcome.rp.places` and `places {list}` (`id, kind, name, pos [x, y, z|null], radius, sign,
+  action, args, key, hold_ms, prompt`), the shift's point (`job.point`, with the same `action`… when its
+  delivery is by a key) and the homes (to rent, and the one rented).
+- **The map**: a mark for each, by kind, with the styles and icons Kerosene saw drawing (`blip_taxi`,
+  `blip_cash`, `blip_car`, `blip_lock`).
+- **The world** (the overlay, like the names over heads): a ring of the place's radius on the ground (within
+  45 m) and a sign over it, its name in the kind's colour and what is done there, seen from 80 m, whole to
+  50 m, then fading, smaller the farther.
+- **The key**: in the ring of a place with an `action`, «Зажмите E — …» in the top right corner with how long
+  it is held; held to its end (`hold_ms`, 1 s), the op goes to the server once (`{op: action, payload: {rid,
+  id, …args}}`, a refusal said in the chat), then a pause of 2 s and the key let go first.
+- **The route**: the shift's point is the game's waypoint (`_SET_NEW_WAYPOINT_AT_COORD`, three plain floats),
+  so the game draws the way; arriving is told in the corner. F10's `rp_mark` (`what`, `id`) puts it on any place
+  (`ok` or `error:no_place`).
+- **status.ini** (F10 0.48.26): `[rp]` `job_step` (`go`, `hold`, `wait`), `job_key`, `job_dist_m`, `job_hint`;
+  `[rp_place]` `id`, `kind`, `name`, `sign`, `kind_title`, `key`, `dist_m`, nearest first.
+
 ### linkoarts.21: the money on screen, the lobby's places, Home's homes and faction
 
 - **Money**: after each write of the cash the game's own HUD message (RVA 0xB7CA60, `(total, cash, stash,

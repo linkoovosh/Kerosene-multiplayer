@@ -198,6 +198,10 @@ pub struct JobNow {
     pub earned: i64,
     pub deliveries: i64,
     pub hour_left: Option<i64>,
+    /// The point's height when the server gives one, and the key that delivers there
+    /// (`job.point.action`, `crate::places`); `None`: arriving is enough.
+    pub z: Option<f32>,
+    pub use_: Option<crate::places::Use>,
 }
 
 /// A number that grows with each change of the job's point, a reset too (the fiber's mark on the
@@ -227,6 +231,8 @@ fn pos(v: Option<&Value>) -> Option<[f32; 3]> {
 pub fn welcome(payload: Option<&Value>) {
     let rp = payload.and_then(|w| w.get("mode")).and_then(Value::as_str) == Some("rp");
     let prices = payload.and_then(|w| w.get("rp")).cloned();
+    // The places (`crate::places`): the server's list, or none off an RP server.
+    crate::places::set_list(if rp { prices.as_ref().and_then(|p| p.get("places")) } else { None });
     state(|s| {
         if !rp {
             *s = State::default();
@@ -454,6 +460,9 @@ pub fn status_text(now: Instant) -> String {
                 line(&point)
             ));
         }
+        // What the shift asks now (`crate::places`, F10 0.48.26's hint).
+        let job_place = s.job.as_ref().map(place_of);
+        t.push_str(&crate::places::job_keys(job_place.as_ref()));
         // The city's (`crate::rpcity`): the faction and the duty, cuffs, the home, the taxi.
         t.push_str(&crate::rpcity::rp_keys());
 
@@ -487,6 +496,7 @@ pub fn status_text(now: Instant) -> String {
             ));
         }
         t.push_str(&crate::rpcity::sections());
+        t.push_str(&crate::places::sections(job_place));
         for (id, title) in &s.job_kinds {
             t.push_str(&format!("[rp_job_kind]\nid={}\ntitle={}\n", line(id), line(title)));
         }
@@ -820,6 +830,18 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
     if !ORDERS.contains(&cmd) && !cmd.starts_with("rp_") {
         return Err("unknown command".into());
     }
+    // A mark on the map (`crate::places`), F10 0.48.26: answered at once, nothing sent.
+    if cmd == "rp_mark" {
+        let r = if is_rp() { crate::places::mark(&get("what"), &get("id")) } else { Err("not_rp".into()) };
+        state(|s| {
+            s.answer = match &r {
+                Ok(()) => format!("{id}:{cmd}:ok"),
+                Err(code) => format!("{id}:{cmd}:error:{code}"),
+            };
+            s.answer_text.clear();
+        });
+        return r;
+    }
     state(|s| {
         if !s.rp {
             return Err("not_rp".to_string());
@@ -1010,6 +1032,12 @@ fn take_outgoing_at(now: Instant) -> Option<(&'static str, Value)> {
         if let Some(next) = s.outbox.pop_front() {
             return Some(next);
         }
+        // A place's key held to its end (`crate::places`).
+        if s.rp
+            && let Some(next) = crate::places::take_used()
+        {
+            return Some(next);
+        }
         if s.rp && s.log_want && s.me.is_some() && s.log_sent.is_none_or(|t| now >= t + LOG_EVERY) {
             s.log_want = false;
             s.log_sent = Some(now);
@@ -1084,6 +1112,7 @@ pub fn reviving(payload: Option<&Value>, now: Instant) {
 pub fn reset() {
     state(|s| *s = State::default());
     crate::rpcity::reset();
+    crate::places::reset();
     job_moved();
 }
 
@@ -1094,8 +1123,11 @@ pub fn job(payload: &Value) {
     let point = payload.get("point");
     let now = active.then(|| {
         let at = pos(point.and_then(|p| p.get("pos"))).map_or([0.0; 2], |p| [p[0], p[1]]);
+        let z = crate::places::at_of(point.and_then(|p| p.get("pos"))).and_then(|(_, z)| z);
         let num = |k: &str| payload.get(k).and_then(Value::as_i64);
         JobNow {
+            z,
+            use_: point.and_then(|p| crate::places::use_of(p, "доставить заказ")),
             job: text_of(payload, "job"),
             title: text_of(payload, "title"),
             point: point.map_or(String::new(), |p| text_of(p, "name")),
@@ -1150,6 +1182,28 @@ pub fn fines(payload: &Value) {
 }
 
 /// The fiber: the shift's point (on the map), with the number that changes when it does.
+/// The shift's point as a place (`crate::places`): its ring, its sign and its key.
+fn place_of(j: &JobNow) -> crate::places::Place {
+    let pay = if j.pay > 0 { format!(" — ${}", j.pay) } else { String::new() };
+    let what = if j.use_.is_some() { "доставка по клавише" } else { "доставка" };
+    crate::places::Place {
+        id: "job".into(),
+        kind: if j.job.is_empty() { "job".into() } else { j.job.clone() },
+        name: j.point.clone(),
+        sign: format!("{}: {what}{pay}", if j.title.is_empty() { "Работа" } else { j.title.as_str() }),
+        at: j.at,
+        z: j.z,
+        radius: j.radius,
+        kind_title: j.title.clone(),
+        use_: j.use_.clone(),
+    }
+}
+
+/// The shift's point as a place, while a shift is under way.
+pub fn job_place() -> Option<crate::places::Place> {
+    state(|s| if s.rp { s.job.as_ref().map(place_of) } else { None })
+}
+
 pub fn job_point() -> (u64, Option<([f32; 2], String)>) {
     state(|s| (JOB_REV.load(std::sync::atomic::Ordering::Relaxed), s.job.as_ref().map(|j| (j.at, j.point.clone()))))
 }
@@ -1161,6 +1215,7 @@ pub fn marks(now: Instant) -> Vec<(&'static str, [f32; 2], String)> {
     }
     let mut out: Vec<_> = job_point().1.into_iter().map(|(at, name)| ("job", at, name)).collect();
     out.extend(crate::rpcity::marks(now));
+    out.extend(crate::places::map_marks());
     out
 }
 
@@ -1289,6 +1344,31 @@ mod tests {
         welcome(Some(&json!({ "mode": "rp", "rp": {} })));
         character(&json!({ "first_name": "Иван", "last_name": "Петров", "passport": "123456" }));
         assert!(drain().is_empty());
+        reset();
+    }
+
+    #[test]
+    fn the_shifts_point_is_a_place_with_its_key_and_a_mark_on_request() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        reset();
+        welcome(Some(&json!({ "mode": "rp", "rp": { "places": [{ "id": "er", "kind": "hospital", "name": "Больница", "pos": [10.0, 0.0, 5.0] }] } })));
+        character(&json!({ "first_name": "Иван", "last_name": "Петров", "passport": "123456" }));
+        job(&json!({ "job": "courier", "title": "Курьер", "active": true, "pay": 170,
+            "point": { "name": "Пристань", "pos": [-132.5, 153.5, null], "radius": 10, "action": "job_deliver" } }));
+        let p = job_place().unwrap();
+        assert_eq!((p.kind.as_str(), p.sign.as_str()), ("courier", "Курьер: доставка по клавише — $170"));
+        assert_eq!(p.use_.as_ref().map(|u| (u.action, u.prompt.as_str())), Some(("job_deliver", "доставить заказ")));
+        let st = status_text(now);
+        assert!(st.contains("job_step=go\njob_key=E\n") || st.contains("job_step=go\njob_key=E\njob_dist_m="), "{st}");
+        assert!(st.contains("[rp_place]\nid=er\nkind=hospital\n") && st.contains("[rp_place]\nid=job\nkind=courier\n"), "{st}");
+        // F10's mark: a place there is, or `no_place`, answered at once.
+        assert_eq!(order("rp_mark", &f(&[("what", "place"), ("id", "er")]), "m1", now), Ok(()));
+        assert_eq!(crate::places::take_mark().map(|m| m.2), Some("Больница".to_string()));
+        assert_eq!(order("rp_mark", &f(&[("what", "place"), ("id", "nope")]), "m2", now), Err("no_place".into()));
+        assert!(status_text(now).contains("answer=m2:rp_mark:error:no_place\n"));
+        // The map shows the server's place beside the shift's point.
+        assert!(marks(now).iter().any(|m| m.0 == "ems" && m.2 == "Больница"));
         reset();
     }
 

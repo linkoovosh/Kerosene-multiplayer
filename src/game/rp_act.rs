@@ -50,17 +50,26 @@ const REVIVED_SHARE: f32 = 0.6;
 const BLIP_ADD_FOR_COORDS: u64 = 0x0969_2FFD_AAB2_62AC;
 const REMOVE_BLIP: u64 = 0xB855_5AB5_0D3C_3625;
 const DOES_BLIP_EXIST: u64 = 0xBF7F_4C4E_327D_05E8;
-/// A mark's style by its kind (`crate::rp::marks`): styles Kerosene saw drawing in game.
-fn mark_style(kind: &str) -> &'static str {
+/// A mark's style and icon by its kind (`crate::rp::marks`, `crate::places::map_kind`): styles and
+/// icons Kerosene saw drawing in game (`visuals.cpp`, `kBlipStyles`, `kBlipIcons`).
+fn mark_style(kind: &str) -> (&'static str, Option<&'static str>) {
     match kind {
-        "job" => "blip_style_objective",
-        "taxi" | "taxi_call" => "blip_style_activity",
-        "police" => "blip_style_cop_persistent",
-        "ems" => "blip_style_friendly",
-        "home" => "blip_style_safehouse",
-        _ => "blip_style_waypoint",
+        "job" => ("blip_style_objective", None),
+        "taxi" | "taxi_call" => ("blip_style_activity", Some("blip_taxi")),
+        "police" => ("blip_style_cop_persistent", None),
+        "jail" => ("blip_style_cop_persistent", Some("blip_lock")),
+        "ems" => ("blip_style_friendly", None),
+        "home" => ("blip_style_safehouse", None),
+        "rent" | "property" => ("blip_style_store", None),
+        "garage" => ("blip_style_personal_vehicle", Some("blip_car")),
+        "bank" => ("blip_style_store", Some("blip_cash")),
+        "shop" => ("blip_style_store", None),
+        "place" => ("blip_style_activity", None),
+        _ => ("blip_style_waypoint", None),
     }
 }
+/// A blip's icon in place of its style's own (Kerosene's `blips::setIcon`).
+const SET_BLIP_SPRITE: u64 = 0xF812_ADA3_8B08_B2CD;
 const MARKS_EVERY: Duration = Duration::from_millis(500);
 /// In handcuffs (`crate::rpcity`): the game's own cuffs flag, and no car, no weapon, no fight.
 const CUFF_PED: u64 = 0x6918_2E8B_867E_FC85;
@@ -124,9 +133,13 @@ impl RpAct {
         unsafe { self.unmark(hook) };
         for m in want {
             let [xy, z] = pack([m.1[0], m.1[1], 0.0]);
-            let style = u64::from(crate::model::joaat(mark_style(m.0)));
+            let (style, icon) = mark_style(m.0);
+            let style = u64::from(crate::model::joaat(style));
             let blip = unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) } as u32;
             let there = blip != 0 && unsafe { cell(hook, DOES_BLIP_EXIST, &[u64::from(blip)]) } & 0xFF != 0;
+            if there && let Some(icon) = icon {
+                unsafe { call(hook, SET_BLIP_SPRITE, &[u64::from(blip), u64::from(crate::model::joaat(icon)), 0]) };
+            }
             log_line(hook, &format!("rp: marked on the map: {} {} ({:.0} {:.0}): {}", m.0, m.2, m.1[0], m.1[1], if there { "shown" } else { "not shown" }));
             self.marks.push((m, if there { blip } else { 0 }));
         }

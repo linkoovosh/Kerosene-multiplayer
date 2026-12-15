@@ -30,6 +30,7 @@ mod progress_act;
 mod wallet;
 mod story_debug;
 mod rp_act;
+mod places_act;
 mod look_act;
 mod hook_keys;
 
@@ -2806,6 +2807,8 @@ unsafe fn replay_shots(hook: &Hook, shared: &Shared, puppets: &HashMap<String, P
 // ---- LinkoArts: players hurting each other (`crate::fight`) ---------------------------------
 
 static FIGHT: Mutex<Option<Fight>> = Mutex::new(None);
+/// LinkoArts: the RP places in the world (`places_act`).
+static PLACES: Mutex<Option<places_act::PlacesAct>> = Mutex::new(None);
 
 /// The copies made hurtable, the last hit on us (who, when), whether we were dead.
 #[derive(Default)]
@@ -6098,6 +6101,10 @@ unsafe fn tick(
     }
     if !shared.previewing() {
         unsafe { name_tags(hook, &peers, puppets) };
+        // LinkoArts: the RP places: rings, signs, the key to hold, the shift's waypoint.
+        if let Ok(mut places) = PLACES.lock() {
+            unsafe { places.get_or_insert_with(Default::default).tick(hook, ped, now) };
+        }
     }
     part_done(12, &mut part_at);
     if !shared.previewing() {

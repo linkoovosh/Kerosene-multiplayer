@@ -312,6 +312,41 @@ pub fn dispatch(payload: &Value, now: Instant) {
     crate::chat::local("warn", title, &said);
 }
 
+/// The id of the home rented, if one is.
+pub fn home_id() -> Option<String> {
+    state(|s| s.home.as_ref().map(|h| h.0.clone()))
+}
+
+/// The homes as places (`crate::places`): the one rented, then those to rent with their price.
+pub fn home_places() -> Vec<crate::places::Place> {
+    state(|s| {
+        let place = |id: &str, name: &str, at: [f32; 2], sign: String| crate::places::Place {
+            id: id.to_string(),
+            kind: "home".into(),
+            name: name.to_string(),
+            sign,
+            at,
+            z: None,
+            radius: 3.0,
+            kind_title: String::new(),
+            use_: None,
+        };
+        let mut out = Vec::new();
+        if let Some((id, name, Some(at), _)) = &s.home {
+            out.push(place(id, name, *at, "Ваше жильё".into()));
+        }
+        for (id, name, at, price) in &s.homes {
+            if let Some(at) = at
+                && !out.iter().any(|p| p.id == *id)
+            {
+                let sign = price.map_or("Аренда: Home › Жильё".to_string(), |p| format!("${p}/сутки — аренда: Home › Жильё"));
+                out.push(place(id, name, *at, sign));
+            }
+        }
+        out
+    })
+}
+
 /// What goes on the map now: (kind, place, name). Kinds: `taxi` (the pick-up, for its driver, until
 /// the ride begins), `police` / `ems` / `taxi_call` (a call of the last [`DISPATCH_SHOWN`]), `home`.
 pub fn marks(now: Instant) -> Vec<(&'static str, [f32; 2], String)> {

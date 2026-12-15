@@ -1524,6 +1524,11 @@ fn handle(
             crate::rpcity::homes(&message.payload);
             Ok(false)
         }
+        // LinkoArts: the RP server's places, the whole list again (`crate::places`).
+        "places" => {
+            crate::places::set_list(message.payload.get("list"));
+            Ok(false)
+        }
         "contacts" => {
             crate::rpcity::contacts(&message.payload);
             Ok(false)
