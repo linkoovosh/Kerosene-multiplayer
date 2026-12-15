@@ -10,6 +10,20 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.18: «Мои облики»
+
+- The account's saved looks (server-core's `looks`: 5, 15 with Mur+) go to `status.ini` for F10's Home:
+  `[account] looks_most`, `look_answer`, and a `[look]` section each (`id`, `name`, `lead`, `worn`).
+- F10's `command=look_use`, `look=<id>` puts one on for nothing: the server gives the look, and it is put on
+  through Modmee's look entry when LinkoArts' build of Modmee has it (`MODMEE_LOOK_API`: the same path as
+  Enter in «Сохранённые персонажи»), else the mod's own way, as at the sign-in. Refused at once when the
+  player is not in the world, knocked out, jailed or in a vehicle (`look_answer=<id>:error:<code>`).
+- A character saved on the server carries Modmee's text of the look worn, its name and the lead, when that
+  entry gives them within 5 s. The other players see the clothes, the body, the size and the face's bones
+  as before (the skin tone and hair colours are Modmee's own and stay on the player's screen).
+- `story_debug` (off by default, never on a server with accounts): script threads with their name hash,
+  `exit`, `save`, `savestatus`, `setmoneyraw`, for the research of a server without the story.
+
 ### linkoarts.17: a server only on its own saves
 
 - What a server with accounts puts on the player (its money, weapons, place, look, Jason or Lucia) reaches
