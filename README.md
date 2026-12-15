@@ -10,7 +10,69 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
-### linkoarts.29: civil jobs deeper: the work vehicle, the mechanic, orders, levels, taxi tariffs
+### linkoarts.29: the RP's branches together: police tools and departments, complaints, fire and rangers, EMS, crime, businesses, civil jobs, ranks, the city's life
+
+Nine RP branches of the mod, each made against its own server branch and contract (the notes'
+«РП-*-договор-15.12.md»), merged on .28 into one release, with what none of them did: the police
+departments' part (§8 of «РП-департаменты-договор-15.12.md»). F10's orders of all of them go to the
+server as they are (`rp_<op>` → `<op>`), in the order police, crime, businesses, civil jobs, then the
+panel's lists (`rppanel`: the elections' and the rest, complaints, EMS, departments); what the server
+shows comes as `rp_panel` parts, written without the mod knowing them.
+- **Police tools** (`src/police.rs`, `game/police_act.rs`): at the wheel of a service's car on duty
+  `siren_key` (G) turns the light bar (with the siren, lights only, off), `spot_key` (L) the searchlight
+  (aimed where the camera looks), `tablet_key` (B) opens the tablet (`[rp] open=police`); the lights are the
+  mod's own (`DRAW_LIGHT_WITH_RANGE`), on one's car and on others' copies (`Ride.lb`, `Ride.sl`; an older mod
+  does not see them). `kit` (the kit's weapons given), `radio` (a chat line), `/r`, `/d`; 19 orders
+  (`rp_plate_check` … `rp_bodycam`); `[rp] siren, spot, kit_items`.
+- **Departments** (`src/depts.rs`; the server's `departments.rs`): 11 orders (`rp_departments`,
+  `rp_department`, `rp_dept_fleet`, `rp_dept_car_take`, `rp_dept_car_return`, `rp_division_use`,
+  `rp_division_set`, `rp_dept_call_take`, `rp_dept_call_close`, `rp_dept_call_pass`, `rp_case_handover`);
+  the parts `zone` and `department` as any (`[rp] zone, dept, …`, `[rp_dept_member]`, `[rp_fleet_car]`,
+  `[rp_dept_call]`, …). The map: the officer's department's polygons (`welcome.rp.departments.list[].zones`)
+  dotted along their edge (36 small areas: the only area blip known is a circle); its circles are the part's
+  marks; `all` is not drawn. A department car (`ok vehicle_spawn` with `dept_car`) is made in
+  `dept_car.preset` (the livery; `null`: unmarked) and remembered; `fleet_car {car: null, despawn: true}`
+  (the shift over, the car given back, another department) puts the player out of it and deletes it (4 s at
+  most). E at `police_parking` / `police_dock` sends `dept_car_take` as any place's key.
+- **Complaints**: 9 orders (`rp_complaints` … `rp_complaint_court`); `complaints`, `complaint_stats` answered by
+  the list.
+- **Fire and rangers** (`src/fire.rs`, `game/fire_act.rs`): the server's fires (`fires {list}`) keep the game's
+  flames lit (`START_SCRIPT_FIRE`), put out as they shrink; the fire engine's driver pours water
+  (`fire_douse`), a fire the game lit itself is told (`fire_seen`); a place's `reach` (put out from its edge),
+  400 places; a service's car in its version (`ok vehicle_spawn`'s `preset` / `preset_n`), a boat on water up to
+  60 m away; services `fire`, `ranger`, a call's kind; `[rp] unit, unit_title, season`; orders `rp_unit_set`,
+  `rp_fleet_take`, `rp_call_take`, `rp_call_close`, `rp_fire_douse`, `rp_fire_seen`.
+- **EMS** (`src/rpems.rs`, `game/ems_act.rs`): hurts told (`hurt {cause, part, pct}`, hits within 250 ms one
+  message; `downed` with its cause); `injury` shown (a limp, a blurred view, a shaking aim with a broken arm);
+  `hospital_bed`, `ems_treating` (`[rp] ems_treating`); the EMS's orders (`rp_ems_*`).
+- **Crime** (`src/crime.rs`, `game/crime_act.rs`): the criminal world's orders; `crime_gear`'s weapons given
+  (one that left the list loses its ammo); `/mask`, `/frisk`, `/surrender`, `/gang`; the dealer's and the
+  stash's answer opens their page (`open=crime_market|crime_stash`).
+- **Businesses** (`src/rpbiz.rs`, `game/biz_act.rs`): places `business` open the page and ask for the card;
+  `[rp_biz*]`, `[rp_item]`, `[rp_supply]` and `[rp] business, biz_*, inventory_max, supply_mine`; 29 orders;
+  `item_effect` done in the game (health, armour, a repair, a weapon, ammunition); a robbery and its alarm; a
+  supply's haul as a shift. F10's order keeps its own `id`, `item`, `uid`, `text` after the order's `id`
+  (`control.rs`): a property's `id` goes as its name, a garage car's (`rp_vehicle_*`) and a fine's
+  (`rp_fine_pay`) as numbers. **Nitro bought at a workshop** (`item_effect {effect: nitro, vehicle}`) is on
+  the garage's car already out at once, its charges full (by `ok vehicle_spawn`'s `id`), or on the one asked
+  for and not made yet; before, only from the car's next `vehicle_spawn`.
+- **Ranks seen** (`src/rpranks.rs`, `game/ranks_act.rs`): «Сержант · VCPD · K9» over a member on duty in the
+  faction's colour with 1–5 bars, «… · борт 214» over the car they drive; a department car's livery
+  (`fleet_car`'s preset, `_APPLY_VEHICLE_PRESET_BY_HASH`) and parts on one's own and on the copies; a
+  detective of CIU and an unmarked car show nothing; `[rp] rank_line, rank_board`.
+- **The city's life**: 18 orders (news and ads, the bank's loans and savings, events, calls taken by a
+  service, the navigator); `ok`, `here` as booleans; ATMs look like banks, events like jobs.
+- **Civil jobs deeper**: below.
+- **The merge**: `rp_panel` keeps 96 parts (was 40); a service's call (`call`, `call_mine`, `crash`, `rescue`)
+  has one look on the map; `zone`, `police_parking`, `police_dock` the police's. `multiprobe --load`: the RP's
+  calls of a fiber's pass on a server's data, 60 a second, and `[rp]` four times a second, a line `probe:
+  load: …` every 5 s (the mod's share of the script thread without the game).
+- Checked: 330 unit tests (each branch's, on its contract's messages), the release build. In game: to check —
+  all of it (the light bar and the beam, the fires and the water, the injuries' look, the black market's
+  weapons, the businesses' signs and effects, the ranks over heads and cars, the department car's livery and
+  its taking away, the dotted zones).
+
+#### Civil jobs deeper: the work vehicle, the mechanic, orders, levels, taxi tariffs
 
 The contract «РП-работы-глубже-договор-15.12.md» (server-core rp-civil-jobs: 13 jobs), `src/jobs.rs` and
 `src/game/jobcar_act.rs`:
