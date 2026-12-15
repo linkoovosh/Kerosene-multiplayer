@@ -44,6 +44,13 @@ const JAIL_CONTROLS: [&str; 8] = [
 ];
 /// A medic's patient gets up with this much of their health.
 const REVIVED_SHARE: f32 = 0.6;
+/// A job's point on the map (server-core `jobs.rs`): the game's blip natives as Kerosene uses
+/// them (`engine_vicehook.cpp` `blips`): added at a place with a style seen drawing in game, taken
+/// away by a pointer to a cell holding the blip (as GTA V and RDR2 take it).
+const BLIP_ADD_FOR_COORDS: u64 = 0x0969_2FFD_AAB2_62AC;
+const REMOVE_BLIP: u64 = 0xB855_5AB5_0D3C_3625;
+const DOES_BLIP_EXIST: u64 = 0xBF7F_4C4E_327D_05E8;
+const JOB_BLIP_STYLE: &str = "blip_style_objective";
 
 #[derive(Default)]
 pub(super) struct RpAct {
@@ -58,6 +65,10 @@ pub(super) struct RpAct {
     jail_floor: Option<f32>,
     jail_moved: bool,
     controls: Vec<u64>,
+    /// The job's point marked on the map: which of the server's points (`crate::rp::job_point`), and
+    /// the blip.
+    job_rev: u64,
+    job_blip: u32,
 }
 
 /// Lays a ped down where it is: the passed-out scenario, with empty hands.
@@ -82,6 +93,32 @@ pub(super) unsafe fn get_up(hook: &Hook, ped: Entity) {
 }
 
 impl RpAct {
+    /// The job's point on the map: a new one marked, the old one taken away.
+    unsafe fn mark_job(&mut self, hook: &Hook) {
+        let (rev, point) = crate::rp::job_point();
+        if rev == self.job_rev {
+            return;
+        }
+        self.job_rev = rev;
+        unsafe { self.unmark_job(hook) };
+        let Some((at, name)) = point else { return };
+        let [xy, z] = pack([at[0], at[1], 0.0]);
+        let style = u64::from(crate::model::joaat(JOB_BLIP_STYLE));
+        let blip = unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) } as u32;
+        let there = blip != 0 && unsafe { cell(hook, DOES_BLIP_EXIST, &[u64::from(blip)]) } & 0xFF != 0;
+        log_line(hook, &format!("rp: the job's point marked on the map ({name}, {:.0} {:.0}): {}", at[0], at[1], if there { "shown" } else { "not shown" }));
+        self.job_blip = if there { blip } else { 0 };
+    }
+
+    unsafe fn unmark_job(&mut self, hook: &Hook) {
+        if self.job_blip == 0 {
+            return;
+        }
+        let held: [u64; 2] = [u64::from(self.job_blip), 0];
+        unsafe { call(hook, REMOVE_BLIP, &[held.as_ptr() as u64]) };
+        self.job_blip = 0;
+    }
+
     pub(super) unsafe fn tick(&mut self, hook: &Hook, perks: &mut perks_act::PerksAct, ped: Entity, now: Instant) {
         if !ped.valid() {
             return;
@@ -92,8 +129,10 @@ impl RpAct {
                 unsafe { self.stand(hook, ped, None) };
             }
             self.hospital = None;
+            unsafe { self.unmark_job(hook) };
             return;
         }
+        unsafe { self.mark_job(hook) };
         // The game's death: a knockout instead.
         if unsafe { dead_or_dying(hook, ped) } && self.raised_at.is_none_or(|at| now >= at + RAISE_EVERY) && crate::rp::fell(now) {
             self.raised_at = Some(now);

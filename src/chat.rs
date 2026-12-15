@@ -138,8 +138,14 @@ pub fn payload(ch: &str, text: &str) -> Result<Value, String> {
 }
 
 /// F10's `command=chat`: queued for the net thread. Refused at once when it is not one the
-/// server takes, or the chat is closed for this player.
+/// server takes, or the chat is closed for this player. On an RP server a line that begins with
+/// `/` is a command ([`command`]).
 pub fn send(ch: &str, text: &str) -> Result<(), String> {
+    if crate::rp::is_rp()
+        && let Some(rest) = text.trim().strip_prefix('/')
+    {
+        return command(rest);
+    }
     let payload = payload(ch, text)?;
     state(|s| {
         expire(s);
@@ -151,6 +157,71 @@ pub fn send(ch: &str, text: &str) -> Result<(), String> {
         }
         s.outbox.push_back(payload);
         Ok(())
+    })
+}
+
+/// What `/help` says.
+pub const HELP: &str = "/s — крикнуть, /w — шёпотом, /me — действие, /do — обстановка, /try — попытка, \
+/b — не в роли; /pass [имя] — показать паспорт, /pay <паспорт> <сумма> — перевод, /give <сумма> — наличные рядом";
+
+static CHAT_ORDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// LinkoArts: an RP server's chat command (the text after `/`): a channel's line, or an RP order
+/// (`crate::rp::order`, answered in the chat when refused).
+pub fn command(rest: &str) -> Result<(), String> {
+    let (word, arg) = rest.split_once(char::is_whitespace).map_or((rest, ""), |(w, a)| (w, a.trim()));
+    let ch = match word.to_lowercase().as_str() {
+        "s" | "shout" => "shout",
+        "w" | "whisper" => "whisper",
+        "say" => "say",
+        "me" => "me",
+        "do" => "do",
+        "try" => "try",
+        "b" | "ooc" => "ooc",
+        "help" | "?" => {
+            local("info", "Команды", HELP);
+            return Ok(());
+        }
+        "pass" => return rp_order("rp_show_passport", &[("name", arg)]),
+        "pay" => {
+            let mut it = arg.split_whitespace();
+            return match (it.next(), it.next()) {
+                (Some(passport), Some(amount)) => rp_order("rp_transfer", &[("to_passport", passport), ("amount", amount)]),
+                _ => said("usage", "/pay <паспорт> <сумма>"),
+            };
+        }
+        "give" => {
+            return match arg.split_whitespace().next() {
+                Some(amount) => rp_order("rp_give_cash", &[("amount", amount)]),
+                None => said("usage", "/give <сумма>"),
+            };
+        }
+        _ => return said("unknown_command", "Нет такой команды: /help — список."),
+    };
+    send(ch, arg)
+}
+
+/// A command refused at once: said in the chat, and the code for F10.
+fn said(code: &str, text: &str) -> Result<(), String> {
+    local("warn", "Команда", text);
+    Err(code.to_string())
+}
+
+fn rp_order(cmd: &str, fields: &[(&str, &str)]) -> Result<(), String> {
+    let id = format!("chat{}", CHAT_ORDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let fields: Vec<(String, String)> = fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    crate::rp::order(cmd, &fields, &id, std::time::Instant::now()).or_else(|code| {
+        let text = match code.as_str() {
+            "too_far" => "Рядом никого нет.",
+            "not_enough" => "Не хватает денег.",
+            "bad_amount" => "Сумма — целое число от 1.",
+            "no_passport" => "Номер паспорта не тот.",
+            "self" => "Себе нельзя.",
+            "busy" => "Подождите ответа на прошлую команду.",
+            "downed" => "Без сознания нельзя.",
+            _ => code.as_str(),
+        };
+        said(&code, text)
     })
 }
 

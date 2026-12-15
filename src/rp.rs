@@ -93,7 +93,10 @@ pub const NEAR: f32 = 10.0;
 /// An order the server has not answered in this long: `timeout`.
 const ANSWER_WAIT: Duration = Duration::from_secs(15);
 /// The orders the build may send.
-const ORDERS: [&str; 10] = [
+const ORDERS: [&str; 13] = [
+    "rp_job_start",
+    "rp_job_stop",
+    "rp_show_passport",
     "rp_char_create",
     "rp_give_cash",
     "rp_transfer",
@@ -158,7 +161,37 @@ struct State {
     jail: Option<Jail>,
     /// Other players lying down, by uid.
     peers_down: HashSet<String>,
+    /// A job's shift (server-core `jobs.rs`): what the server said last.
+    job: Option<JobNow>,
+    /// The last passport shown to this player, and since when.
+    passport: Option<(Value, Instant)>,
 }
+
+/// A shift under way: `job {job, title, active, point: {name, pos, radius}, pay, earned, deliveries,
+/// hour_left}`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct JobNow {
+    pub job: String,
+    pub title: String,
+    pub point: String,
+    pub at: [f32; 2],
+    pub radius: f32,
+    pub pay: i64,
+    pub earned: i64,
+    pub deliveries: i64,
+    pub hour_left: Option<i64>,
+}
+
+/// A number that grows with each change of the job's point, a reset too (the fiber's mark on the
+/// map follows it).
+static JOB_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn job_moved() {
+    JOB_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How long a passport shown stays in `[rp_passport]`.
+const PASSPORT_SHOWN: Duration = Duration::from_secs(30);
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -407,6 +440,29 @@ pub fn status_text(now: Instant) -> String {
                 line(&l.other),
                 line(&l.other_name)
             ));
+        }
+        if let Some(j) = &s.job {
+            t.push_str(&format!(
+                "[rp_job]\njob={}\ntitle={}\npoint={}\nx={:.1}\ny={:.1}\npay={}\nearned={}\ndeliveries={}\nhour_left={}\n",
+                line(&j.job),
+                line(&j.title),
+                line(&j.point),
+                j.at[0],
+                j.at[1],
+                j.pay,
+                j.earned,
+                j.deliveries,
+                j.hour_left.map_or(String::new(), |h| h.to_string())
+            ));
+        }
+        if s.passport.as_ref().is_some_and(|(_, at)| now >= *at + PASSPORT_SHOWN) {
+            s.passport = None;
+        }
+        if let Some((p, _)) = &s.passport {
+            t.push_str("[rp_passport]\n");
+            for k in ["from", "name", "first_name", "last_name", "passport", "born", "age", "sex"] {
+                t.push_str(&format!("{k}={}\n", text_of(p, k)));
+            }
         }
         for (uid, name, d) in &s.near {
             // `down`: lying knocked out (their state packets): Home's «Помочь лежащему».
@@ -717,6 +773,27 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
         }
         let me = s.me.clone();
         let (op, mut payload) = match cmd {
+            "rp_job_start" => {
+                if s.down_until.is_some() {
+                    return Err("downed".into());
+                }
+                let job = Some(get("job")).filter(|j| !j.is_empty()).unwrap_or_else(|| "courier".to_string());
+                ("job_start", serde_json::json!({ "job": job }))
+            }
+            "rp_job_stop" => ("job_stop", serde_json::json!({})),
+            "rp_show_passport" => {
+                // To `uid`, or the one named (`name`), or the nearest.
+                let (uid, name) = (get("uid"), get("name").to_lowercase());
+                let to = if !uid.is_empty() {
+                    s.near.iter().find(|(u, _, _)| *u == uid)
+                } else if !name.is_empty() {
+                    s.near.iter().find(|(_, n, _)| n.to_lowercase().contains(&name))
+                } else {
+                    s.near.first()
+                };
+                let Some((uid, _, _)) = to else { return Err("too_far".into()) };
+                ("show_passport", serde_json::json!({ "uid": uid }))
+            }
             "rp_char_create" => {
                 if me.is_some() {
                     return Err("has_char".into());
@@ -736,7 +813,9 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
                 ("character_create", serde_json::json!({ "first_name": first, "last_name": last, "born": born, "sex": sex }))
             }
             "rp_give_cash" => {
-                let (to, amount) = (get("to"), amount()?);
+                // `to`, else the nearest player (the chat's `/give <amount>`).
+                let to = Some(get("to")).filter(|t| !t.is_empty()).or_else(|| s.near.first().map(|n| n.0.clone())).unwrap_or_default();
+                let amount = amount()?;
                 if to.is_empty() || to.len() > 64 {
                     return Err("too_far".into());
                 }
@@ -873,6 +952,13 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
             Some(code) => format!("{rid}:{cmd}:error:{}", line(code)),
         };
         s.answer_text = text_of(payload, "message");
+        // An order typed in the chat (`/pass`, `/pay`, `/give`): its refusal said there.
+        if rid.starts_with("chat")
+            && let Some(code) = error
+        {
+            let why = if s.answer_text.is_empty() { code.to_string() } else { s.answer_text.clone() };
+            crate::chat::local("warn", "Команда", &why);
+        }
         if error.is_none() && cmd == "rp_medic" {
             s.medic_called = true;
         }
@@ -905,6 +991,63 @@ pub fn reviving(payload: Option<&Value>, now: Instant) {
 /// The session is over.
 pub fn reset() {
     state(|s| *s = State::default());
+    job_moved();
+}
+
+/// The server's `job`: a shift under way and its point, or none (`active: false`, with what the
+/// shift earned).
+pub fn job(payload: &Value) {
+    let active = payload.get("active").and_then(Value::as_bool) == Some(true);
+    let point = payload.get("point");
+    let now = active.then(|| {
+        let at = pos(point.and_then(|p| p.get("pos"))).map_or([0.0; 2], |p| [p[0], p[1]]);
+        let num = |k: &str| payload.get(k).and_then(Value::as_i64);
+        JobNow {
+            job: text_of(payload, "job"),
+            title: text_of(payload, "title"),
+            point: point.map_or(String::new(), |p| text_of(p, "name")),
+            at,
+            radius: point.and_then(|p| p.get("radius")).and_then(Value::as_f64).unwrap_or(10.0) as f32,
+            pay: num("pay").unwrap_or(0),
+            earned: num("earned").unwrap_or(0),
+            deliveries: num("deliveries").unwrap_or(0),
+            hour_left: num("hour_left"),
+        }
+    });
+    state(|s| {
+        if !s.rp {
+            return;
+        }
+        let moved = s.job.as_ref().map(|j| (j.at, j.point.clone())) != now.as_ref().map(|j| (j.at, j.point.clone()));
+        if moved {
+            job_moved();
+        }
+        s.job = now;
+    });
+}
+
+/// The fiber: the shift's point (on the map), with the number that changes when it does.
+pub fn job_point() -> (u64, Option<([f32; 2], String)>) {
+    state(|s| (JOB_REV.load(std::sync::atomic::Ordering::Relaxed), s.job.as_ref().map(|j| (j.at, j.point.clone()))))
+}
+
+/// `passport {from, name, first_name, last_name, passport, born, age, sex}`: another player showed
+/// theirs; said in the chat and kept for the build's window.
+pub fn passport(payload: &Value, now: Instant) {
+    let shown = state(|s| {
+        if !s.rp {
+            return false;
+        }
+        s.passport = Some((payload.clone(), now));
+        true
+    });
+    if shown {
+        let name = Some(text_of(payload, "name")).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("{} {}", text_of(payload, "first_name"), text_of(payload, "last_name")));
+        let age = payload.get("age").and_then(Value::as_i64).map_or(String::new(), |a| format!(", {a} лет"));
+        let born = if text_of(payload, "sex") == "f" { "родилась" } else { "родился" };
+        let text = format!("{name}{age}, {born} {}, паспорт № {}", text_of(payload, "born"), text_of(payload, "passport"));
+        crate::chat::local("info", "Паспорт", &text);
+    }
 }
 
 #[cfg(test)]
@@ -983,6 +1126,86 @@ mod tests {
 
     fn f(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn a_shift_its_point_a_passport_shown_and_the_chats_commands() {
+        let _perks = crate::perks::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _chat = crate::chat::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let drain = || std::iter::from_fn(|| take_outgoing_at(now)).filter(|(op, _)| *op != "money_log").collect::<Vec<_>>();
+        reset();
+        crate::chat::clear();
+        welcome(Some(&json!({ "mode": "rp" })));
+        character(&json!({ "first_name": "Иван", "last_name": "Петров", "passport": "123456", "cash": 1000, "bank": 5000 }));
+        let _ = drain();
+
+        // A shift: its point on the map and in [rp_job]; a new point moves the mark; the end clears it.
+        let (rev0, none) = job_point();
+        assert!(none.is_none());
+        assert_eq!(order("rp_job_start", &[], "j1", now), Ok(()));
+        assert_eq!(drain(), vec![("job_start", json!({ "job": "courier", "rid": "j1" }))]);
+        job(&json!({ "job": "courier", "title": "Курьер", "active": true,
+            "point": { "name": "Пристань Вайс-Сити", "pos": [-132.5, 153.5, null], "radius": 10.0 },
+            "pay": 170, "earned": 0, "deliveries": 0, "hour_left": 5000 }));
+        let (rev1, point) = job_point();
+        assert!(rev1 > rev0);
+        assert_eq!(point, Some(([-132.5, 153.5], "Пристань Вайс-Сити".to_string())));
+        let st = status_text(now);
+        assert!(st.contains("[rp_job]\njob=courier\ntitle=Курьер\npoint=Пристань Вайс-Сити\nx=-132.5\ny=153.5\npay=170\nearned=0\ndeliveries=0\nhour_left=5000\n"), "{st}");
+        job(&json!({ "job": "courier", "active": true, "point": { "name": "Пристань Вайс-Сити", "pos": [-132.5, 153.5, null] }, "pay": 170, "earned": 170, "deliveries": 1 }));
+        assert_eq!(job_point().0, rev1, "the same point: the mark stays");
+        job(&json!({ "job": "courier", "active": true, "point": { "name": "Колесо обозрения", "pos": [23.7, 128.0, null] }, "pay": 90, "earned": 170, "deliveries": 1 }));
+        assert!(job_point().0 > rev1, "the next point");
+        assert_eq!(order("rp_job_stop", &[], "j2", now), Ok(()));
+        assert_eq!(drain(), vec![("job_stop", json!({ "rid": "j2" }))]);
+        job(&json!({ "active": false, "earned": 260, "deliveries": 2 }));
+        assert_eq!(job_point().1, None);
+        assert!(!status_text(now).contains("[rp_job]"));
+
+        // The passport: to the nearest, to one by name, to none near.
+        assert_eq!(order("rp_show_passport", &[], "p0", now), Err("too_far".into()));
+        set_near(vec![("u2".into(), "Анна".into(), 2.0), ("u3".into(), "Борис".into(), 5.0)]);
+        assert_eq!(order("rp_show_passport", &[], "p1", now), Ok(()));
+        assert_eq!(drain(), vec![("show_passport", json!({ "uid": "u2", "rid": "p1" }))]);
+        assert!(answered(&json!({ "op": "show_passport", "rid": "p1" }), None));
+        assert_eq!(order("rp_show_passport", &f(&[("name", "бор")]), "p2", now), Ok(()));
+        assert_eq!(drain(), vec![("show_passport", json!({ "uid": "u3", "rid": "p2" }))]);
+        assert!(answered(&json!({ "op": "show_passport", "rid": "p2" }), None));
+        // One shown to this player.
+        passport(&json!({ "from": "u2", "name": "Анна Смирнова", "passport": "654321", "born": "1995-03-02", "age": 31, "sex": "f" }), now);
+        let st = status_text(now);
+        assert!(st.contains("[rp_passport]\nfrom=u2\nname=Анна Смирнова\n") && st.contains("passport=654321\nborn=1995-03-02\nage=31\nsex=f\n"), "{st}");
+        assert!(crate::chat::status_text(true).contains("Анна Смирнова, 31 лет, родилась 1995-03-02, паспорт № 654321"));
+        assert!(!status_text(now + PASSPORT_SHOWN).contains("[rp_passport]"), "shown for a while");
+
+        // The chat's commands.
+        assert_eq!(crate::chat::send("near", "/s Стой!"), Ok(()));
+        assert_eq!(crate::chat::send("near", "/b это не в роли"), Ok(()));
+        assert_eq!(crate::chat::outgoing(), vec![json!({ "ch": "shout", "text": "Стой!" }), json!({ "ch": "ooc", "text": "это не в роли" })]);
+        assert_eq!(crate::chat::send("near", "/pay 777888 250"), Ok(()));
+        assert_eq!(crate::chat::send("near", "/give 100"), Ok(()));
+        let sent = drain();
+        assert_eq!(sent[0].0, "transfer");
+        assert_eq!((sent[0].1["to_passport"].clone(), sent[0].1["amount"].clone()), (json!("777888"), json!(250)));
+        assert_eq!((sent[1].0, sent[1].1["to"].clone(), sent[1].1["amount"].clone()), ("give_cash", json!("u2"), json!(100)), "to the nearest");
+        assert_eq!(crate::chat::send("near", "/pay 777888"), Err("usage".into()));
+        assert_eq!(crate::chat::send("near", "/give 5"), Err("busy".into()), "one at a time");
+        assert!(answered(&json!({ "op": "give_cash", "rid": sent[1].1["rid"].clone() }), None));
+        assert_eq!(crate::chat::send("near", "/give 99999"), Err("not_enough".into()));
+        assert_eq!(crate::chat::send("near", "/fly"), Err("unknown_command".into()));
+        assert_eq!(crate::chat::send("near", "/help"), Ok(()));
+        // The server refused a command typed in the chat: said there.
+        let rid = sent[0].1["rid"].as_str().unwrap().to_string();
+        assert!(answered(&json!({ "op": "transfer", "rid": rid, "message": "Нет такого паспорта." }), Some("no_passport")));
+        let chat = crate::chat::status_text(true);
+        assert!(chat.contains("Нет такого паспорта.") && chat.contains("/pay <паспорт> <сумма>") && chat.contains("Не хватает денег."), "{chat}");
+        // Off an RP server a `/` is only text.
+        reset();
+        crate::chat::clear();
+        assert_eq!(crate::chat::send("near", "/me машет"), Ok(()));
+        assert_eq!(crate::chat::outgoing(), vec![json!({ "ch": "near", "text": "/me машет" })]);
     }
 
     #[test]

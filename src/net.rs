@@ -1483,6 +1483,16 @@ fn handle(
             crate::rp::money_log(&message.payload);
             Ok(false)
         }
+        // LinkoArts: an RP job's shift and its point (`crate::rp`; the fiber marks it on the map).
+        "job" => {
+            crate::rp::job(&message.payload);
+            Ok(false)
+        }
+        // LinkoArts: a passport another RP player showed (`crate::rp`).
+        "passport" => {
+            crate::rp::passport(&message.payload, Instant::now());
+            Ok(false)
+        }
         // LinkoArts: the account's saved looks (`crate::lookbook`).
         "looks" => {
             crate::lookbook::listed(&message.payload);
