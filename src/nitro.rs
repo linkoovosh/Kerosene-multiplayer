@@ -573,6 +573,23 @@ mod tests {
     }
 
     #[test]
+    fn the_servers_own_answers_as_the_bot_got_them() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t0 = fresh(Mode::Rp);
+        // The merged server's (rp-merge-all 06be57e) words, from the bot's run of 15.12.
+        let effect: Value = serde_json::from_str(r#"{"amount":2,"effect":"nitro","item":"nitro2","nitro":{"boost":1.149999976158142,"charges":3,"level":2,"recharge_s":60},"vehicle":1}"#).unwrap();
+        let spawn: Value = serde_json::from_str(r#"{"id":1,"model":"nightblade2","op":"vehicle_spawn","nitro":{"boost":1.2999999523162842,"charges":4,"level":3,"recharge_s":45}}"#).unwrap();
+        let two = Spec::parse(effect.get("nitro")).unwrap();
+        assert_eq!((two.level, two.capacity(), two.recharge_s), (2, 6.0, 60));
+        spawned(&spawn);
+        attach(11);
+        assert_eq!(status_keys()[2].1, "3");
+        fitted("1", two);
+        assert_eq!(status_keys()[2].1, "2", "the workshop's on the car out");
+        assert!(tick(hold(11, true), t0 + Duration::from_millis(50)).burning.is_some());
+    }
+
+    #[test]
     fn off_is_off() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let t0 = fresh(Mode::Off);
