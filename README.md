@@ -70,7 +70,11 @@ shows comes as `rp_panel` parts, written without the mod knowing them.
   has one look on the map; `zone`, `police_parking`, `police_dock` the police's. `multiprobe --load`: the RP's
   calls of a fiber's pass on a server's data, 60 a second, and `[rp]` four times a second, a line `probe:
   load: …` every 5 s (the mod's share of the script thread without the game).
-- Checked: 330 unit tests (each branch's, on its contract's messages), the release build. In game: to check —
+- Checked: 331 unit tests (each branch's, on its contract's messages), the release build; every one of the mod's 173
+  RP orders is an op of the merged server (LinkoArts-Server `claude/rp-merge-all-32d6cf` 06be57e). Three bots
+  with `--load` on that server (310 places, 260 marks, `[rp]` 88 KB): the RP's share of a pass 0.04–0.05 ms, the
+  longest 0.5–1.2 ms; `[rp]` 0.6–0.7 ms (once, all three bots at once, a pass of 27 ms and `[rp]` of 53 ms: the
+  machine busy; the fiber waits on the RP's lock while `[rp]` is written). In game: to check —
   all of it (the light bar and the beam, the fires and the water, the injuries' look, the black market's
   weapons, the businesses' signs and effects, the ranks over heads and cars, the department car's livery and
   its taking away, the dotted zones).
