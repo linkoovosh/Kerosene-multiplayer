@@ -19,9 +19,10 @@
 use serde_json::{Value, json};
 use std::sync::Mutex;
 
-/// How far a place's sign is seen, metres; nearer than [`SIGN_FULL`] it is drawn whole.
-pub const SIGN_RANGE: f32 = 45.0;
-pub const SIGN_FULL: f32 = 30.0;
+/// How far a place's sign is seen, metres; nearer than [`SIGN_FULL`] it is drawn whole (150 m:
+/// the owner's test, 16.12, wanted them seen from 60-150 m).
+pub const SIGN_RANGE: f32 = 150.0;
+pub const SIGN_FULL: f32 = 100.0;
 /// The most places kept from the server.
 /// (The merged server's welcome has 404, 15.12, and one player's list adds the criminal world's
 /// own, a raid's door, the fires and the calls' places: room for twice that; more is dropped and
@@ -222,7 +223,26 @@ pub fn all() -> Vec<Place> {
     let job = crate::rp::job_place();
     let homes = crate::rpcity::home_places();
     let server = state(|s| s.server.clone());
-    joined(server, job, homes)
+    let mut out = joined(server, job, homes);
+    for p in &mut out {
+        mine(p);
+    }
+    out
+}
+
+/// LinkoArts .30 (the owner's test, 16.12: «Дом: $220 000 — зажмите E», then «Это уже ваше»): a
+/// property for sale that is this player's own (`crate::rppanel::owned`) offers the owner's page
+/// instead: E opens «Недвижимость» at it (`open=property`, `open_id`).
+fn mine(p: &mut Place) {
+    let Some(u) = p.use_.as_mut().filter(|u| u.action == "property_buy") else { return };
+    if !crate::rppanel::owned(&p.id) {
+        return;
+    }
+    u.action = "property";
+    u.menu = true;
+    u.args = json!({});
+    u.prompt = "ваш дом: налог, продажа, гараж".into();
+    p.sign = "Ваше".into();
 }
 
 fn joined(server: Vec<Place>, job: Option<Place>, homes: Vec<Place>) -> Vec<Place> {
@@ -442,6 +462,35 @@ pub fn take_used() -> Option<(&'static str, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ones_own_property_offers_the_owners_page() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::rppanel::reset();
+        let house = || Place {
+            id: "house_d".into(),
+            kind: "property".into(),
+            name: "Дом на Пич-Палм, 2".into(),
+            sign: "$220 000".into(),
+            at: [0.0, 0.0],
+            z: None,
+            radius: 3.0,
+            kind_title: String::new(),
+            use_: use_of(&json!({ "action": "property_buy", "prompt": "купить" }), ""),
+            reach: None,
+        };
+        let mut p = house();
+        mine(&mut p);
+        assert_eq!(p, house(), "not one's own: for sale as it was");
+        crate::rppanel::properties(&json!({ "list": [], "mine": [{ "id": "house_d", "name": "Дом", "kind": "house" }] }));
+        mine(&mut p);
+        let u = p.use_.as_ref().unwrap();
+        assert_eq!((u.action, u.menu, p.sign.as_str()), ("property", true, "Ваше"));
+        used(u, &p.id);
+        assert!(rp_keys().starts_with("open=property\n") && rp_keys().contains("open_id=house_d\n"));
+        crate::rppanel::reset();
+        reset();
+    }
 
     #[test]
     fn a_servers_places_are_read_and_their_keys_known() {

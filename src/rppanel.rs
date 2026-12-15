@@ -268,6 +268,11 @@ pub fn key(name: &str) -> Option<String> {
     state(|s| s.parts.iter().rev().find_map(|(_, p)| p.keys.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())))
 }
 
+/// Whether the property `id` is this player's (`properties`' `mine`, `[rp_owned]`).
+pub fn owned(id: &str) -> bool {
+    state(|s| s.parts.iter().flat_map(|(_, p)| &p.sections).any(|(name, kv, _)| name == "rp_owned" && kv.iter().any(|(k, v)| k == "id" && v == id)))
+}
+
 pub fn marks() -> Vec<Mark> {
     state(|s| s.parts.iter().flat_map(|(_, p)| p.marks.clone()).collect())
 }

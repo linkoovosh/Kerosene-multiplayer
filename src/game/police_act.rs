@@ -191,9 +191,9 @@ unsafe fn aim(hook: &Hook, car: Entity) -> Option<[f32; 3]> {
     if at == [0.0; 3] || !at.iter().chain(&rot).all(|v| v.is_finite()) {
         return None;
     }
-    // Rotations in radians on 1.0.2.1 (as `places_act` reads them).
-    let (pitch, yaw) = (rot[0], rot[2]);
-    let ahead = [-yaw.sin() * pitch.cos(), yaw.cos() * pitch.cos(), pitch.sin()];
+    // The way the camera looks: the reading of its rotation with the car ahead (`places_act`'s:
+    // radians or degrees, 16.12).
+    let (ahead, _) = super::places_act::ahead_toward(rot, at, unsafe { coords(hook, car) });
     let far = [at[0] + ahead[0] * SPOT_FAR, at[1] + ahead[1] * SPOT_FAR, at[2] + ahead[2] * SPOT_FAR];
     let hit = unsafe { probe(hook, at, far, car) }.unwrap_or(far);
     // A little off the wall, so that the light is not in it.

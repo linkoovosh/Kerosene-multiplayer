@@ -124,6 +124,8 @@ const CHARGE_WAIT: Duration = Duration::from_secs(10);
 #[derive(Default)]
 struct State {
     rp: bool,
+    /// LinkoArts .30: refusals to show as the game's notification (the fiber takes them).
+    said: std::collections::VecDeque<String>,
     /// The character (`None`: none chosen yet) and whether the account has none at all.
     me: Option<Char>,
     need_char: bool,
@@ -1285,11 +1287,16 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
         crate::fire::answered(payload, error);
         return true;
     }
-    // A place's key (`crate::places`): not waited for; a refusal is said in the chat.
+    // A place's key (`crate::places`): not waited for; a refusal is said (Home's notice and the
+    // game's own, [`take_said`]). A property bought, sold or found to be one's own already: the
+    // list asked again, so its place offers the owner's page.
     if rid.starts_with("chat-place-") {
         if let Some(code) = error {
             let text = text_of(payload, "message");
-            crate::chat::local("warn", "Место", if text.is_empty() { code } else { &text });
+            refused("Место", code, &text);
+        }
+        if matches!(op.as_str(), "property_buy" | "property_sell") && (error.is_none() || error == Some("owned")) {
+            state(|s| s.outbox.push_back(("properties", serde_json::json!({}))));
         }
         return true;
     }
@@ -1311,12 +1318,11 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
         s.answer_text = text_of(payload, "message");
         crate::rpcity::answered(&cmd, error.is_none());
         crate::rpbiz::answered(&cmd, payload, error.is_none());
-        // An order typed in the chat (`/pass`, `/pay`, `/give`): its refusal said there.
-        if rid.starts_with("chat")
-            && let Some(code) = error
-        {
-            let why = if s.answer_text.is_empty() { code.to_string() } else { s.answer_text.clone() };
-            crate::chat::local("warn", "Команда", &why);
+        // Any order's refusal is said: Home's notice and the game's own (the owner's test, 16.12:
+        // «the server refused duty: no_license», and the menu waited for ever); `answer=` too.
+        if let Some(code) = error {
+            let title = if rid.starts_with("chat") { "Команда" } else { "Отказ" };
+            said_refusal(s, title, code, &s.answer_text.clone());
         }
         if error.is_none() && cmd == "rp_medic" {
             s.medic_called = true;
@@ -1328,6 +1334,25 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
         }
         true
     })
+}
+
+/// A refusal said: Home's notice (`crate::chat::local`) and the game's own (the fiber takes it,
+/// [`take_said`]): the server's text, else its code.
+fn refused(title: &str, code: &str, text: &str) {
+    state(|s| said_refusal(s, title, code, text));
+}
+
+fn said_refusal(s: &mut State, title: &str, code: &str, text: &str) {
+    let why = if text.trim().is_empty() { code.to_string() } else { text.trim().to_string() };
+    crate::chat::local("warn", title, &why);
+    if s.said.len() < 8 {
+        s.said.push_back(format!("{title}: {why}"));
+    }
+}
+
+/// The fiber: the next refusal to show as the game's notification.
+pub fn take_said() -> Option<String> {
+    state(|s| s.said.pop_front())
 }
 
 /// `reviving {uid, by, by_name, name, seconds}`: a revive under way (this player raising `uid`, or
@@ -2117,6 +2142,29 @@ mod tests {
         assert!(status_text(now).contains("answer=r1:rp_job_rate:ok\n"));
         assert!(answered(&json!({ "op": "job_take", "rid": "t1" }), Some("no_contract")));
         assert!(status_text(now).contains("answer=t1:rp_job_take:error:no_contract\n"));
+        reset();
+    }
+
+    #[test]
+    fn a_refusal_is_said_on_the_screen_and_a_property_owned_asks_the_list_again() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let now = Instant::now();
+        welcome(Some(&json!({ "mode": "rp" })));
+        while take_said().is_some() {}
+        // A place's key refused (the owner's test, 16.12: duty without the licence).
+        assert!(answered(&json!({ "op": "duty", "rid": "chat-place-3", "message": "Нужна лицензия полицейского." }), Some("no_license")));
+        assert_eq!(take_said().as_deref(), Some("Место: Нужна лицензия полицейского."));
+        // A property already one's own: its list asked again.
+        while take_outgoing_at(now).is_some() {}
+        assert!(answered(&json!({ "op": "property_buy", "rid": "chat-place-4" }), Some("owned")));
+        assert_eq!(take_said().as_deref(), Some("Место: owned"));
+        assert_eq!(take_outgoing_at(now).map(|o| o.0), Some("properties"));
+        // An F10 order refused: said too, and in `answer=`.
+        assert_eq!(order("rp_job_take", &[("kind".into(), "bus".into())], "t2", now), Ok(()));
+        assert!(answered(&json!({ "op": "job_take", "rid": "t2", "message": "Сначала права." }), Some("no_license")));
+        assert_eq!(take_said().as_deref(), Some("Отказ: Сначала права."));
+        assert!(status_text(now).contains("answer=t2:rp_job_take:error:no_license\n"));
         reset();
     }
 }

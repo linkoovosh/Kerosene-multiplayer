@@ -22,6 +22,17 @@
 //! A place's point is put on the ground near the player's level ([`PlacesAct::height`]), the key
 //! works within [`ACT_RADIUS`] of it, and its sign is [`SIGN_HEIGHT`] over it.
 //!
+//! LinkoArts .30 (the owner's test of the merged RP, 16.12: «метки не там где надо и в мире не
+//! отображается»): no sign was seen at all. The camera's rotation was read as radians, the game's
+//! headings are degrees: the way the camera looks is now the reading that has the player ahead of
+//! it ([`View::read`]). Signs are seen from [`SIGN_RANGE`] (150 m), growing nearer, with a column of
+//! the place's colour down to the point on the ground; a wall within 2 m of the sign does not hide
+//! it. A sign near that stays unseen says why in the log once. The point on the ground: the
+//! server's height when it gives one, else the lowest ground found under the place (a glass roof
+//! is not the street, [`lowest_ground`]). In the ring of a place on foot, E is the place's: the
+//! game's «enter a vehicle» is held off there. The prompt is at the bottom of the screen, under
+//! Home's notices.
+//!
 //! LinkoArts (rp-civil-jobs): a job's point done on foot (`point.foot`) asks the driver out of the
 //! car before its key works; while its key is held the job's scenario plays (`point.anim`,
 //! `crate::jobs::scenario_of`: the game's own in-place scenarios, as the knockout's lying down),
@@ -51,8 +62,20 @@ const SAME_SPOT: f32 = 2.0;
 /// Nearer than this the ground is asked for at the player's own level (and asked again once).
 const GROUND_NEAR: f32 = 60.0;
 /// How often each sign's line of sight is probed, and at most how many probes a pass.
-const SIGHT_EVERY: Duration = Duration::from_millis(200);
-const SIGHTS_A_PASS: usize = 2;
+const SIGHT_EVERY: Duration = Duration::from_millis(250);
+const SIGHTS_A_PASS: usize = 4;
+/// Something this near the sign (its own house's wall, an awning) does not hide it.
+const SIGHT_SLACK: f32 = 2.0;
+/// The column down to the point: drawn this near, a dot every this many metres.
+const COLUMN_RANGE: f32 = 70.0;
+const COLUMN_STEP: f32 = 0.45;
+/// A sign this near that stays unseen this long says why in the log, once a place.
+const UNSEEN_NEAR: f32 = 20.0;
+const UNSEEN_AFTER: Duration = Duration::from_secs(3);
+/// The game's «enter a vehicle» controls, held off in the ring of a place on foot (E is the
+/// place's there; RAGE's names, as `rp_act`'s jail and cuffs).
+const DISABLE_CONTROL_ACTION: u64 = 0xF863_0943_0166_4992;
+const ENTER_CONTROLS: [&str; 2] = ["INPUT_ENTER", "INPUT_VEH_ENTER"];
 /// How fast a sign fades in and out (its whole opacity a second times this).
 const FADE_RATE: f32 = 6.0;
 /// The screen's border no point is drawn in (the projection presses points off it there).
@@ -87,6 +110,9 @@ pub(super) struct PlacesAct {
     arrived: Option<[f32; 2]>,
     /// LinkoArts: the job's scenario this player plays while holding a key, if one was started.
     playing: Option<u32>,
+    /// LinkoArts .30: how the camera's rotation reads (told once), the controls held off.
+    units_told: Option<bool>,
+    enter_controls: Vec<u64>,
 }
 
 /// LinkoArts: a sign's state between passes.
@@ -95,6 +121,9 @@ struct Sight {
     alpha: f32,
     clear: bool,
     next: Option<Instant>,
+    /// Since when it is near and not drawn, and whether that was said.
+    unseen: Option<Instant>,
+    told: bool,
 }
 
 /// LinkoArts: the rendered camera this pass: where it is and the way it looks.
@@ -105,8 +134,9 @@ struct View {
 }
 
 impl View {
-    /// The rendered camera (rotations in radians on 1.0.2.1: VISE's notes, Kerosene's check).
-    unsafe fn read(hook: &Hook) -> Option<View> {
+    /// The rendered camera, looking the way that has `me` (the player) ahead of it
+    /// ([`ahead_toward`]: the rotation's units are not taken on trust); whether it read as degrees.
+    unsafe fn read(hook: &Hook, me: [f32; 3]) -> Option<(View, bool)> {
         let at = unsafe { call(hook, GET_FINAL_RENDERED_CAM_COORD, &[]) };
         let rot = unsafe { call(hook, GET_FINAL_RENDERED_CAM_ROT, &[2]) };
         if at.is_null() || rot.is_null() {
@@ -117,7 +147,8 @@ impl View {
         if at == [0.0; 3] || !at.iter().chain(&rot).all(|v| v.is_finite()) {
             return None;
         }
-        Some(View { at, ahead: ahead_of(rot) })
+        let (ahead, degrees) = ahead_toward(rot, at, me);
+        Some((View { at, ahead }, degrees))
     }
 
     /// How far ahead of the camera `w` is, along the way it looks.
@@ -141,6 +172,38 @@ fn ahead_of(rot: [f32; 3]) -> [f32; 3] {
     [-yaw.sin() * pitch.cos(), yaw.cos() * pitch.cos(), pitch.sin()]
 }
 
+/// The way the camera looks, of the two readings of its rotation (radians, degrees): the one with
+/// the player ahead when the camera is behind them (third person); near them (first person) the
+/// one the numbers fit (degrees when beyond a radian's range). And whether it was degrees.
+pub(super) fn ahead_toward(rot: [f32; 3], cam: [f32; 3], me: [f32; 3]) -> ([f32; 3], bool) {
+    let rad = ahead_of(rot);
+    let deg = ahead_of(rot.map(f32::to_radians));
+    let to = [me[0] - cam[0], me[1] - cam[1], me[2] + 0.6 - cam[2]];
+    let len = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt();
+    let degrees = if len > 1.5 {
+        let dot = |a: [f32; 3]| (a[0] * to[0] + a[1] * to[1] + a[2] * to[2]) / len;
+        dot(deg) > dot(rad)
+    } else {
+        rot[0].abs() > 1.6 || rot[2].abs() > 3.2
+    };
+    (if degrees { deg } else { rad }, degrees)
+}
+
+/// Of the grounds found, the one to stand on: near the player, the one closest to their height (a
+/// civil job's work vehicle, `jobcar_act`).
+pub(super) fn pick_ground(found: &[f32], near_z: Option<f32>) -> Option<f32> {
+    match near_z {
+        Some(z) => found.iter().copied().min_by(|a, b| (a - z).abs().total_cmp(&(b - z).abs())),
+        None => found.first().copied(),
+    }
+}
+
+/// Of the grounds found under a place, the lowest (a glass roof, an awning, a balcony are over the
+/// street: the owner's test, 16.12), not under the sea's floor nor far below the player near.
+pub(super) fn lowest_ground(found: &[f32], near_z: Option<f32>) -> Option<f32> {
+    found.iter().copied().filter(|z| *z > -20.0 && near_z.is_none_or(|me| *z > me - 12.0)).min_by(f32::total_cmp)
+}
+
 /// Whether a point of the screen is inside its border.
 fn on_screen(x: f32, y: f32) -> bool {
     (EDGE..=1.0 - EDGE).contains(&x) && (EDGE..=1.0 - EDGE).contains(&y)
@@ -150,14 +213,6 @@ fn on_screen(x: f32, y: f32) -> bool {
 fn faded(alpha: f32, target: f32, dt: f32) -> f32 {
     let step = (FADE_RATE * dt).min(1.0);
     if (target - alpha).abs() <= step { target } else if target > alpha { alpha + step } else { alpha - step }
-}
-
-/// Of the grounds found, the one to stand on: near the player, the one closest to their height.
-pub(super) fn pick_ground(found: &[f32], near_z: Option<f32>) -> Option<f32> {
-    match near_z {
-        Some(z) => found.iter().copied().min_by(|a, b| (a - z).abs().total_cmp(&(b - z).abs())),
-        None => found.first().copied(),
-    }
 }
 
 /// How near a place's key works: the server's `reach` when it gives one (a fire: from its edge),
@@ -192,7 +247,7 @@ fn tint(kind: &str) -> u32 {
 /// The sign's size and opacity `d` metres away: whole up to [`SIGN_FULL`], fading out to
 /// [`SIGN_RANGE`], smaller the farther.
 fn sign_look(d: f32) -> (f32, u32) {
-    let size = (0.024 - d * 0.00012).clamp(0.0135, 0.024);
+    let size = (0.027 - d * 0.0001).clamp(0.012, 0.027);
     let fade = if d <= SIGN_FULL { 1.0 } else { ((SIGN_RANGE - d) / (SIGN_RANGE - SIGN_FULL)).clamp(0.0, 1.0) };
     (size, (fade * 255.0) as u32)
 }
@@ -236,10 +291,14 @@ impl PlacesAct {
         *self = PlacesAct::default();
     }
 
-    /// The place's point on the ground: under the server's height, and near the player at their
-    /// own level (a house's point given at its roof was out of reach, 15.12); found once far and
-    /// once near. Until found: the server's height.
+    /// The place's point on the ground: the server's height when it gives one (believed: the
+    /// owner's test, 16.12); else the lowest ground found under the place (from the sky down,
+    /// surface under surface, and from over the player's head near), found once far and once
+    /// near.
     unsafe fn height(&mut self, hook: &Hook, p: &Place, me: [f32; 3], now: Instant) -> Option<f32> {
+        if let Some(z) = p.z {
+            return Some(z);
+        }
         let near = flat2(p.at, me) <= GROUND_NEAR;
         if let Some(&(z, asked_near)) = self.ground.get(&p.id)
             && (asked_near || !near)
@@ -250,23 +309,24 @@ impl PlacesAct {
             return self.ground.get(&p.id).map(|g| g.0).or(p.z);
         }
         self.asked.insert(p.id.clone(), now);
-        let mut from = Vec::with_capacity(2);
-        if let Some(z) = p.z {
-            from.push(z + 1.0);
+        let at = [p.at[0], p.at[1], 0.0];
+        let mut found = Vec::with_capacity(6);
+        // From the sky down, each surface found and the next under it (a roof, then the street).
+        let mut from = SKY;
+        for _ in 0..4 {
+            let Some(z) = (unsafe { ground_from(hook, at, from) }) else { break };
+            found.push(z);
+            from = z - 0.5;
         }
-        if near {
-            from.push(me[2] + 3.0);
+        if near && let Some(z) = unsafe { ground_from(hook, at, me[2] + 3.0) } {
+            found.push(z);
         }
-        if from.is_empty() {
-            from.push(SKY);
-        }
-        let found: Vec<f32> = from.iter().filter_map(|&h| unsafe { ground_from(hook, [p.at[0], p.at[1], 0.0], h) }).collect();
-        let Some(z) = pick_ground(&found, near.then_some(me[2])) else {
-            return self.ground.get(&p.id).map(|g| g.0).or(p.z);
+        let Some(z) = lowest_ground(&found, near.then_some(me[2])) else {
+            return self.ground.get(&p.id).map(|g| g.0);
         };
         if near {
-            let server = p.z.map_or("none".to_string(), |s| format!("{s:.1}"));
-            log_line(hook, &format!("places: {} ({:.0} {:.0}): the point on the ground at z {z:.1} (the server's z {server})", p.name, p.at[0], p.at[1]));
+            let all: Vec<String> = found.iter().map(|f| format!("{f:.1}")).collect();
+            log_line(hook, &format!("places: {} ({:.0} {:.0}): the point on the ground at z {z:.1} (the lowest of {}; the server gave none)", p.name, p.at[0], p.at[1], all.join(", ")));
         }
         self.ground.insert(p.id.clone(), (z, near));
         Some(z)
@@ -300,6 +360,11 @@ impl PlacesAct {
             if let Some(note) = crate::places::take_note() {
                 log_line(hook, &note);
             }
+        }
+        // A refusal of the server's: the game's own notification too (Home's notice is the other).
+        while let Some(line) = crate::rp::take_said() {
+            unsafe { say(hook, &line) };
+            log_line(hook, &format!("places: said: {line}"));
         }
         let me = unsafe { coords(hook, ped) };
         if me == [0.0; 3] {
@@ -337,7 +402,14 @@ impl PlacesAct {
         let dt = self.last.map_or(0.0, |t| now.duration_since(t).as_secs_f32()).min(0.25);
         self.last = Some(now);
         let paused = unsafe { self.paused(hook, now) };
-        let view = if paused { None } else { unsafe { View::read(hook) } };
+        let read = if paused { None } else { unsafe { View::read(hook, me) } };
+        if let Some((_, degrees)) = read
+            && self.units_told != Some(degrees)
+        {
+            self.units_told = Some(degrees);
+            log_line(hook, &format!("places: the camera's rotation reads in {}", if degrees { "degrees" } else { "radians" }));
+        }
+        let view = read.map(|(v, _)| v);
         if !paused && view.is_none() && self.no_view_told.is_none() {
             self.no_view_told = Some(now);
             log_line(hook, "places: no rendered camera: the signs and rings are not drawn");
@@ -366,7 +438,7 @@ impl PlacesAct {
                     sight.next = Some(now + SIGHT_EVERY);
                     let far = distance(v.at, top);
                     sight.clear = match unsafe { probe(hook, v.at, top, ignore) } {
-                        Some(hit) => distance(v.at, hit) >= far - 1.0,
+                        Some(hit) => distance(v.at, hit) >= far - SIGHT_SLACK,
                         None => true,
                     };
                 }
@@ -377,6 +449,27 @@ impl PlacesAct {
                 let alpha = (sight.alpha * 255.0) as u32;
                 if sight.clear && *d <= RING_RANGE {
                     unsafe { ring(hook, &v, p.at, z, reach_of(p), colour | 0xB0) };
+                }
+                // A column of the place's colour from the sign down to the point where E works.
+                if sight.clear && *d <= COLUMN_RANGE && alpha > 4 {
+                    unsafe { column(hook, &v, p.at, z, lift - 0.25, colour | (alpha * 0x90 / 255)) };
+                }
+                // Near and not drawn for a while: why, once (the owner's test saw none at all).
+                if *d <= UNSEEN_NEAR && alpha <= 4 {
+                    let since = *sight.unseen.get_or_insert(now);
+                    if !sight.told && now.duration_since(since) >= UNSEEN_AFTER {
+                        sight.told = true;
+                        let why = if v.depth(top) < 0.5 {
+                            "behind the camera".to_string()
+                        } else if shown.is_none() {
+                            "off the screen".to_string()
+                        } else {
+                            "something between the camera and it".to_string()
+                        };
+                        log_line(hook, &format!("places: the sign of {} ({:.0} m) not drawn: {why}", p.name, d));
+                    }
+                } else {
+                    sight.unseen = None;
                 }
                 if let Some((x, y)) = shown
                     && alpha > 4
@@ -399,6 +492,19 @@ impl PlacesAct {
             }
             if p.use_.is_some() && *d <= reach_of(p) && (me[2] - z).abs() < height_of(p) && inside.as_ref().is_none_or(|(dd, q)| nearer(p, *d, q, *dd)) {
                 inside = Some((*d, p.clone()));
+            }
+        }
+
+        // In the ring of a place whose key is E, on foot: E is the place's, not the car's beside it.
+        if let Some((_, p)) = &inside
+            && p.use_.as_ref().is_some_and(|u| u.vk == b'E')
+            && unsafe { vehicle_in(hook, ped) }.is_none()
+        {
+            if self.enter_controls.is_empty() {
+                self.enter_controls = ENTER_CONTROLS.iter().map(|n| u64::from(crate::model::joaat(n))).collect();
+            }
+            for c in &self.enter_controls {
+                unsafe { call(hook, DISABLE_CONTROL_ACTION, &[0, *c, 1]) };
             }
         }
 
@@ -492,9 +598,22 @@ unsafe fn ring(hook: &Hook, view: &View, at: [f32; 2], z: f32, r: f32, rgba: u32
     unsafe { call(hook, DRAW_LIGHT_WITH_RANGE, &[xy, hz, red, green, blue, f(r + 1.5), f(4.0)]) };
 }
 
-/// The corner's prompt: the key in its cap, what holding it does, and how far along it is.
+/// A column of dots from `top` metres over the point down to it (the place's colour).
+unsafe fn column(hook: &Hook, view: &View, at: [f32; 2], z: f32, top: f32, rgba: u32) {
+    let steps = (top / COLUMN_STEP).ceil() as usize;
+    for i in 0..=steps {
+        let w = [at[0], at[1], z + 0.05 + i as f32 * COLUMN_STEP];
+        if let Some((x, y)) = unsafe { view.screen(hook, w) } {
+            unsafe { rect(hook, x - 0.0011, y - 0.0022, 0.0022, 0.0044, rgba) };
+        }
+    }
+}
+
+/// The prompt: the key in its cap, what holding it does, and how far along it is. At the bottom of
+/// the screen, in the middle (Home's notices are at the top right: the owner's test saw them over
+/// each other, 16.12).
 unsafe fn prompt(hook: &Hook, key: &str, what: &str, progress: f32, done: bool) {
-    let (left, top, width, height) = (0.735, 0.115, 0.25, 0.058);
+    let (left, top, width, height) = (0.36, 0.835, 0.28, 0.058);
     unsafe {
         rect(hook, left, top, width, height, ink::GLASS);
         rect(hook, left, top, 0.0032, height, ink::ACCENT);
@@ -566,10 +685,36 @@ mod tests {
     }
 
     #[test]
+    fn the_cameras_rotation_is_read_in_the_units_that_have_the_player_ahead() {
+        // The camera 4 m south of the player, looking north: yaw 0 either way, pitch -10.
+        let (a, deg) = ahead_toward([-10.0, 0.0, 0.0], [0.0, -4.0, 1.5], [0.0, 0.0, 0.0]);
+        assert!(deg && a[1] > 0.9, "{a:?}");
+        // Looking east from the west of the player: yaw -90 degrees, or -pi/2 radians.
+        let (a, deg) = ahead_toward([0.0, 0.0, -90.0], [-4.0, 0.0, 1.0], [0.0, 0.0, 0.0]);
+        assert!(deg && a[0] > 0.9, "{a:?}");
+        let (a, deg) = ahead_toward([0.0, 0.0, -std::f32::consts::FRAC_PI_2], [-4.0, 0.0, 1.0], [0.0, 0.0, 0.0]);
+        assert!(!deg && a[0] > 0.9, "{a:?}");
+        // First person (the camera at the head): by the numbers.
+        assert!(ahead_toward([0.0, 0.0, 120.0], [0.0, 0.0, 1.7], [0.0, 0.0, 1.0]).1);
+        assert!(!ahead_toward([0.1, 0.0, 2.0], [0.0, 0.0, 1.7], [0.0, 0.0, 1.0]).1);
+    }
+
+    #[test]
     fn near_the_player_the_ground_at_their_level_wins() {
         // A roof at 14 m and the street at 2 m: the player stands at 2.3 m.
         assert_eq!(pick_ground(&[14.0, 2.0], Some(2.3)), Some(2.0));
         assert_eq!(pick_ground(&[14.0, 2.0], None), Some(14.0));
         assert_eq!(pick_ground(&[], Some(0.0)), None);
+    }
+
+    #[test]
+    fn the_lowest_ground_is_the_points_not_a_glass_roof() {
+        // The police's glass awning at 8.7 m over the street at 1.4 m.
+        assert_eq!(lowest_ground(&[8.7, 1.4], Some(1.6)), Some(1.4));
+        assert_eq!(lowest_ground(&[8.7, 1.4], None), Some(1.4));
+        // The sea's floor and a hole far under the player are none.
+        assert_eq!(lowest_ground(&[5.0, -40.0], None), Some(5.0));
+        assert_eq!(lowest_ground(&[30.0, 2.0], Some(30.2)), Some(30.0), "a rooftop helipad the player stands on");
+        assert_eq!(lowest_ground(&[], None), None);
     }
 }
