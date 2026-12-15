@@ -217,6 +217,36 @@ struct State {
     in_world: bool,
     /// `perks=0` in settings.ini: nothing is carried out here, so nothing is sold.
     off: bool,
+    /// The version a service's car is made in, by its grant (`set_dress`).
+    dress: Vec<(String, Dress)>,
+}
+
+/// The version a service's car or boat is made in (the RP server's `ok vehicle_spawn`): `preset`
+/// is a preset of the model's kit by its hash (the police's boat), `n` the number of one among the
+/// kit's own (the fire engine's, by its station).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Dress {
+    pub preset: Option<u32>,
+    pub n: Option<u32>,
+}
+
+/// A grant's car is to be made in this version (said before [`granted`]).
+pub fn set_dress(grant: &str, dress: Dress) {
+    if dress == Dress::default() {
+        return;
+    }
+    state(|s| {
+        s.dress.retain(|(g, _)| g != grant);
+        if s.dress.len() >= QUEUE_MOST {
+            s.dress.remove(0);
+        }
+        s.dress.push((grant.to_string(), dress));
+    });
+}
+
+/// The fiber: the version a grant's car is made in, once.
+pub fn take_dress(grant: &str) -> Option<Dress> {
+    state(|s| s.dress.iter().position(|(g, _)| g == grant).map(|i| s.dress.remove(i).1))
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -229,6 +259,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     waypoint: None,
     in_world: false,
     off: false,
+    dress: Vec::new(),
 });
 
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
@@ -549,5 +580,25 @@ mod tests {
         assert!(status_keys().iter().any(|(k, v)| *k == "perks_file" && v.ends_with("perks.ini")));
         let _ = std::fs::remove_dir_all(&dir);
         reset();
+    }
+
+    #[test]
+    fn a_services_car_keeps_its_version_until_it_is_made() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        set_dress("garage-a", Dress { preset: Some(0x283E_04D0), n: None });
+        set_dress("garage-b", Dress::default());
+        set_dress("garage-c", Dress { preset: None, n: Some(3) });
+        assert_eq!(take_dress("garage-b"), None, "a car with no version asks for none");
+        assert_eq!(take_dress("garage-a"), Some(Dress { preset: Some(0x283E_04D0), n: None }));
+        assert_eq!(take_dress("garage-a"), None, "once");
+        assert_eq!(take_dress("garage-c"), Some(Dress { preset: None, n: Some(3) }));
+        // Never a list without an end.
+        for i in 0..50 {
+            set_dress(&format!("garage-{i}"), Dress { preset: None, n: Some(i) });
+        }
+        assert_eq!(state(|s| s.dress.len()), QUEUE_MOST);
+        reset();
+        assert_eq!(state(|s| s.dress.len()), 0);
     }
 }

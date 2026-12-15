@@ -92,6 +92,8 @@ struct Spawn {
     tries: u8,
     seat_tries: u8,
     next_seat: Instant,
+    /// A service's car: the version it is made in (`crate::perks::Dress`).
+    dress: Option<crate::perks::Dress>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -244,7 +246,7 @@ impl PerksAct {
                 if key == 0 || (!valid && !vehicle) {
                     return Err((grant, "no_model"));
                 }
-                Work::Spawn(Spawn { key, kind: *kind, asked: None, made: None, tries: 0, seat_tries: 0, next_seat: now })
+                Work::Spawn(Spawn { key, kind: *kind, asked: None, made: None, tries: 0, seat_tries: 0, next_seat: now, dress: crate::perks::take_dress(&grant.grant) })
             }
             Act::Place { p, heading } => {
                 Work::Move(unsafe { begin_move(hook, ped, *p, p[2] != 0.0, Some(heading.to_radians()), now) })
@@ -327,6 +329,11 @@ impl PerksAct {
             }
             call(hook, id::SET_VEHICLE_ENGINE_ON, &[a, b, 1, 1, 0]);
             sit_in(hook, ped, car, -1);
+        }
+        // A service's car (the RP server's fleet): in its service's version.
+        if let Some(d) = spawn.dress {
+            let (kit, worn) = unsafe { super::world_sync::dress(hook, car, d.preset, d.n) };
+            log_line(hook, &format!("perks: a service's vehicle: asked preset {:#010X} n {}, its kit has {kit}, put on {worn:#010X}", d.preset.unwrap_or(0), d.n.map_or(-1, i64::from)));
         }
         // The last one goes, once the player is out of it (just put in the new one).
         if let Some(old) = self.bought.replace(car)
@@ -415,7 +422,8 @@ unsafe fn spot_for(hook: &Hook, ped: Entity, mover: Entity, kind: Kind) -> ([f32
     let riding = mover != ped;
     let reaches: &[f32] = match kind {
         Kind::Car => if riding { &[8.0] } else { &[5.5] },
-        Kind::Boat => &[8.0, 15.0, 25.0],
+        // A pier's boat: the water may be a pier's width away.
+        Kind::Boat => &[8.0, 15.0, 25.0, 40.0, 60.0],
         Kind::Heli => &[12.0],
         Kind::Plane => &[18.0],
     };

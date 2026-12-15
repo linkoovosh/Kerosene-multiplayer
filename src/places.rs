@@ -21,7 +21,8 @@ use std::sync::Mutex;
 pub const SIGN_RANGE: f32 = 45.0;
 pub const SIGN_FULL: f32 = 30.0;
 /// The most places kept from the server.
-const MOST: usize = 200;
+/// (The city's own are near 220, 15.12; fires and 911 calls come after them.)
+const MOST: usize = 400;
 /// The most distinct ops a server's places may name (each kept for the life of the game).
 const MOST_OPS: usize = 64;
 
@@ -51,6 +52,9 @@ pub struct Place {
     /// The height the server gave; `None`: the fiber finds the ground.
     pub z: Option<f32>,
     pub radius: f32,
+    /// How near the key works when the server says so (`reach`: a fire is put out from its edge,
+    /// not from its middle); `None`: the fiber's own few metres.
+    pub reach: Option<f32>,
     pub kind_title: String,
     pub use_: Option<Use>,
 }
@@ -157,6 +161,7 @@ fn parse(v: &Value) -> Option<Place> {
         kind: Some(text_of(v, "kind", 24).to_ascii_lowercase()).filter(|k| !k.is_empty()).unwrap_or_else(|| "place".into()),
         name: text_of(v, "name", 80),
         radius: v.get("radius").and_then(Value::as_f64).map_or(3.0, |r| r as f32).clamp(0.5, 50.0),
+        reach: v.get("reach").and_then(Value::as_f64).map(|r| (r as f32).clamp(0.5, 60.0)),
         kind_title: text_of(v, "kind_title", 40),
         use_: use_of(v, &sign),
         sign,
@@ -203,10 +208,15 @@ pub fn map_kind(kind: &str) -> &'static str {
     match kind {
         "job" | "courier" | "trucker" => "job",
         "taxi" => "taxi",
-        "police" | "search" | "suspect" => "police",
+        "police" | "search" | "suspect" | "marina" => "police",
         "jail" => "jail",
         "lawyer" => "taxi_call",
         "ems" | "hospital" => "ems",
+        "fire" | "fire_station" => "fire",
+        "ranger_station" | "park" => "ranger",
+        "call" | "crash" | "rescue" => "call",
+        "beat" => "job",
+        "fleet" => "garage",
         "home" => "rent",
         "property" => "property",
         "garage" | "dealer" => "garage",
@@ -231,6 +241,9 @@ pub fn map_marks() -> Vec<(&'static str, [f32; 2], String)> {
         .filter(|p| mine.as_deref() != Some(p.id.as_str()))
         // Flats and houses for sale: signs and rings only (F10's `rp_mark` marks one), not a map full.
         .filter(|p| p.kind != "property")
+        // A service's cars and boats stand by its station, which is marked; a fire and a 911 call
+        // are marked by the fiber's own (`game::fire_act`, the dispatch's mark).
+        .filter(|p| !matches!(p.kind.as_str(), "fleet" | "fire" | "call"))
         .map(|p| (map_kind(&p.kind), p.at, p.name))
         .collect()
 }
@@ -404,7 +417,7 @@ mod tests {
         reset();
         assert_eq!(job_keys(None, None), "job_step=\njob_key=\njob_dist_m=\njob_hint=\n");
         let u = use_of(&json!({ "action": "job_deliver", "prompt": "доставить заказ" }), "");
-        let mut p = Place { id: "job".into(), kind: "courier".into(), name: "Пристань".into(), sign: String::new(), at: [0.0, 0.0], z: None, radius: 10.0, kind_title: String::new(), use_: u };
+        let mut p = Place { id: "job".into(), kind: "courier".into(), name: "Пристань".into(), sign: String::new(), at: [0.0, 0.0], z: None, radius: 10.0, reach: None, kind_title: String::new(), use_: u };
         set_me([100.0, 0.0, 0.0]);
         assert_eq!(job_keys(Some(&p), None), "job_step=go\njob_key=E\njob_dist_m=100\njob_hint=Едьте к метке: Пристань\n");
         set_me([3.0, 4.0, 0.0]);
@@ -438,6 +451,29 @@ mod tests {
         // A refusal `too_far` with the place: its waypoint.
         mark_at(&json!({ "id": "courier_ocean", "name": "Почта", "pos": [1.0, 2.0, null] }));
         assert_eq!(take_mark(), Some(([1.0, 2.0], None, "Почта".to_string())));
+        reset();
+    }
+
+    #[test]
+    fn a_fire_is_put_out_from_its_edge_and_a_service_has_its_colours() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        set_list(Some(&json!([
+            { "id": "fire_3", "kind": "fire", "name": "АЗС Xero, Салтон", "pos": [10.0, 20.0, null], "radius": 12, "reach": 15,
+              "sign": "Пожар: 60 %", "action": "fire_douse", "args": { "id": "fire_3" }, "hold_ms": 2000, "prompt": "тушить" },
+            { "id": "fire_salton", "kind": "fire_station", "name": "Пожарная часть", "pos": [1.0, 2.0, null], "radius": 20, "action": "duty" },
+            { "id": "fleet_fire_salton_engine", "kind": "fleet", "name": "Пожарная машина", "pos": [1.0, -10.0, null], "radius": 4, "action": "fleet_take", "args": { "kind": "engine" } },
+            { "id": "call_7", "kind": "call", "name": "ДТП", "pos": [50.0, 60.0, null], "radius": 12, "reach": 900, "action": "call_close" }
+        ])));
+        let list = state(|s| s.server.clone());
+        assert_eq!(list.iter().map(|p| p.reach).collect::<Vec<_>>(), [Some(15.0), None, None, Some(60.0)]);
+        assert_eq!(list[0].use_.as_ref().map(|u| (u.action, u.args.clone(), u.hold_ms)), Some(("fire_douse", json!({ "id": "fire_3" }), 2000)));
+        assert_eq!(["fire", "fire_station", "marina", "ranger_station", "fleet", "call", "crash", "rescue", "park", "beat"].map(map_kind), ["fire", "fire", "police", "ranger", "garage", "call", "call", "call", "ranger", "job"]);
+        // More than the old two hundred: the city's places, then the fires and the calls after them.
+        let many: Vec<Value> = (0..450).map(|i| json!({ "id": format!("p{i}"), "pos": [i as f32, 0.0, null] })).collect();
+        set_list(Some(&Value::Array(many)));
+        assert_eq!(state(|s| s.server.len()), MOST);
+        assert!(MOST >= 400);
         reset();
     }
 }

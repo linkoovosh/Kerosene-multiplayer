@@ -1583,6 +1583,11 @@ fn handle(
             crate::places::set_list(message.payload.get("list"));
             Ok(false)
         }
+        // LinkoArts: the RP server's fires (`crate::fire`), whole each time.
+        "fires" => {
+            crate::fire::set_list(message.payload.get("list"));
+            Ok(false)
+        }
         "contacts" => {
             crate::rpcity::contacts(&message.payload);
             Ok(false)

@@ -59,6 +59,9 @@ fn mark_style(kind: &str) -> (&'static str, Option<&'static str>) {
         "police" => ("blip_style_cop_persistent", None),
         "jail" => ("blip_style_cop_persistent", Some("blip_lock")),
         "ems" => ("blip_style_friendly", None),
+        // A fire, a crash, a call in the park: the objective's own look, seen over the others.
+        "fire" | "call" => ("blip_style_objective", None),
+        "ranger" => ("blip_style_friendly", None),
         "home" => ("blip_style_safehouse", None),
         "rent" | "property" => ("blip_style_store", None),
         "garage" => ("blip_style_personal_vehicle", Some("blip_car")),

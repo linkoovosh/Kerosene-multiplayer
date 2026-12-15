@@ -148,6 +148,18 @@ fn pick_ground(found: &[f32], near_z: Option<f32>) -> Option<f32> {
     }
 }
 
+/// How near a place's key works: the server's `reach` when it gives one (a fire: from its edge),
+/// else its radius, [`ACT_RADIUS`] at most.
+fn reach_of(p: &Place) -> f32 {
+    p.reach.unwrap_or_else(|| p.radius.min(ACT_RADIUS))
+}
+
+/// How far over or under it: a place with a `reach` is wide (a burning forecourt, a crash on a
+/// slope), so a storey's height is not asked of it.
+fn height_of(p: &Place) -> f32 {
+    if p.reach.is_some() { ACT_HEIGHT * 3.0 } else { ACT_HEIGHT }
+}
+
 /// A colour by the place's kind (`0xRRGGBBAA`, the alpha given apart).
 fn tint(kind: &str) -> u32 {
     match crate::places::map_kind(kind) {
@@ -155,6 +167,9 @@ fn tint(kind: &str) -> u32 {
         "rent" | "property" => 0x3F_D1_C2_00,
         "ems" => 0x6E_C6_FF_00,
         "police" | "jail" => 0x5C_86_FF_00,
+        "fire" => 0xFF_6A_3D_00,
+        "ranger" => 0x9C_C8_5A_00,
+        "call" => 0xFF_B0_3F_00,
         "taxi" => 0xFF_D2_3F_00,
         "bank" | "shop" | "garage" => 0x7B_E0_7B_00,
         "place" => 0xC8_A8_FF_00,
@@ -321,7 +336,7 @@ impl PlacesAct {
                 sight.alpha = faded(sight.alpha, target, dt);
                 let alpha = (sight.alpha * 255.0) as u32;
                 if sight.clear && *d <= RING_RANGE {
-                    unsafe { ring(hook, &v, p.at, z, p.radius.min(ACT_RADIUS), colour | 0xB0) };
+                    unsafe { ring(hook, &v, p.at, z, reach_of(p), colour | 0xB0) };
                 }
                 if let Some((x, y)) = shown
                     && alpha > 4
@@ -342,7 +357,7 @@ impl PlacesAct {
             } else {
                 sight.alpha = 0.0;
             }
-            if p.use_.is_some() && *d <= p.radius.min(ACT_RADIUS) && (me[2] - z).abs() < ACT_HEIGHT && inside.as_ref().is_none_or(|(dd, _)| d < dd) {
+            if p.use_.is_some() && *d <= reach_of(p) && (me[2] - z).abs() < height_of(p) && inside.as_ref().is_none_or(|(dd, _)| d < dd) {
                 inside = Some((*d, p.clone()));
             }
         }
