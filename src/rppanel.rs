@@ -8,8 +8,9 @@
 //!   circle). No `keys`, `sections` and `marks`: the part is gone.
 //! * server-core's `properties` and `vehicles` (`estate.rs`) are written as F10 0.48.26 reads them:
 //!   `[rp_property]`, `[rp_owned]`, `[rp_vehicle]`, with `property=1` / `garage=1` from `welcome.rp`.
-//! * F10's orders of 0.48.26 and 0.48.27 go to the server as they are, without `rp_`: the keys as
-//!   strings, those that are numbers as numbers, `on` as a boolean.
+//! * F10's orders of 0.48.26 and 0.48.27 (and the city's life) go to the server as they are,
+//!   without `rp_`: the keys as strings, those that are numbers as numbers, `on`, `ok` and `here`
+//!   as booleans.
 
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -273,7 +274,7 @@ pub fn find(id: &str) -> Option<([f32; 2], String)> {
 
 /// F10's orders sent through as they are (0.48.26: property, garage; 0.48.27: elections, the
 /// licence test, applications, the arrest and the lawyer; the police's convoy): `rp_<op>` → `<op>`.
-pub const THROUGH: [&str; 31] = [
+pub const THROUGH: [&str; 49] = [
     "rp_property_buy",
     "rp_property_sell",
     "rp_property_tax",
@@ -305,6 +306,26 @@ pub const THROUGH: [&str; 31] = [
     "rp_case_release",
     "rp_heal",
     "rp_job_deliver",
+    // The city's life (rp-city-life, «РП-город-СМИ-банк-договор-15.12.md»): the news and ads,
+    // the bank's loans and savings, events, calls taken by a service, the navigator.
+    "rp_news",
+    "rp_news_desk",
+    "rp_ad_submit",
+    "rp_ad_review",
+    "rp_news_post",
+    "rp_news_review",
+    "rp_news_remove",
+    "rp_bank_info",
+    "rp_loan_take",
+    "rp_loan_pay",
+    "rp_savings_open",
+    "rp_savings_close",
+    "rp_events",
+    "rp_event_join",
+    "rp_calls",
+    "rp_call_accept",
+    "rp_call_done",
+    "rp_nav",
 ];
 
 /// Keys that are numbers to the server.
@@ -319,7 +340,7 @@ pub fn request(cmd: &str, fields: &[(String, String)]) -> Option<(&'static str, 
             continue;
         }
         let v = v.trim();
-        payload[k.as_str()] = if k == "on" {
+        payload[k.as_str()] = if matches!(k.as_str(), "on" | "ok" | "here") {
             json!(matches!(v, "1" | "yes" | "true" | "on"))
         } else if NUMBERS.contains(&k.as_str()) && let Ok(n) = v.parse::<i64>() {
             json!(n)
@@ -332,7 +353,10 @@ pub fn request(cmd: &str, fields: &[(String, String)]) -> Option<(&'static str, 
 
 /// Lists asked for, answered by the list itself (no `ok`).
 pub fn is_list(op: &str) -> bool {
-    matches!(op, "properties" | "vehicles" | "car_shop")
+    matches!(
+        op,
+        "properties" | "vehicles" | "car_shop" | "news" | "news_desk" | "bank_info" | "events" | "calls" | "nav"
+    )
 }
 
 #[cfg(test)]
@@ -354,6 +378,19 @@ mod tests {
         assert_eq!(sections(None), "");
         assert!(marks().is_empty());
         reset();
+    }
+
+    #[test]
+    fn the_city_lifes_orders_go_through_with_their_flags_and_numbers() {
+        let f = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let (op, p) = request("rp_ad_review", &[f("id", "ad4"), f("ok", "1"), f("text", "Продам")]).unwrap();
+        assert_eq!((op, p), ("ad_review", json!({ "id": "ad4", "ok": true, "text": "Продам" })));
+        let (op, p) = request("rp_loan_take", &[f("amount", "5000"), f("days", "7"), f("pledge", "property:flat_1")]).unwrap();
+        assert_eq!((op, p), ("loan_take", json!({ "amount": 5000, "days": 7, "pledge": "property:flat_1" })));
+        let (op, p) = request("rp_news_post", &[f("title", "Пожар"), f("text", "Горит склад"), f("here", "1")]).unwrap();
+        assert_eq!((op, p["here"].clone()), ("news_post", json!(true)));
+        assert!(is_list("nav") && is_list("bank_info"));
+        assert_eq!(crate::places::map_kind("atm"), "bank");
     }
 
     #[test]

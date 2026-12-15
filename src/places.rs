@@ -205,7 +205,10 @@ pub fn map_kind(kind: &str) -> &'static str {
         "taxi" => "taxi",
         "police" | "search" | "suspect" => "police",
         "jail" => "jail",
-        "lawyer" => "taxi_call",
+        "lawyer" | "call" | "call_mine" => "taxi_call",
+        // The city's life (server-core rp-city-life): ATMs, the news office, events.
+        "atm" => "bank",
+        "event" | "event_finish" => "job",
         "ems" | "hospital" => "ems",
         "home" => "rent",
         "property" => "property",
