@@ -2493,6 +2493,26 @@ const PAGES_ASKED: usize = 64;
 const PAGE_READS: u32 = 0xEE;
 const PAGE_GUARD_OR_NONE: u32 = 0x100 | 0x01;
 
+/// The protection of every page of `p..p+n` as the working set says it (`QueryWorkingSetEx`, about a
+/// microsecond); `None` when one is not in it or the range is long (then `VirtualQuery` is asked).
+unsafe fn working_set_protect(p: u64, n: usize) -> Option<Vec<u32>> {
+    let end = p.checked_add(n as u64)?;
+    let first = p & !0xFFF;
+    let count = end.saturating_sub(first).div_ceil(0x1000) as usize;
+    if p < 0x1_0000 || count == 0 || count > PAGES_ASKED {
+        return None;
+    }
+    let mut asked = [PageAsked { page: 0, attributes: 0 }; PAGES_ASKED];
+    for (k, a) in asked.iter_mut().take(count).enumerate() {
+        a.page = first + k as u64 * 0x1000;
+    }
+    let size = (count * std::mem::size_of::<PageAsked>()) as u32;
+    if unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), size) } == 0 {
+        return None;
+    }
+    asked[..count].iter().map(|a| (a.attributes & 1 == 1).then_some(((a.attributes >> 4) & 0x7FF) as u32)).collect()
+}
+
 /// What the working set says of a page: readable or not when it is in it (`Valid`), `None` when it
 /// is not (then it is asked of `VirtualQuery`).
 fn page_readable(attributes: u64) -> Option<bool> {
@@ -8239,6 +8259,12 @@ mod tests {
             assert!(readable(fresh + 0x10_1000, 0xF_F000), "between them");
             assert_eq!(rd32(fresh + 0x10_0000), 0);
             assert_eq!(rd32(fresh + 0x30_0000), 1);
+            // The wallet's write check: a page's protection from the working set.
+            assert_eq!(working_set_protect(fresh + 0x30_0000, 8), Some(vec![0x04]), "read-write, in it");
+            VirtualProtect((fresh + 0x31_0000) as *mut c_void, 0x1000, 0x02, &mut old);
+            assert_eq!(working_set_protect(fresh + 0x31_0000, 8), Some(vec![0x02]), "read-only");
+            assert_eq!(working_set_protect(fresh + 0x20_0000, 8), None, "a guard page is not in it");
+            assert_eq!(working_set_protect(fresh, 0x100_0000), None, "a long range: VirtualQuery's");
         }
     }
 

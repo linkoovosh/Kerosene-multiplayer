@@ -608,7 +608,8 @@ impl ProgressAct {
             };
             crate::money::applied(cash);
             let kept = (target - cash).max(0);
-            log_line(hook, &format!("money: {why} ${target} (RP cash): pocket ${cash}{}", if kept > 0 { format!(", ${kept} tops the pocket up") } else { String::new() }));
+            let hud = unsafe { self.wallet.post_hud() };
+            log_line(hook, &format!("money: {why} ${target} (RP cash): pocket ${cash}{}; HUD told {hud}", if kept > 0 { format!(", ${kept} tops the pocket up") } else { String::new() }));
             return;
         }
         let (pocket, _) = crate::money::split(target);
@@ -634,10 +635,12 @@ impl ProgressAct {
         };
         crate::money::applied(cash + bank);
         let kept = (target - cash - bank).max(0);
+        // LinkoArts: the HUD told, as the game's own wallet-changed handler tells it.
+        let hud = unsafe { self.wallet.post_hud() };
         log_line(
             hook,
             &format!(
-                "money: {why} ${target}: pocket ${cash}, bank ${bank}{}",
+                "money: {why} ${target}: pocket ${cash}, bank ${bank}{}; HUD told {hud}",
                 if kept > 0 { format!(", ${kept} kept on the server (tops the pocket up)") } else { String::new() }
             ),
         );

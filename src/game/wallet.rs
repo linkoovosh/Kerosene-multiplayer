@@ -43,6 +43,10 @@ const FOR_EACH_RVA: u64 = 0x02EB_7360;
 const ITEM_LOOKUP_RVA: u64 = 0x02EB_6CA0;
 const COPY16_RVA: u64 = 0x008D_04C0;
 const NOOP_RVA: u64 = 0x0000_4380;
+/// The HUD's "wallet updated" message (int64 total, cash, stash, bank): what the game's own
+/// wallet-changed handler (0x00B7C840) posts after reading the four getters (Kerosene's
+/// `kHudRva`, posted for the wallet only: after a bank change the screens showed about double).
+const HUD_RVA: u64 = 0x00B7_CA60;
 
 /// The pocket's limit: above it the game's shops stop selling (Kerosene, in game).
 pub(super) const WALLET_CAP: i64 = 20_000;
@@ -50,7 +54,8 @@ pub(super) const WALLET_CAP: i64 = 20_000;
 pub(super) const BANK_CAP: i64 = 999_999_999;
 
 /// The first 12 bytes of every function used, as Kerosene recorded them for this build.
-const SIGS: [(u64, [u8; 12]); 11] = [
+const SIGS: [(u64, [u8; 12]); 12] = [
+    (HUD_RVA, [0x48, 0x83, 0xEC, 0x48, 0x48, 0x8D, 0x44, 0x24, 0x40, 0x4C, 0x8D, 0x5C]),
     (BANK_RVA, [0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0x1D, 0xA5, 0xFD, 0x09, 0x48]),
     (STASH_RVA, [0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0x9D, 0xA4, 0xFD, 0x09, 0x48]),
     (CASH_RVA, [0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0x4D, 0xA4, 0xFD, 0x09, 0x48]),
@@ -65,6 +70,7 @@ const SIGS: [(u64, [u8; 12]); 11] = [
 ];
 
 type BalanceFn = unsafe extern "system" fn() -> i64;
+type HudFn = unsafe extern "system" fn(i64, i64, i64, i64);
 type ReadyFn = unsafe extern "system" fn(u32, u64) -> u32;
 type CurrencyDefFn = unsafe extern "system" fn(u32) -> *mut c_void;
 type ForEachFn = unsafe extern "system" fn(u64, *mut c_void, *mut c_void);
@@ -114,6 +120,10 @@ unsafe fn writable(p: u64, n: usize) -> bool {
     const WRITABLE: u32 = 0xCC;
     if p < 0x1_0000 {
         return false;
+    }
+    // LinkoArts: the working set first (`VirtualQuery` walks the game's region of gigabytes: 13-45 ms).
+    if let Some(protect) = unsafe { working_set_protect(p, n) } {
+        return protect.iter().all(|pr| pr & (PAGE_GUARD | PAGE_NOACCESS) == 0 && pr & WRITABLE != 0);
     }
     let mut info = std::mem::MaybeUninit::<MemoryBasicInformation>::zeroed();
     let got = unsafe { VirtualQuery(p as *const c_void, info.as_mut_ptr(), std::mem::size_of::<MemoryBasicInformation>()) };
@@ -185,6 +195,16 @@ impl Wallet {
         let base = self.base?;
         let get = |rva: u64| unsafe { std::mem::transmute::<u64, BalanceFn>(base + rva)() };
         Some(Balances { cash: get(CASH_RVA), bank: get(BANK_RVA), stash: get(STASH_RVA), total: get(TOTAL_RVA) })
+    }
+
+    /// The HUD told the wallet changed, as the game's own handler tells it (the four getters read
+    /// again). Whether it was posted.
+    pub(super) unsafe fn post_hud(&mut self) -> bool {
+        let Some(b) = (unsafe { self.balances() }) else { return false };
+        let Some(base) = self.base else { return false };
+        let hud = unsafe { std::mem::transmute::<u64, HudFn>(base + HUD_RVA) };
+        unsafe { hud(b.total, b.cash, b.stash, b.bank) };
+        true
     }
 
     /// The local player's ped object, through the game's player info.
