@@ -1547,6 +1547,12 @@ fn handle(
             crate::rpranks::faction(&message.payload);
             Ok(false)
         }
+        // LinkoArts: a police department's car out or given back (`crate::rpranks`: its board,
+        // the rank on it, its livery).
+        "fleet_car" => {
+            crate::rpranks::fleet_car(&message.payload);
+            Ok(false)
+        }
         "homes" => {
             crate::rpcity::homes(&message.payload);
             Ok(false)

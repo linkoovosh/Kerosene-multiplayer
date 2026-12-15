@@ -3,12 +3,13 @@
 //!
 //! * Over a member on duty, above «Имя · №паспорт»: «Сержант · VCPD» in the faction's colour
 //!   and the rank as 1–5 bars over it ([`over_name`], from `name_tags`).
-//! * Over the roof of a car a member on duty drives: «Сержант · VCPD · борт 214».
-//! * A service car (the server gave a board number): this player's, at its wheel on duty, is
-//!   put in the server's version (`car_preset`, `_APPLY_VEHICLE_PRESET_BY_HASH`, checked in game
-//!   by Kerosene; `world_sync` then sends that version to the others) and given its parts
-//!   (`car_mods`, `_ADD_MOD_ITEM_TO_VEHICLE`, VISE's 4 cells); the copies of the others' service
-//!   cars are given their parts here. Each car once for what it was given.
+//! * Over the roof of a car a member on duty drives: «Сержант · VCPD · борт VCPD-214» (the rank
+//!   the server puts «on its rear window», its board; GTA VI has no plate text to write it on).
+//! * A department car (`fleet_car`, the departments' server): this player's, at its wheel on
+//!   duty, and the copies of the others', when the car is of the fleet's model, are put in the
+//!   department's version (`preset`, its livery: `_APPLY_VEHICLE_PRESET_BY_HASH`, checked in
+//!   game by Kerosene) and given its parts (`car_mods`, `_ADD_MOD_ITEM_TO_VEHICLE`, VISE's 4
+//!   cells). Each car once for what it was given; an unmarked car (`ghost`) is left as it is.
 //!
 //! GTA VI 1.0.2.1 has no plate text, livery or extra setters (VISE's list), so the board and
 //! the rank are drawn, and the car's look is the preset's and the parts'. None of this has been
@@ -101,50 +102,59 @@ impl RanksAct {
         }
         self.next = Some(now + CARS_EVERY);
         let mut seen = Vec::new();
-        // This player's service car, at its wheel on duty.
+        // This player's department car, at its wheel on duty.
         if ped.valid()
+            && let Some(look) = crate::rpranks::my_car()
             && let Some(car) = unsafe { vehicle_in(hook, ped) }
-            && let Some(badge) = crate::rpranks::my_badge()
-            && !badge.board.is_empty()
-            && let Some((preset, mods)) = crate::rpranks::my_car()
             && unsafe { seat_of(hook, ped, car) } == Some(-1)
+            && unsafe { is_model(hook, car, &look.model) }
         {
             seen.push(car);
-            unsafe { self.give(hook, car, preset, &mods, true) };
+            unsafe { self.give(hook, car, &look, true) };
         }
-        // The copies of the others' service cars: their parts (the version comes with the car).
+        // The copies of the others' department cars, as their drivers' (`world_sync` gives a copy
+        // its kit's first version: the department's livery is put here).
         for (uid, peer) in peers {
             if peer.vehicle.is_none() || peer.seat.is_some() {
                 continue;
             }
             let Some(car) = puppets.get(uid).and_then(|p| p.ride).filter(Entity::valid) else { continue };
-            let Some(badge) = crate::rpranks::badge_of(uid).filter(|b| b.on_duty && !b.board.is_empty()) else { continue };
-            if badge.car_mods.is_empty() {
+            let Some(look) = crate::rpranks::car_look_of(uid) else { continue };
+            if !unsafe { is_model(hook, car, &look.model) } {
                 continue;
             }
             seen.push(car);
-            unsafe { self.give(hook, car, 0, &badge.car_mods, false) };
+            unsafe { self.give(hook, car, &look, false) };
         }
         self.given.retain(|(e, _)| seen.contains(e));
     }
 
-    /// `car` in `preset` (this player's own only) with `mods`, unless it was given them already.
-    unsafe fn give(&mut self, hook: &Hook, car: Entity, preset: u32, mods: &[u32], own: bool) {
-        let sig = given_sig(preset, mods);
+    /// `car` in the look's version with its parts, unless it was given them already.
+    unsafe fn give(&mut self, hook: &Hook, car: Entity, look: &crate::rpranks::CarLook, own: bool) {
+        let sig = given_sig(look.preset, &look.mods);
         if self.given.iter().any(|(e, s)| *e == car && *s == sig) {
             return;
         }
         self.given.retain(|(e, _)| *e != car);
         self.given.push((car, sig));
         let [a, b] = car.cells();
-        if own && preset != 0 && !BODYLESS.contains(&preset) {
-            unsafe { call(hook, APPLY_PRESET, &[a, b, u64::from(preset)]) };
+        if look.preset != 0 && !BODYLESS.contains(&look.preset) {
+            unsafe { call(hook, APPLY_PRESET, &[a, b, u64::from(look.preset)]) };
         }
-        for m in mods {
+        for m in &look.mods {
             unsafe { call(hook, ADD_MOD_ITEM, &[a, b, u64::from(*m), 0]) };
         }
-        log_line(hook, &format!("ranks: {} car given version {preset:08X} and {} parts", if own { "own" } else { "a copy of a" }, mods.len()));
+        log_line(
+            hook,
+            &format!("ranks: {} {} given version {:08X} and {} parts", if own { "own" } else { "a copy of a" }, look.model, look.preset, look.mods.len()),
+        );
     }
+}
+
+/// Whether `car` is of the model named `name` (a department car is given its look only then).
+unsafe fn is_model(hook: &Hook, car: Entity, name: &str) -> bool {
+    let Ok(key) = crate::model::key_of(name) else { return false };
+    unsafe { cell(hook, id::GET_ENTITY_MODEL, &car.cells()) == key }
 }
 
 /// The rank's line over each car a member on duty drives.
@@ -158,7 +168,7 @@ unsafe fn car_lines(hook: &Hook, ped: Entity, peers: &[(String, crate::share::Pe
             continue;
         }
         let Some(car) = puppets.get(uid).and_then(|p| p.ride).filter(Entity::valid) else { continue };
-        let Some((line, colour, _)) = crate::rpranks::car_of(uid) else { continue };
+        let Some((line, colour)) = crate::rpranks::car_of(uid) else { continue };
         let p = unsafe { coords(hook, car) };
         if p == [0.0; 3] {
             continue;
