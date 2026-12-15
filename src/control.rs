@@ -73,6 +73,8 @@ pub enum Order {
     Chat { ch: String, text: String },
     /// LinkoArts: Home's «Сменить персонажа»: Jason <-> Lucia through Kerosene (`crate::lead`).
     SwitchLead,
+    /// LinkoArts: Home's «Мои облики»: a look of the account's list put on (`crate::lookbook`).
+    LookUse { look: i64 },
     /// LinkoArts: an RP server's window order (`rp_*`, `crate::rp::order`), with its fields.
     Rp { cmd: String, fields: Vec<(String, String)> },
 }
@@ -223,6 +225,10 @@ pub fn parse(text: &str) -> Option<Request> {
         "login" => Ok(Order::Login),
         "spawn_point" => Ok(Order::SpawnPoint),
         "switch_lead" => Ok(Order::SwitchLead),
+        "look_use" => match fields.iter().find(|(k, _)| k == "look").and_then(|(_, v)| v.parse::<i64>().ok()) {
+            Some(look) => Ok(Order::LookUse { look }),
+            None => Err("bad look".to_string()),
+        },
         "chat" => crate::chat::payload(&ch, &said).map(|_| Order::Chat { ch, text: said }),
         rp if rp.starts_with("rp_") => Ok(Order::Rp { cmd: rp.to_string(), fields }),
         "" => Err("no command".to_string()),
@@ -450,6 +456,25 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
                 return Err("busy".into());
             }
             shared.ask_account(AccountAsk::SaveCharacter { id: id.to_string() });
+        }
+        Order::LookUse { look } => {
+            let status = shared.status();
+            if !status.connected {
+                return Err("not_connected".into());
+            }
+            if !status.in_world {
+                return Err("not_in_world".into());
+            }
+            if crate::rp::is_down() {
+                return Err("downed".into());
+            }
+            if crate::rp::jail_now(std::time::Instant::now()).is_some() {
+                return Err("jailed".into());
+            }
+            if shared.local().is_some_and(|l| l.vehicle.is_some() || l.seat.is_some()) {
+                return Err("in_vehicle".into());
+            }
+            crate::lookbook::order(id, look, std::time::Instant::now())?;
         }
         Order::SwitchLead => {
             if !shared.status().in_world {
@@ -702,6 +727,8 @@ mod tests {
         assert_eq!(order("id=1\ncommand=chat\nch=team\ntext=x\n"), Err("bad_channel".into()));
         // LinkoArts: Home's «Сменить персонажа».
         assert_eq!(order("id=4\ncommand=switch_lead\n"), Ok(Order::SwitchLead));
+        assert_eq!(order("id=8\ncommand=look_use\nlook=12\n"), Ok(Order::LookUse { look: 12 }));
+        assert_eq!(order("id=9\ncommand=look_use\nlook=x\n"), Err("bad look".into()));
         // LinkoArts: an RP window's order: its own fields kept for `crate::rp::order`.
         assert_eq!(
             order("id=5\ncommand=rp_offer_answer\noffer=9\nyes=1\n"),

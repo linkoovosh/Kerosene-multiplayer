@@ -30,6 +30,7 @@ mod progress_act;
 mod wallet;
 mod story_debug;
 mod rp_act;
+mod look_act;
 mod hook_keys;
 
 // ---- Win32 -----------------------------------------------------------------
@@ -5252,6 +5253,8 @@ unsafe extern "system" fn script_main() {
     let mut perks = perks_act::PerksAct::new(Instant::now());
     let mut progress = progress_act::ProgressAct::new(Instant::now());
     let mut rp = rp_act::RpAct::default();
+    // LinkoArts: «Мои облики» through Modmee's look entry (`crate::lookbook`).
+    let mut looks = look_act::LookAct::default();
     // LinkoArts: ViceHook's console and plugin reload, off on a server locked against menus.
     let mut hook_keys = unsafe { hook_keys::HookKeys::new(hook, story_debug::DIR.get().map(|p| p.as_path())) };
     let mut next_keys = Instant::now();
@@ -5283,6 +5286,7 @@ unsafe extern "system" fn script_main() {
                 now,
             )
         };
+        unsafe { looks.tick(hook, shared, now) };
         if now >= next_keys {
             next_keys = now + Duration::from_millis(500);
             // From the greeting on (signing in, making an RP character), not only in a lobby.

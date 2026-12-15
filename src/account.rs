@@ -605,6 +605,10 @@ pub fn status_text(state: &AccountState) -> String {
     for (k, v) in crate::lead::status_keys() {
         line(&mut text, k, &v);
     }
+    // LinkoArts: «Мои облики» (`crate::lookbook`): how many, and the answer to `look_use`.
+    for (k, v) in crate::lookbook::status_keys() {
+        line(&mut text, k, &v);
+    }
     line(&mut text, "mur_tokens", &profile.and_then(|p| p.mur_tokens).map_or(String::new(), |t| t.to_string()));
     line(&mut text, "need_login", if state.need_login { "1" } else { "0" });
     line(&mut text, "auth_error", &state.auth_error);
@@ -631,6 +635,7 @@ pub fn status_text(state: &AccountState) -> String {
         }
         text.push_str(&crate::shop::status_sections(&w.shop));
     }
+    text.push_str(&crate::lookbook::status_sections());
     text
 }
 

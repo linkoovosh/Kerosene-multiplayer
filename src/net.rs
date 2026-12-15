@@ -819,6 +819,17 @@ fn relay(
             (log)(&format!("multi: rp {op}"));
             ws.send_text(&proto::envelope(op, payload))?;
         }
+        // LinkoArts: «Мои облики» (`crate::lookbook`): a look asked for, and a save once Modmee
+        // wrote the look worn out (or did not in time).
+        while let Some((op, payload)) = crate::lookbook::take_outgoing() {
+            (log)(&format!("multi: {op}"));
+            ws.send_text(&proto::envelope(op, payload))?;
+        }
+        crate::lookbook::expire(now);
+        if let Some((_, payload)) = crate::lookbook::take_save(crate::lead::now(), now) {
+            (log)(&format!("multi: saving the character on the server{}", if payload.get("modmee").is_some() { " (with Modmee's look)" } else { "" }));
+            ws.send_text(&proto::envelope("character_save", payload))?;
+        }
         // LinkoArts: knocked out on an RP server (`crate::rp`).
         if crate::rp::take_downed() {
             (log)("multi: knocked out: the server is told");
@@ -1161,6 +1172,11 @@ fn handle(
 ) -> Result<bool, String> {
     let message = Message::parse(text)?;
     if let Some((code, why)) = message.error() {
+        // LinkoArts: a look of «Мои облики» refused (`crate::lookbook`): `look_answer=` says why.
+        if crate::lookbook::answered(&message.payload, Some(code), crate::lead::now(), Instant::now()).is_some() {
+            (log)(&format!("multi: the server did not put the look on: {code}"));
+            return Ok(false);
+        }
         // LinkoArts: an RP order of the build's refused (`crate::rp`): `answer=` says why.
         if crate::rp::answered(&message.payload, Some(code)) {
             (log)(&format!("multi: the server refused {}: {code}", message.text("op")));
@@ -1407,6 +1423,12 @@ fn handle(
             (log)(&format!("multi: the server did {}", message.text("op")));
             // LinkoArts: an RP order of the build's (`crate::rp`).
             crate::rp::answered(&message.payload, None);
+            // LinkoArts: a look of «Мои облики» given (`crate::lookbook`): Modmee puts it on, or the mod.
+            match crate::lookbook::answered(&message.payload, None, crate::lead::now(), Instant::now()) {
+                Some(Some(crate::lookbook::Put::Modmee)) => (log)("multi: a saved look: Modmee puts it on"),
+                Some(Some(crate::lookbook::Put::Character(c))) => restore_character(shared, &c, log),
+                _ => {}
+            }
             // A change of look bought to be saved: saved now.
             if let Some(id) = shared.update_with(|s| s.account.done(&message.payload)).flatten() {
                 shared.ask_account(AccountAsk::SaveCharacter { id });
@@ -1459,6 +1481,11 @@ fn handle(
         }
         "money_log" => {
             crate::rp::money_log(&message.payload);
+            Ok(false)
+        }
+        // LinkoArts: the account's saved looks (`crate::lookbook`).
+        "looks" => {
+            crate::lookbook::listed(&message.payload);
             Ok(false)
         }
         "offer" => {
@@ -1705,6 +1732,7 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
     } else {
         wait_welcome(ws, WELCOME_WAIT)?
     };
+    crate::lookbook::reset();
     let Some(welcome) = welcome else {
         crate::pack::wanted(None);
         crate::rp::welcome(None);
@@ -1935,14 +1963,21 @@ fn send_account_ask(ws: &mut Ws, shared: &Shared, ask: AccountAsk, log: &Log) ->
                 shared.local_shape().as_ref(),
                 shared.local_face().as_ref(),
             );
-            shared.update(|s| s.account.waiting.push((id, "character_save".into())));
+            shared.update(|s| s.account.waiting.push((id.clone(), "character_save".into())));
             let Some(character) = character else {
                 shared.update(|s| s.account.refused("not_read"));
                 return Ok(());
             };
-            (log)("multi: saving the character on the server");
             shared.update(|s| s.account.saving = Some(character.clone()));
-            ws.send_text(&proto::envelope("character_save", json!({ "character": character })))?;
+            // LinkoArts: with Modmee's look entry, the save waits a moment for its text of the look
+            // worn (the account's «Мои облики» keep it, `crate::lookbook`).
+            let payload = json!({ "character": character });
+            if crate::lookbook::hold_save(&id, payload.clone(), crate::lead::now(), Instant::now()) {
+                (log)("multi: asking Modmee for the look worn, to save it");
+                return Ok(());
+            }
+            (log)("multi: saving the character on the server");
+            ws.send_text(&proto::envelope("character_save", payload))?;
         }
     }
     Ok(())
