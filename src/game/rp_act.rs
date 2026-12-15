@@ -50,7 +50,23 @@ const REVIVED_SHARE: f32 = 0.6;
 const BLIP_ADD_FOR_COORDS: u64 = 0x0969_2FFD_AAB2_62AC;
 const REMOVE_BLIP: u64 = 0xB855_5AB5_0D3C_3625;
 const DOES_BLIP_EXIST: u64 = 0xBF7F_4C4E_327D_05E8;
-const JOB_BLIP_STYLE: &str = "blip_style_objective";
+/// A mark's style by its kind (`crate::rp::marks`): styles Kerosene saw drawing in game.
+fn mark_style(kind: &str) -> &'static str {
+    match kind {
+        "job" => "blip_style_objective",
+        "taxi" | "taxi_call" => "blip_style_activity",
+        "police" => "blip_style_cop_persistent",
+        "ems" => "blip_style_friendly",
+        "home" => "blip_style_safehouse",
+        _ => "blip_style_waypoint",
+    }
+}
+const MARKS_EVERY: Duration = Duration::from_millis(500);
+/// In handcuffs (`crate::rpcity`): the game's own cuffs flag, and no car, no weapon, no fight.
+const CUFF_PED: u64 = 0x6918_2E8B_867E_FC85;
+const UNCUFF_PED: u64 = 0x7078_03B0_98BF_90D3;
+const SET_ENABLE_HANDCUFFS: u64 = 0x2A9A_BD05_20E5_074A;
+const CUFF_CONTROLS: [&str; 6] = ["INPUT_ENTER", "INPUT_VEH_ENTER", "INPUT_ATTACK", "INPUT_AIM", "INPUT_MELEE_ATTACK", "INPUT_JUMP"];
 
 #[derive(Default)]
 pub(super) struct RpAct {
@@ -65,10 +81,12 @@ pub(super) struct RpAct {
     jail_floor: Option<f32>,
     jail_moved: bool,
     controls: Vec<u64>,
-    /// The job's point marked on the map: which of the server's points (`crate::rp::job_point`), and
-    /// the blip.
-    job_rev: u64,
-    job_blip: u32,
+    /// What is marked on the map (`crate::rp::marks`), each with its blip, and when it is next looked at.
+    marks: Vec<((&'static str, [f32; 2], String), u32)>,
+    next_marks: Option<Instant>,
+    /// In handcuffs: the game's flag is set; the controls cut off.
+    cuffed: bool,
+    cuff_controls: Vec<u64>,
 }
 
 /// Lays a ped down where it is: the passed-out scenario, with empty hands.
@@ -93,30 +111,62 @@ pub(super) unsafe fn get_up(hook: &Hook, ped: Entity) {
 }
 
 impl RpAct {
-    /// The job's point on the map: a new one marked, the old one taken away.
-    unsafe fn mark_job(&mut self, hook: &Hook) {
-        let (rev, point) = crate::rp::job_point();
-        if rev == self.job_rev {
+    /// The marks on the map (`crate::rp::marks`): when they change, the old taken away and the new put.
+    unsafe fn mark(&mut self, hook: &Hook, now: Instant) {
+        if self.next_marks.is_some_and(|at| now < at) {
             return;
         }
-        self.job_rev = rev;
-        unsafe { self.unmark_job(hook) };
-        let Some((at, name)) = point else { return };
-        let [xy, z] = pack([at[0], at[1], 0.0]);
-        let style = u64::from(crate::model::joaat(JOB_BLIP_STYLE));
-        let blip = unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) } as u32;
-        let there = blip != 0 && unsafe { cell(hook, DOES_BLIP_EXIST, &[u64::from(blip)]) } & 0xFF != 0;
-        log_line(hook, &format!("rp: the job's point marked on the map ({name}, {:.0} {:.0}): {}", at[0], at[1], if there { "shown" } else { "not shown" }));
-        self.job_blip = if there { blip } else { 0 };
+        self.next_marks = Some(now + MARKS_EVERY);
+        let want = crate::rp::marks(now);
+        if want.len() == self.marks.len() && want.iter().zip(&self.marks).all(|(w, (m, _))| w == m) {
+            return;
+        }
+        unsafe { self.unmark(hook) };
+        for m in want {
+            let [xy, z] = pack([m.1[0], m.1[1], 0.0]);
+            let style = u64::from(crate::model::joaat(mark_style(m.0)));
+            let blip = unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) } as u32;
+            let there = blip != 0 && unsafe { cell(hook, DOES_BLIP_EXIST, &[u64::from(blip)]) } & 0xFF != 0;
+            log_line(hook, &format!("rp: marked on the map: {} {} ({:.0} {:.0}): {}", m.0, m.2, m.1[0], m.1[1], if there { "shown" } else { "not shown" }));
+            self.marks.push((m, if there { blip } else { 0 }));
+        }
     }
 
-    unsafe fn unmark_job(&mut self, hook: &Hook) {
-        if self.job_blip == 0 {
+    unsafe fn unmark(&mut self, hook: &Hook) {
+        for (_, blip) in self.marks.drain(..) {
+            if blip != 0 {
+                let held: [u64; 2] = [u64::from(blip), 0];
+                unsafe { call(hook, REMOVE_BLIP, &[held.as_ptr() as u64]) };
+            }
+        }
+    }
+
+    /// Handcuffs (`crate::rpcity`): put on and taken off with the game's own flag; while on, no car
+    /// (taken out of one), no weapon in hand, no attack, aim or jump.
+    unsafe fn cuffs(&mut self, hook: &Hook, ped: Entity) {
+        let on = crate::rpcity::is_cuffed() && crate::rp::is_rp();
+        let [a, b] = ped.cells();
+        if on != self.cuffed {
+            self.cuffed = on;
+            unsafe {
+                call(hook, if on { CUFF_PED } else { UNCUFF_PED }, &[a, b]);
+                call(hook, SET_ENABLE_HANDCUFFS, &[a, b, u64::from(on), 0]);
+            }
+            log_line(hook, &format!("rp: handcuffs {}", if on { "on" } else { "off" }));
+        }
+        if !on {
             return;
         }
-        let held: [u64; 2] = [u64::from(self.job_blip), 0];
-        unsafe { call(hook, REMOVE_BLIP, &[held.as_ptr() as u64]) };
-        self.job_blip = 0;
+        if self.cuff_controls.is_empty() {
+            self.cuff_controls = CUFF_CONTROLS.iter().map(|n| u64::from(crate::model::joaat(n))).collect();
+        }
+        for &c in &self.cuff_controls {
+            unsafe { call(hook, DISABLE_CONTROL_ACTION, &[0, c, 1]) };
+        }
+        unsafe { call(hook, id::SET_CURRENT_PED_WEAPON, &[a, b, UNARMED, 1, 0, 0, 0, 0]) };
+        if unsafe { vehicle_in(hook, ped) }.is_some() {
+            unsafe { get_up(hook, ped) };
+        }
     }
 
     pub(super) unsafe fn tick(&mut self, hook: &Hook, perks: &mut perks_act::PerksAct, ped: Entity, now: Instant) {
@@ -129,10 +179,14 @@ impl RpAct {
                 unsafe { self.stand(hook, ped, None) };
             }
             self.hospital = None;
-            unsafe { self.unmark_job(hook) };
+            unsafe { self.unmark(hook) };
+            if self.cuffed {
+                unsafe { self.cuffs(hook, ped) };
+            }
             return;
         }
-        unsafe { self.mark_job(hook) };
+        unsafe { self.mark(hook, now) };
+        unsafe { self.cuffs(hook, ped) };
         // The game's death: a knockout instead.
         if unsafe { dead_or_dying(hook, ped) } && self.raised_at.is_none_or(|at| now >= at + RAISE_EVERY) && crate::rp::fell(now) {
             self.raised_at = Some(now);

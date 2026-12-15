@@ -10,6 +10,25 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.20: the RP city: taxi, police and EMS, homes, the phone
+
+server-core's `claude/rp-quick` (383d94c), `crate::rpcity`:
+- **The map**: a taxi's pick-up for its driver (until the ride begins), the calls to the police, EMS and
+  taxi of the last 10 minutes, the rented home, with the job's point (styles Kerosene saw drawing).
+- **Handcuffs** (`cuffed`): the game's own flag on (`CUFF_PED`, `SET_ENABLE_HANDCUFFS`), and while on: no
+  car (taken out of one), nothing in hand, no attack, aim or jump.
+- **Orders** (`command=rp_*`, answered in `[rp] answer` as before): `rp_duty` (`on`), `rp_faction`,
+  `rp_faction_invite` / `rp_faction_rank` / `rp_faction_kick`, `rp_cuff` / `rp_uncuff` (`uid`, `name` or the
+  nearest), `rp_police_fine` (`amount`, `reason`), `rp_sms` (`to`, `text`), `rp_call` (`service`: police, ems,
+  taxi; `text`), `rp_taxi_duty` / `rp_taxi_call` / `rp_taxi_accept` (`id`) / `rp_taxi_end` / `rp_taxi_cancel`,
+  `rp_homes`, `rp_rent` (`id`, `days`), `rp_rent_end`, `rp_contacts`, `rp_contact_add` / `rp_contact_remove`.
+- **status.ini**: in `[rp]` `faction`, `faction_title`, `rank`, `rank_title`, `on_duty`, `cuffed`,
+  `cuffed_by`, `home_*`, `homes_days_max`, `taxi_*`, `sms_seq`, `dispatch_seq`; sections `[rp_taxi_call]`,
+  `[rp_dispatch]`, `[rp_sms]`, `[rp_home]`, `[rp_contact]`, `[rp_faction_member]`. An SMS and a call are said in
+  the chat too.
+- **The chat**: `/cuff [имя]`, `/uncuff [имя]`, `/fine <сумма> <причина>`, `/sms <паспорт> <текст>`,
+  `/911 <текст>`, `/ems <текст>`, `/taxi`.
+
 ### linkoarts.19: RP jobs, papers, the passport, the chat's commands
 
 - **The courier** (server-core's `jobs.rs`): `command=rp_job_start` (`job=courier`) and `rp_job_stop`; the

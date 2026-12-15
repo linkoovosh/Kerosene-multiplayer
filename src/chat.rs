@@ -162,7 +162,9 @@ pub fn send(ch: &str, text: &str) -> Result<(), String> {
 
 /// What `/help` says.
 pub const HELP: &str = "/s — крикнуть, /w — шёпотом, /me — действие, /do — обстановка, /try — попытка, \
-/b — не в роли; /pass [имя] — показать паспорт, /pay <паспорт> <сумма> — перевод, /give <сумма> — наличные рядом";
+/b — не в роли; /pass [имя] — показать паспорт, /pay <паспорт> <сумма> — перевод, /give <сумма> — наличные рядом; \
+/sms <паспорт> <текст>, /911 <текст> — полиция, /ems <текст> — медики, /taxi — вызвать такси; \
+полиция на службе: /cuff [имя], /uncuff [имя], /fine <сумма> <причина>";
 
 static CHAT_ORDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -190,6 +192,23 @@ pub fn command(rest: &str) -> Result<(), String> {
                 _ => said("usage", "/pay <паспорт> <сумма>"),
             };
         }
+        "cuff" => return rp_order("rp_cuff", &[("name", arg)]),
+        "uncuff" => return rp_order("rp_uncuff", &[("name", arg)]),
+        "fine" => {
+            let (amount, reason) = arg.split_once(char::is_whitespace).map_or((arg, ""), |(a, r)| (a, r.trim()));
+            return if amount.is_empty() || reason.is_empty() {
+                said("usage", "/fine <сумма> <причина>")
+            } else {
+                rp_order("rp_police_fine", &[("amount", amount), ("reason", reason)])
+            };
+        }
+        "sms" => {
+            let (to, text) = arg.split_once(char::is_whitespace).map_or((arg, ""), |(t, x)| (t, x.trim()));
+            return if to.is_empty() || text.is_empty() { said("usage", "/sms <паспорт> <текст>") } else { rp_order("rp_sms", &[("to", to), ("text", text)]) };
+        }
+        "911" | "police" => return rp_order("rp_call", &[("service", "police"), ("text", arg)]),
+        "ems" => return rp_order("rp_call", &[("service", "ems"), ("text", arg)]),
+        "taxi" => return rp_order("rp_taxi_call", &[]),
         "give" => {
             return match arg.split_whitespace().next() {
                 Some(amount) => rp_order("rp_give_cash", &[("amount", amount)]),
@@ -219,6 +238,8 @@ fn rp_order(cmd: &str, fields: &[(&str, &str)]) -> Result<(), String> {
             "self" => "Себе нельзя.",
             "busy" => "Подождите ответа на прошлую команду.",
             "downed" => "Без сознания нельзя.",
+            "no_reason" => "Нужна причина штрафа.",
+            "empty" => "Пустое сообщение.",
             _ => code.as_str(),
         };
         said(&code, text)

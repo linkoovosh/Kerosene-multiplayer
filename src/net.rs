@@ -1494,6 +1494,40 @@ fn handle(
             crate::rp::job(&message.payload);
             Ok(false)
         }
+        // LinkoArts: an RP server's city (`crate::rpcity`): the taxi, the factions, homes, the phone.
+        "taxi" => {
+            crate::rpcity::taxi(&message.payload, &crate::rp::my_name());
+            Ok(false)
+        }
+        "taxi_calls" => {
+            crate::rpcity::taxi_calls(&message.payload);
+            Ok(false)
+        }
+        "cuffed" => {
+            (log)(&format!("multi: cuffed: {}", message.payload.get("active").and_then(Value::as_bool) == Some(true)));
+            crate::rpcity::cuffed(&message.payload);
+            Ok(false)
+        }
+        "faction" => {
+            crate::rpcity::faction(&message.payload);
+            Ok(false)
+        }
+        "homes" => {
+            crate::rpcity::homes(&message.payload);
+            Ok(false)
+        }
+        "contacts" => {
+            crate::rpcity::contacts(&message.payload);
+            Ok(false)
+        }
+        "sms" => {
+            crate::rpcity::sms(&message.payload);
+            Ok(false)
+        }
+        "dispatch" => {
+            crate::rpcity::dispatch(&message.payload, Instant::now());
+            Ok(false)
+        }
         // LinkoArts: the RP character's fines unpaid (`crate::rp`).
         "fines" => {
             crate::rp::fines(&message.payload);

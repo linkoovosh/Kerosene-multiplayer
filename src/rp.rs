@@ -450,6 +450,8 @@ pub fn status_text(now: Instant) -> String {
                 line(&point)
             ));
         }
+        // The city's (`crate::rpcity`): the faction and the duty, cuffs, the home, the taxi.
+        t.push_str(&crate::rpcity::rp_keys());
 
         t.push_str(&format!(
             "life={}\nlife_left_s={}\ncan_hospital={}\nmedic_called={}\nmedic_price={}\nhospital_price={}\n",
@@ -480,6 +482,7 @@ pub fn status_text(now: Instant) -> String {
                 line(&l.other_name)
             ));
         }
+        t.push_str(&crate::rpcity::sections());
         for (id, title) in &s.job_kinds {
             t.push_str(&format!("[rp_job_kind]\nid={}\ntitle={}\n", line(id), line(title)));
         }
@@ -652,6 +655,9 @@ pub fn character(c: &Value) {
             end.2 = (was - now_total).max(0);
         }
     });
+    if is_rp() {
+        crate::rpcity::char_fields(c);
+    }
     if let Some(log) = log {
         money_log(&serde_json::json!({ "list": log }));
     }
@@ -792,7 +798,8 @@ pub fn life_payload(p: &Value) {
 pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> Result<(), String> {
     let get = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
     let amount = || get("amount").parse::<i64>().ok().filter(|a| (1..=100_000_000).contains(a)).ok_or_else(|| "bad_amount".to_string());
-    if !ORDERS.contains(&cmd) {
+    // The city's (`crate::rpcity`): checked there, sent and answered here.
+    if !ORDERS.contains(&cmd) && !cmd.starts_with("rp_") {
         return Err("unknown command".into());
     }
     state(|s| {
@@ -937,10 +944,19 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
                 }
                 ("hospital", serde_json::json!({}))
             }
-            _ => return Err("unknown command".into()),
+            other => match crate::rpcity::request(other, &get, &s.near) {
+                Some(r) => r?,
+                None => return Err("unknown command".into()),
+            },
         };
         payload["rid"] = Value::from(id);
         s.outbox.push_back((op, payload));
+        // A list asked for (homes, contacts, the faction) is answered by the list itself, no `ok`.
+        if matches!(op, "homes" | "contacts" | "faction") {
+            s.answer = format!("{id}:{cmd}:ok");
+            s.answer_text.clear();
+            return Ok(());
+        }
         s.waiting.push((id.to_string(), cmd.to_string(), now, op));
         Ok(())
     })
@@ -1021,7 +1037,7 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
         }
         // Money moved: its lines read again (a `char` with the new sums asks too; this, when the
         // server sends none).
-        if error.is_none() && matches!(cmd.as_str(), "rp_give_cash" | "rp_transfer" | "rp_deposit" | "rp_withdraw" | "rp_offer_answer" | "rp_revive" | "rp_hospital" | "rp_license_buy" | "rp_fine_pay") {
+        if error.is_none() && matches!(cmd.as_str(), "rp_give_cash" | "rp_transfer" | "rp_deposit" | "rp_withdraw" | "rp_offer_answer" | "rp_revive" | "rp_hospital" | "rp_license_buy" | "rp_fine_pay" | "rp_rent" | "rp_taxi_end") {
             s.log_want = true;
         }
         true
@@ -1048,6 +1064,7 @@ pub fn reviving(payload: Option<&Value>, now: Instant) {
 /// The session is over.
 pub fn reset() {
     state(|s| *s = State::default());
+    crate::rpcity::reset();
     job_moved();
 }
 
@@ -1116,6 +1133,21 @@ pub fn fines(payload: &Value) {
 /// The fiber: the shift's point (on the map), with the number that changes when it does.
 pub fn job_point() -> (u64, Option<([f32; 2], String)>) {
     state(|s| (JOB_REV.load(std::sync::atomic::Ordering::Relaxed), s.job.as_ref().map(|j| (j.at, j.point.clone()))))
+}
+
+/// The fiber: everything on the map now (kind, place, name): the job's point and the city's marks.
+pub fn marks(now: Instant) -> Vec<(&'static str, [f32; 2], String)> {
+    if !is_rp() {
+        return Vec::new();
+    }
+    let mut out: Vec<_> = job_point().1.into_iter().map(|(at, name)| ("job", at, name)).collect();
+    out.extend(crate::rpcity::marks(now));
+    out
+}
+
+/// This player's RP name (the city's taxi says which side of a ride they are).
+pub fn my_name() -> String {
+    state(|s| s.me.as_ref().map_or(String::new(), |m| format!("{} {}", m.first_name, m.last_name).trim().to_string()))
 }
 
 /// `passport {from, name, first_name, last_name, passport, born, age, sex}`: another player showed
@@ -1313,8 +1345,30 @@ mod tests {
         assert!(answered(&json!({ "op": "transfer", "rid": rid, "message": "Нет такого паспорта." }), Some("no_passport")));
         let chat = crate::chat::status_text(true);
         assert!(chat.contains("Нет такого паспорта.") && chat.contains("/pay <паспорт> <сумма>") && chat.contains("Не хватает денег."), "{chat}");
+        // The city's commands: cuffs and a fine to the nearest, an SMS, the services.
+        let _ = drain();
+        assert_eq!(crate::chat::send("near", "/cuff"), Ok(()));
+        assert_eq!(crate::chat::send("near", "/fine 300 Парковка у пожарного гидранта"), Ok(()));
+        assert_eq!(crate::chat::send("near", "/sms 777888 Где ты?"), Ok(()));
+        assert_eq!(crate::chat::send("near", "/911 Стреляют у пристани"), Ok(()));
+        assert_eq!(crate::chat::send("near", "/fine 300"), Err("usage".into()));
+        let ops: Vec<(&str, Value)> = drain().into_iter().map(|(op, mut v)| {
+            v.as_object_mut().map(|o| o.remove("rid"));
+            (op, v)
+        }).collect();
+        assert_eq!(ops, vec![
+            ("cuff", json!({ "uid": "u2" })),
+            ("police_fine", json!({ "uid": "u2", "amount": 300, "reason": "Парковка у пожарного гидранта" })),
+            ("sms", json!({ "to": "777888", "text": "Где ты?" })),
+            ("call", json!({ "service": "police", "text": "Стреляют у пристани" })),
+        ]);
+        // The city's keys in [rp], its marks with the job's.
+        crate::rpcity::char_fields(&json!({ "home": { "id": "h", "name": "Дом", "pos": [1.0, 2.0, null] } }));
+        assert!(status_text(now).contains("cuffed=0\ncuffed_by=\nhome_id=h\nhome_name=Дом\n"));
+        assert!(marks(now).contains(&("home", [1.0, 2.0], "Дом".to_string())));
         // Off an RP server a `/` is only text.
         reset();
+        assert!(marks(now).is_empty());
         crate::chat::clear();
         assert_eq!(crate::chat::send("near", "/me машет"), Ok(()));
         assert_eq!(crate::chat::outgoing(), vec![json!({ "ch": "near", "text": "/me машет" })]);
