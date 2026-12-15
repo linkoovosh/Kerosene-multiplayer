@@ -42,6 +42,8 @@ mod ems_act;
 mod look_act;
 mod hook_keys;
 mod biz_act;
+// LinkoArts: the car's radio as it was across a character swap (`crate::radio`).
+mod radio_act;
 
 // ---- Win32 -----------------------------------------------------------------
 
@@ -5505,6 +5507,7 @@ unsafe extern "system" fn script_main() {
     let mut rp = rp_act::RpAct::default();
     // LinkoArts: «Мои облики» through Modmee's look entry (`crate::lookbook`).
     let mut looks = look_act::LookAct::default();
+    let mut radio = radio_act::RadioAct::default();
     // LinkoArts: ViceHook's console and plugin reload, off on a server locked against menus.
     let mut hook_keys = unsafe { hook_keys::HookKeys::new(hook, story_debug::DIR.get().map(|p| p.as_path())) };
     let mut next_keys = Instant::now();
@@ -5539,6 +5542,8 @@ unsafe extern "system" fn script_main() {
         if !crate::saves::solo() {
             unsafe { looks.tick(hook, shared, now) };
         }
+        // Every frame, solo and online: the swap is seen the frame it happens.
+        unsafe { radio.tick(hook, now) };
         if now >= next_keys {
             next_keys = now + Duration::from_millis(500);
             // From the greeting on (signing in, making an RP character), not only in a lobby.

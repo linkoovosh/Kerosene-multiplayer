@@ -63,6 +63,7 @@ pub mod nitro;
 pub mod police;
 pub mod crime;
 pub mod jobs;
+pub mod radio;
 pub mod ws;
 
 #[cfg(windows)]
