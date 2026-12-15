@@ -9,7 +9,12 @@
 //! * `coords` — the player's place, heading, health, and the screen's fade;
 //! * `tp <x> <y> [z]` — to a place, the ground found there (`perks_act`'s teleport);
 //! * `script <name>` — whether a script of that name exists (`DOES_SCRIPT_WITH_NAME_HASH_EXIST`);
-//! * `money` — the game's four balances (`wallet`); `setmoney <n>` — set as the server's would be.
+//! * `money` — the game's four balances (`wallet`); `setmoney <n>` — set as the server's would be;
+//!   `setmoneyraw <cash> <bank> <stash>` — each as it is (the online base's money);
+//! * `exit <id>` — `_REQUEST_THREAD_EXIT` (a thread asked to end itself);
+//! * `save <n>` — `_QUEUE_SAVEGAME_OPERATION(n)`; `savestatus <n>` — `_GET_STATUS_OF_SAVEGAME_OPERATION`.
+//!
+//! The threads are logged with their script's name hash (`_GET_HASH_OF_THREAD`).
 //!
 //! Off by default: nothing here runs on a player's game. On a server with accounts (the official
 //! one) the orders are never obeyed, whatever settings.ini says: they would get round F5's locks
@@ -22,6 +27,10 @@ const SCRIPT_THREAD_ITERATOR_GET_NEXT_THREAD_ID: u64 = 0x817C_8283_C31C_04E9;
 const IS_THREAD_ACTIVE: u64 = 0x2705_9BE8_B916_51C9;
 const TERMINATE_THREAD: u64 = 0xBF15_E5AD_7812_AD51;
 const SET_MISSION_FLAG: u64 = 0xA57D_0A7C_46C5_70F5;
+const GET_HASH_OF_THREAD: u64 = 0xCA4D_7C2F_8DB3_4762;
+const REQUEST_THREAD_EXIT: u64 = 0xA852_9B93_821B_9BCE;
+const QUEUE_SAVEGAME_OPERATION: u64 = 0x25B9_A814_D864_F969;
+const GET_STATUS_OF_SAVEGAME_OPERATION: u64 = 0x086A_C7EA_E4F9_A5D4;
 const DOES_SCRIPT_WITH_NAME_HASH_EXIST: u64 = 0x609D_7D7B_5CB1_768B;
 const IS_SCREEN_FADED_IN: u64 = 0x0430_B50D_C806_5BD9;
 const EVERY: Duration = Duration::from_secs(5);
@@ -75,6 +84,12 @@ impl StoryDebug {
         ids
     }
 
+    /// A thread as `id:hash` (its script's name hash).
+    unsafe fn named(hook: &Hook, id: u64) -> String {
+        let hash = unsafe { cell(hook, GET_HASH_OF_THREAD, &[id]) } as u32;
+        format!("{id}:{hash:08X}")
+    }
+
     pub(super) unsafe fn tick(
         &mut self,
         hook: &Hook,
@@ -96,6 +111,7 @@ impl StoryDebug {
             let gone: Vec<u64> = self.threads.iter().copied().filter(|i| !ids.contains(i)).collect();
             if !new.is_empty() || !gone.is_empty() {
                 let p = if ped.valid() { unsafe { coords(hook, ped) } } else { [0.0; 3] };
+                let new: Vec<String> = new.iter().map(|i| unsafe { Self::named(hook, *i) }).collect();
                 log_line(
                     hook,
                     &format!(
@@ -135,7 +151,7 @@ impl StoryDebug {
                         .iter()
                         .map(|i| {
                             let on = unsafe { cell(hook, IS_THREAD_ACTIVE, &[*i, 0]) } & 0xFF != 0;
-                            format!("{i}{}", if on { "" } else { "(off)" })
+                            format!("{}{}", unsafe { Self::named(hook, *i) }, if on { "" } else { "(off)" })
                         })
                         .collect();
                     format!("{} threads: {}", ids.len(), list.join(" "))
@@ -146,6 +162,32 @@ impl StoryDebug {
                         format!("terminated thread {id}")
                     }
                     None => "terminate <id>".into(),
+                },
+                "exit" => match num(0) {
+                    Some(id) => {
+                        unsafe { call(hook, REQUEST_THREAD_EXIT, &[id as u64]) };
+                        format!("asked thread {id} to exit")
+                    }
+                    None => "exit <id>".into(),
+                },
+                "save" => {
+                    let n = num(0).unwrap_or(0.0) as i64 as u64;
+                    let ok = unsafe { cell(hook, QUEUE_SAVEGAME_OPERATION, &[n]) } & 0xFF != 0;
+                    format!("savegame operation {n} queued: {ok}")
+                }
+                "savestatus" => {
+                    let n = num(0).unwrap_or(0.0) as i64 as u64;
+                    let status = unsafe { cell(hook, GET_STATUS_OF_SAVEGAME_OPERATION, &[n]) } as u32 as i32;
+                    format!("savegame operation {n} status {status}")
+                }
+                "setmoneyraw" => match (num(0), num(1), num(2)) {
+                    (Some(c), Some(b), Some(t)) => {
+                        let cash = unsafe { wallet.set_cash(c as i64) };
+                        let bank = unsafe { wallet.set_bank(b as i64) };
+                        let stash = unsafe { wallet.set_stash(t as i64) };
+                        format!("cash {cash:?} bank {bank:?} stash {stash:?}; now {:?}", unsafe { wallet.balances() })
+                    }
+                    _ => "setmoneyraw <cash> <bank> <stash>".into(),
                 },
                 "missionflag" => {
                     let on = num(0).unwrap_or(0.0) != 0.0;
