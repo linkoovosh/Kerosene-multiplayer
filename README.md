@@ -10,6 +10,30 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.30: RP places seen in the world again; refusals said; one's own house; E is the place's
+
+The owner's test of .29's merged RP (16.12, server e2e4029, build 0.48.33):
+- **No sign or ring was seen anywhere.** The camera's rotation was read as radians while the game's
+  headings are degrees: the way the camera looks is now the reading of the two that has the player ahead
+  of it (`places_act::ahead_toward`; the police's searchlight too); the log says once which it is. Signs
+  are seen from 150 m (whole to 100 m, larger near), with a column of the place's colour down to the point
+  where E works; a wall within 2 m of a sign does not hide it. A sign within 20 m unseen for 3 s says why
+  in the log (`places: the sign of … not drawn: behind the camera | off the screen | something between`).
+- **The point on the ground**: the server's height when it gives one; else the lowest surface under the
+  place (the sky down, surface under surface): a glass awning at 8.7 m is not the street. A place inside a
+  building stays there: its coordinates are the server's.
+- **Refusals said**: every `error` of a place's key or an F10 order is Home's notice and the game's own
+  notification, with the server's text (`answer=` as before).
+- **One's own property**: its place offers the owner's page (E: «ваш дом: налог, продажа, гараж»,
+  `open=property`, `open_id`); bought, sold or refused `owned`: the list is asked again. (F10 maps
+  `open=property` to its page.)
+- **E is the place's**: in the ring of a place whose key is E, on foot, the game's enter-a-vehicle
+  controls are held off (E broke a car's window there).
+- **The prompt** is at the bottom middle, off Home's notices.
+- Not the mod's (F10/Home): the rules' numbering and scroll, the appearance step after registration,
+  «Купить» pressed twice, the mouse wheel, the date field.
+- Checked: 350 unit tests. In game: to check — all of it.
+
 ### linkoarts.29: the RP's branches together: police tools and departments, complaints, fire and rangers, EMS, crime, businesses, civil jobs, ranks, the city's life, the state; nitro on a key
 
 Nine RP branches of the mod, each made against its own server branch and contract (the notes'
