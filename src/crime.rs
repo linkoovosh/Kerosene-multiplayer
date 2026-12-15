@@ -279,9 +279,9 @@ mod tests {
         assert!(!answered(&json!({ "op": "x", "open": "crime market\nopen=bank" })));
         assert!(crate::places::rp_keys().starts_with("open=\n"));
         assert!(answered(&json!({ "op": "market", "rid": "2", "open": "crime_market" })));
-        assert_eq!(crate::places::rp_keys(), "open=crime_market\nopen_seq=1\n");
+        assert_eq!(crate::places::rp_keys(), "open=crime_market\nopen_seq=1\nopen_id=\n");
         assert!(answered(&json!({ "op": "gang_stash", "open": "crime_stash" })));
-        assert_eq!(crate::places::rp_keys(), "open=crime_stash\nopen_seq=2\n");
+        assert_eq!(crate::places::rp_keys(), "open=crime_stash\nopen_seq=2\nopen_id=\n");
         crate::places::reset();
     }
 

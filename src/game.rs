@@ -39,6 +39,7 @@ mod fire_act;
 mod ems_act;
 mod look_act;
 mod hook_keys;
+mod biz_act;
 
 // ---- Win32 -----------------------------------------------------------------
 
@@ -5737,6 +5738,9 @@ unsafe fn tick(
     part_done(18, &mut part_at);
     // LinkoArts: the progress kept on the server, and the player put back where they left.
     unsafe { progress.tick(hook, shared, spawner, perks, ped, now) };
+    // LinkoArts: what a thing bought at an RP business does (`crate::rpbiz`): health, armour, a
+    // repair, a weapon.
+    unsafe { biz_act::tick(hook, spawner, perks, ped, now) };
     // LinkoArts: an RP server's knockout, hospital and jail (`crate::rp`).
     unsafe { rp.tick(hook, perks, ped, now) };
     // LinkoArts: a car's nitro on an RP server (`crate::nitro`).

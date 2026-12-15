@@ -70,7 +70,7 @@ const SNAPSHOT_EVERY: Duration = Duration::from_secs(5);
 /// Weapons looked for in one pass.
 const SCAN_A_PASS: usize = 24;
 
-fn weapon_hashes() -> Vec<u32> {
+pub(super) fn weapon_hashes() -> Vec<u32> {
     WEAPON_LIST
         .lines()
         .filter_map(|l| l.split('|').next()?.trim().strip_prefix("0x").and_then(|h| u32::from_str_radix(h, 16).ok()))
@@ -648,7 +648,7 @@ impl ProgressAct {
 }
 
 /// The armour: vital 1, while the ped has a max for it.
-unsafe fn armour(hook: &Hook, ped: Entity) -> i32 {
+pub(super) unsafe fn armour(hook: &Hook, ped: Entity) -> i32 {
     let [a, b] = ped.cells();
     let max = f32::from_bits(unsafe { cell(hook, nid::VI_GET_PED_VITAL_MAX, &[a, b, ARMOUR_VITAL]) } as u32);
     if max.is_nan() || max <= 0.0 {
@@ -660,7 +660,7 @@ unsafe fn armour(hook: &Hook, ped: Entity) -> i32 {
 
 /// Armour back on: the player's armour profile (which gives vital 1 a max where it can), then
 /// the value. A ped the profile gives no max to (it needs a vest) gets none: said in the log.
-unsafe fn set_armour(hook: &Hook, ped: Entity, value: i32) {
+pub(super) unsafe fn set_armour(hook: &Hook, ped: Entity, value: i32) {
     let [a, b] = ped.cells();
     let max = |hook: &Hook| f32::from_bits(unsafe { cell(hook, nid::VI_GET_PED_VITAL_MAX, &[a, b, ARMOUR_VITAL]) } as u32);
     if max(hook).is_nan() || max(hook) <= 0.0 {

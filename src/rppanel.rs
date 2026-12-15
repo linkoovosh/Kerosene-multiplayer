@@ -349,9 +349,11 @@ pub fn request(cmd: &str, fields: &[(String, String)]) -> Option<(&'static str, 
             continue;
         }
         let v = v.trim();
+        // A garage's car is a number to the server (`vehicle_spawn {id: 7}`); a property is its name.
+        let number = NUMBERS.contains(&k.as_str()) || (k == "id" && cmd.starts_with("rp_vehicle_"));
         payload[k.as_str()] = if k == "on" {
             json!(matches!(v, "1" | "yes" | "true" | "on"))
-        } else if (NUMBERS.contains(&k.as_str()) || crate::rpems::NUMBERS.contains(&k.as_str())) && let Ok(n) = v.parse::<i64>() {
+        } else if (number || crate::rpems::NUMBERS.contains(&k.as_str())) && let Ok(n) = v.parse::<i64>() {
             json!(n)
         } else {
             json!(v)
@@ -424,6 +426,8 @@ mod tests {
         let f = |p: &[(&str, &str)]| p.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
         assert_eq!(request("rp_property_tax", &f(&[("id", "flat1"), ("days", "7")])), Some(("property_tax", json!({ "id": "flat1", "days": 7 }))));
         assert_eq!(request("rp_silent", &f(&[("on", "1")])), Some(("silent", json!({ "on": true }))));
+        assert_eq!(request("rp_vehicle_spawn", &f(&[("id", "7")])), Some(("vehicle_spawn", json!({ "id": 7 }))));
+        assert_eq!(request("rp_property_buy", &f(&[("id", "7")])), Some(("property_buy", json!({ "id": "7" }))));
         assert_eq!(request("rp_case_book", &f(&[("uid", "u2"), ("charges", "1.1,2.3")])), Some(("case_book", json!({ "uid": "u2", "charges": "1.1,2.3" }))));
         assert_eq!(request("rp_exam_answer", &f(&[("q", "2"), ("id", "b")])), Some(("exam_answer", json!({ "q": 2, "id": "b" }))));
         assert_eq!(request("rp_nothing", &[]), None);

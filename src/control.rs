@@ -122,9 +122,22 @@ pub fn parse(text: &str) -> Option<Request> {
             _ => val,
         };
         let val = val.trim().trim_matches('"').trim().to_string();
-        match key.trim().to_ascii_lowercase().as_str() {
-            "id" => id = val,
-            "command" => command = val,
+        let key = key.trim().to_ascii_lowercase();
+        // LinkoArts: the first `id` is the order's own. F10 writes `id = <the order>`, `command = …`
+        // and then the order's keys, and an RP order has an `id` among them (a property, a fine, a
+        // business): it is one of the order's fields, not the order's id over again.
+        if key == "id" && id.is_empty() {
+            id = val;
+            continue;
+        }
+        if key == "command" {
+            command = val;
+            continue;
+        }
+        // An RP order takes every key of its own, those other orders read too (`item`, `uid`,
+        // `text` as typed).
+        fields.push((key.clone(), if key == "text" { said.clone() } else { val.clone() }));
+        match key.as_str() {
             "code" => code = val,
             "room" => room = val,
             "node" => node = val,
@@ -138,7 +151,7 @@ pub fn parse(text: &str) -> Option<Request> {
             "ch" => ch = val,
             "cmd" => cmd = val,
             "uid" => uid = val,
-            other => fields.push((other.to_string(), val)),
+            _ => {}
         }
     }
     if id.is_empty() || id.chars().count() > 64 || id.chars().any(char::is_control) {
@@ -756,6 +769,22 @@ mod tests {
         assert_eq!(
             order("id=5\ncommand=rp_offer_answer\noffer=9\nyes=1\n"),
             Ok(Order::Rp { cmd: "rp_offer_answer".into(), fields: vec![("offer".into(), "9".into()), ("yes".into(), "1".into())] })
+        );
+        // F10 writes the order's id first, then the order's own keys: an `id` among them (a
+        // business, a property), an `item`, a `uid`, a `text` are the order's fields.
+        let asked = parse("id = 1797300000123\r\ncommand = rp_goods_buy\r\nid = shop_ocean\r\ngood = medkit\r\nqty = 2\r\n").unwrap();
+        assert_eq!(asked.id, "1797300000123");
+        assert_eq!(
+            asked.order,
+            Ok(Order::Rp { cmd: "rp_goods_buy".into(), fields: vec![("id".into(), "shop_ocean".into()), ("good".into(), "medkit".into()), ("qty".into(), "2".into())] })
+        );
+        assert_eq!(
+            order("id=7\ncommand=rp_item_use\nitem=medkit\n"),
+            Ok(Order::Rp { cmd: "rp_item_use".into(), fields: vec![("item".into(), "medkit".into())] })
+        );
+        assert_eq!(
+            order("id=8\ncommand=rp_sms\nuid=u2\nto=654321\ntext=Где ты; жду\n"),
+            Ok(Order::Rp { cmd: "rp_sms".into(), fields: vec![("uid".into(), "u2".into()), ("to".into(), "654321".into()), ("text".into(), "Где ты; жду".into())] })
         );
         assert_eq!(
             order("id=6\ncommand=rp_char_create\nfirst_name=Иван\nlast_name=Петров\nborn=1990-05-12\nsex=m\n"),
