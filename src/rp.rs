@@ -129,6 +129,8 @@ struct State {
     /// The character (`None`: none chosen yet) and whether the account has none at all.
     me: Option<Char>,
     need_char: bool,
+    /// LinkoArts: the look of the build's RP windows, as the server says (`[ui] style`: `stencil`, `state`).
+    ui_style: String,
     medic_called: bool,
     medic_price: Option<i64>,
     hospital_price: Option<i64>,
@@ -278,6 +280,7 @@ pub fn welcome(payload: Option<&Value>) {
         }
         s.rp = rp;
         if let Some(p) = &prices {
+            s.ui_style = text_of(p, "ui_style");
             for (key, slot) in [("revive_fee", &mut s.medic_price), ("hospital_fee", &mut s.hospital_price)] {
                 if let Some(v) = p.get(key).and_then(Value::as_i64) {
                     *slot = Some(v);
@@ -548,6 +551,7 @@ pub fn status_text(now: Instant) -> String {
             t.push_str(&format!("{k}={}\n", line(v)));
         }
         t.push_str(&format!("cash={}\nbank={}\ntransfer_left={}\n", num(me.cash), num(me.bank), num(me.transfer_left)));
+        t.push_str(&format!("ui_style={}\n", line(&s.ui_style)));
         // Papers (server-core `papers.rs`) and the shift (`jobs.rs`), F10's «Документы» and «Работа».
         t.push_str(&format!("licenses={}\nfines_due={}\n", me.licenses.as_ref().map_or(String::new(), |l| l.join(",")), num(me.fines_due)));
         if !s.job_kinds.is_empty() || s.job.is_some() || s.job_ended.is_some() {
@@ -1981,6 +1985,20 @@ mod tests {
         // A `char` with nothing changed asks for nothing (the server sends one with each log).
         character(&json!({ "cash": 800 }));
         assert_eq!(take_outgoing_at(at(30_000)), None);
+        reset();
+    }
+
+    #[test]
+    fn the_servers_look_of_the_windows_reaches_the_build() {
+        let _perks = crate::perks::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        reset();
+        welcome(Some(&json!({ "mode": "rp", "rp": { "ui_style": "state" } })));
+        assert!(status_text(now).contains("\nui_style=state\n"));
+        // A server that says none: the line is empty, and the build draws its default.
+        welcome(Some(&json!({ "mode": "rp", "rp": {} })));
+        assert!(status_text(now).contains("\nui_style=\n"));
         reset();
     }
 
