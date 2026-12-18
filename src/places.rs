@@ -284,6 +284,11 @@ pub fn map_kind(kind: &str) -> &'static str {
         "bank" => "bank",
         "shop" | "license" | "exam" | "business" => "shop",
         "apply" | "court" => "place",
+        // LinkoArts RP's look: the criminal world's places apart (the server's crime kinds), each
+        // with the icon of what goes on there.
+        "gang" | "gang_base" | "mafia" | "turf" | "war" | "incident" => "crime",
+        "market" | "drop" | "van" => "crime_money",
+        "heist" => "heist",
         _ => "place",
     }
 }
@@ -502,6 +507,16 @@ pub fn take_used() -> Option<(&'static str, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_criminal_worlds_places_are_a_kind_of_their_own_on_the_map() {
+        assert_eq!(map_kind("turf"), "crime");
+        assert_eq!(map_kind("gang_base"), "crime");
+        assert_eq!(map_kind("market"), "crime_money");
+        assert_eq!(map_kind("heist"), "heist");
+        assert_eq!(map_kind("atm"), "bank");
+        assert_eq!(map_kind("courier"), "job");
+    }
 
     #[test]
     fn the_place_stood_in_is_told_to_the_build_and_done_from_it() {

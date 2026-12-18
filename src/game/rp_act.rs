@@ -68,6 +68,11 @@ fn mark_style(kind: &str) -> (&'static str, Option<&'static str>) {
         "bank" => ("blip_style_store", Some("blip_cash")),
         "shop" => ("blip_style_store", None),
         "place" => ("blip_style_activity", None),
+        // LinkoArts RP's look: the criminal world in the mission's style with the banner's skull,
+        // its money and its raids by their own icons (all seen drawing in game, `kBlipIcons`).
+        "crime" => ("blip_style_mission", Some("blip_emoji_skull")),
+        "crime_money" => ("blip_style_mission", Some("blip_cash")),
+        "heist" => ("blip_style_mission", Some("blip_weapon_pistol")),
         _ => ("blip_style_waypoint", None),
     }
 }

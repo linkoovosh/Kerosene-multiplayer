@@ -235,6 +235,10 @@ fn tint(kind: &str) -> u32 {
     if crate::rp::is_rp() && matches!(kind, "job" | "place") {
         return ink::RP_ACCENT & 0xFFFF_FF00;
     }
+    // The criminal world: red.
+    if matches!(kind, "crime" | "crime_money" | "heist") {
+        return 0xE0_38_3E_00;
+    }
     match kind {
         "job" => 0xF0_6E_B4_00,
         "rent" | "property" => 0x3F_D1_C2_00,
