@@ -44,6 +44,11 @@ pub fn welcome(payload: Option<&Value>) {
     ENDED.store(0, Ordering::Relaxed);
 }
 
+/// Research only (`story_debug`'s `storyoff`): off or on with no server.
+pub fn force(off: bool) {
+    OFF.store(off, Ordering::Relaxed);
+}
+
 pub fn is_off() -> bool {
     OFF.load(Ordering::Relaxed)
 }

@@ -6,6 +6,7 @@
 //! * `threads` — every thread id now, and whether it is active;
 //! * `terminate <id>` — `TERMINATE_THREAD`;
 //! * `missionflag <0|1>` — `SET_MISSION_FLAG`;
+//! * `storyoff <0|1>` — the story kept off as on an RP server (`crate::story`);
 //! * `coords` — the player's place, heading, health, and the screen's fade;
 //! * `tp <x> <y> [z]` — to a place, the ground found there (`perks_act`'s teleport);
 //! * `script <name>` — whether a script of that name exists (`DOES_SCRIPT_WITH_NAME_HASH_EXIST`);
@@ -189,6 +190,12 @@ impl StoryDebug {
                     }
                     _ => "setmoneyraw <cash> <bank> <stash>".into(),
                 },
+                // The story kept off as an RP server would (`crate::story`), with no server.
+                "storyoff" => {
+                    let off = num(0).unwrap_or(1.0) != 0.0;
+                    crate::story::force(off);
+                    format!("story off {off}")
+                }
                 "missionflag" => {
                     let on = num(0).unwrap_or(0.0) != 0.0;
                     unsafe { call(hook, SET_MISSION_FLAG, &[u64::from(on)]) };
