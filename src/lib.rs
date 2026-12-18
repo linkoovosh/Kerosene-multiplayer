@@ -53,6 +53,7 @@ pub mod saves;
 pub mod modules;
 pub mod looks;
 pub mod lead;
+pub mod story;
 pub mod lookbook;
 pub mod perks;
 pub mod progress;

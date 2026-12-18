@@ -1406,6 +1406,7 @@ fn handle(
             crate::progress::set_spawn(message.payload.get("spawn"));
             crate::pack::wanted(message.payload.get("pack"));
             crate::rp::welcome(Some(&message.payload));
+            crate::story::welcome(Some(&message.payload));
             (log)(&format!("multi: the server greets: {}", welcome.server));
             shared.update(|s| {
                 let key = s.account.key.clone();
@@ -1979,6 +1980,7 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
     let Some(welcome) = welcome else {
         crate::pack::wanted(None);
         crate::rp::welcome(None);
+        crate::story::welcome(None);
         shared.update(|s| s.account.offline());
         crate::progress::signed_out();
         crate::money::reset();
@@ -2082,6 +2084,7 @@ fn wait_welcome(ws: &mut Ws, within: Duration) -> Result<Option<Welcome>, String
                     crate::progress::set_spawn(message.payload.get("spawn"));
                     crate::pack::wanted(message.payload.get("pack"));
                     crate::rp::welcome(Some(&message.payload));
+            crate::story::welcome(Some(&message.payload));
                     // A new greeting: the server says again whether a shift goes on.
                     crate::uniform::reset();
                     return Ok(Some(Welcome::parse(&message.payload)));
