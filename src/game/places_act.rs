@@ -229,7 +229,13 @@ fn height_of(p: &Place) -> f32 {
 
 /// A colour by the place's kind (`0xRRGGBBAA`, the alpha given apart).
 fn tint(kind: &str) -> u32 {
-    match crate::places::map_kind(kind) {
+    let kind = crate::places::map_kind(kind);
+    // LinkoArts RP's look: jobs and the city's places in the banner's orange; the services keep
+    // their own colours, which say what they are.
+    if crate::rp::is_rp() && matches!(kind, "job" | "place") {
+        return ink::RP_ACCENT & 0xFFFF_FF00;
+    }
+    match kind {
         "job" => 0xF0_6E_B4_00,
         "rent" | "property" => 0x3F_D1_C2_00,
         "ems" => 0x6E_C6_FF_00,
@@ -614,20 +620,23 @@ unsafe fn column(hook: &Hook, view: &View, at: [f32; 2], z: f32, top: f32, rgba:
 /// each other, 16.12).
 unsafe fn prompt(hook: &Hook, key: &str, what: &str, progress: f32, done: bool) {
     let (left, top, width, height) = (0.36, 0.835, 0.28, 0.058);
+    // On an RP server in its banner's look: black glass, an orange bar and key cap.
+    let rp = crate::rp::is_rp();
+    let (cap, cap_ink) = if rp { (ink::RP_ACCENT, ink::RP_INK) } else { (0xE9EEF7F0, 0x080B12FF) };
     unsafe {
-        rect(hook, left, top, width, height, ink::GLASS);
-        rect(hook, left, top, 0.0032, height, ink::ACCENT);
+        rect(hook, left, top, width, height, ink::glass());
+        rect(hook, left, top, if rp { 0.0048 } else { 0.0032 }, height, ink::accent());
         // The key's cap.
         let (kx, ky, kw, kh) = (left + 0.014, top + 0.011, 0.024, 0.036);
-        rect(hook, kx, ky, kw, kh, 0xE9EEF7F0);
-        text(hook, key, kx + kw * 0.5, ky + 0.004, 0.024, 0x080B12FF, 1);
+        rect(hook, kx, ky, kw, kh, cap);
+        text(hook, key, kx + kw * 0.5, ky + 0.004, 0.024, cap_ink, 1);
         let line = if done { "Готово".to_string() } else { what.to_string() };
         text(hook, &line, kx + kw + 0.012, top + 0.017, 0.0175, ink::TEXT, 0);
         // How long it is held.
         let (bx, by, bw) = (left + 0.014, top + height - 0.008, width - 0.028);
         rect(hook, bx, by, bw, 0.0035, ink::LINE);
         let fill = if done { bw } else { bw * progress };
-        rect(hook, bx, by, fill, 0.0035, if done { ink::OK } else { ink::ACCENT });
+        rect(hook, bx, by, fill, 0.0035, if done { ink::OK } else { ink::accent() });
     }
 }
 

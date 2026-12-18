@@ -8263,6 +8263,18 @@ mod ink {
     pub const OK: u32 = 0x54D68AFF;
     pub const WARN: u32 = 0xFFB65CFF;
     pub const BAD: u32 = 0xFF6E6EFF;
+    /// LinkoArts RP's look (the server banner's): orange on black, the build's windows' own.
+    pub const RP_ACCENT: u32 = 0xFF7A00FF;
+    pub const RP_GLASS: u32 = 0x0B0B0CE0;
+    pub const RP_INK: u32 = 0x0B0B0CFF;
+
+    /// The accent and the glass of what the mod draws: the banner's on an RP server.
+    pub fn accent() -> u32 {
+        if crate::rp::is_rp() { RP_ACCENT } else { ACCENT }
+    }
+    pub fn glass() -> u32 {
+        if crate::rp::is_rp() { RP_GLASS } else { GLASS }
+    }
 }
 
 unsafe fn hud(hook: &Hook, shared: &Shared) {
