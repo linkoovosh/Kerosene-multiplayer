@@ -582,6 +582,7 @@ pub fn status_text(now: Instant) -> String {
         let job_place = s.job.as_ref().map(place_of);
         t.push_str(&crate::places::job_keys(job_place.as_ref(), s.job.as_ref().map(|j| (j.step.as_str(), j.hint.as_str()))));
         t.push_str(&crate::places::rp_keys());
+        t.push_str(&crate::places::here_keys());
         t.push_str(&crate::fire::rp_keys());
         t.push_str(&crate::rppanel::rp_keys());
         t.push_str(&crate::rpems::rp_keys(now));
@@ -999,9 +1000,16 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
     if !ORDERS.contains(&cmd) && !cmd.starts_with("rp_") {
         return Err("unknown command".into());
     }
-    // A mark on the map (`crate::places`), F10 0.48.26: answered at once, nothing sent.
-    if cmd == "rp_mark" {
-        let r = if is_rp() { crate::places::mark(&get("what"), &get("id")) } else { Err("not_rp".into()) };
+    // A mark on the map (`crate::places`), F10 0.48.26, and the place stood in done from the
+    // build's «Взаимодействие»: answered at once (the place's own op, if any, goes as the key's).
+    if cmd == "rp_mark" || cmd == "rp_place_use" {
+        let r = if !is_rp() {
+            Err("not_rp".into())
+        } else if cmd == "rp_mark" {
+            crate::places::mark(&get("what"), &get("id"))
+        } else {
+            crate::places::use_here(&get("id"))
+        };
         state(|s| {
             s.answer = match &r {
                 Ok(()) => format!("{id}:{cmd}:ok"),

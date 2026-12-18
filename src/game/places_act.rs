@@ -522,6 +522,7 @@ impl PlacesAct {
     /// The key of the place the player is in: held, its progress in the corner, the place's op sent
     /// at its end. The scenario to play while it is held (`point.anim`), if one fits.
     unsafe fn key(&mut self, hook: &Hook, ped: Entity, inside: Option<Place>, paused: bool, now: Instant) -> Option<u32> {
+        crate::places::set_here(inside.as_ref());
         let Some(p) = inside else {
             self.hold = None;
             self.let_go = false;

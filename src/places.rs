@@ -90,6 +90,9 @@ struct State {
     open: String,
     open_id: String,
     open_seq: u64,
+    /// LinkoArts: the place the player stands in (the fiber says), for the build's «Взаимодействие»
+    /// with objects (`[rp] here_*`, `rp_place_use`).
+    here: Option<Place>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -400,8 +403,45 @@ pub fn prompt_line(u: &Use) -> String {
 
 /// `[rp]`'s `open` (a page Home / F10 opens: `bank`, `licenses`, `car_shop`, `biz`), `open_seq`,
 /// and `open_id`: the place it was opened at (a business: whose card `[rp_biz_card]` is to be).
+/// [`here_keys`], `here_*`: the place the player stands in with something to do there (its id, its kind as the
+/// map has it, its name, what is done there, the key).
 pub fn rp_keys() -> String {
     state(|s| format!("open={}\nopen_seq={}\nopen_id={}\n", s.open, s.open_seq, s.open_id))
+}
+
+/// `[rp]`'s `here_*` (see [`rp_keys`]).
+pub fn here_keys() -> String {
+    state(|s| {
+        let mut t = String::new();
+        let here = s.here.as_ref().and_then(|p| p.use_.as_ref().map(|u| (p, u)));
+        let (id, kind, name, what, key) = match here {
+            Some((p, u)) => (p.id.as_str(), map_kind(&p.kind), p.name.as_str(), u.prompt.as_str(), u.key.as_str()),
+            None => ("", "", "", "", ""),
+        };
+        for (k, v) in [("here_id", id), ("here_kind", kind), ("here_name", name), ("here_what", what), ("here_key", key)] {
+            t.push_str(&format!("{k}={}\n", line(v)));
+        }
+        t
+    })
+}
+
+/// The fiber: the place the player stands in now (`None`: none).
+pub fn set_here(p: Option<&Place>) {
+    state(|s| {
+        if s.here.as_ref().map(|h| &h.id) != p.map(|p| &p.id) {
+            s.here = p.cloned();
+        }
+    });
+}
+
+/// `rp_place_use {id}` (the build's «Взаимодействие»): the place the player stands in done as if
+/// its key were held to the end; the server checks the distance as it does for the key.
+pub fn use_here(id: &str) -> Result<(), String> {
+    let here = state(|s| s.here.clone());
+    let Some(p) = here.filter(|p| p.id == id) else { return Err("too_far".into()) };
+    let Some(u) = p.use_.as_ref() else { return Err("nothing_here".into()) };
+    used(u, &p.id);
+    Ok(())
 }
 
 /// A refusal `too_far` with the place to go to (server-core): marked as the waypoint.
@@ -462,6 +502,34 @@ pub fn take_used() -> Option<(&'static str, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_place_stood_in_is_told_to_the_build_and_done_from_it() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let atm = Place {
+            id: "atm_3".into(),
+            kind: "atm".into(),
+            name: "Банкомат".into(),
+            sign: String::new(),
+            at: [0.0, 0.0],
+            z: None,
+            radius: 2.0,
+            kind_title: String::new(),
+            use_: use_of(&json!({ "action": "bank", "menu": true, "prompt": "Деньги и счёт" }), ""),
+            reach: None,
+        };
+        set_here(None);
+        assert_eq!(here_keys(), "here_id=\nhere_kind=\nhere_name=\nhere_what=\nhere_key=\n");
+        assert_eq!(use_here("atm_3"), Err("too_far".into()), "not stood in");
+        set_here(Some(&atm));
+        assert_eq!(here_keys(), "here_id=atm_3\nhere_kind=bank\nhere_name=Банкомат\nhere_what=Деньги и счёт\nhere_key=E\n");
+        let seq = state(|s| s.open_seq);
+        assert_eq!(use_here("atm_3"), Ok(()));
+        // A menu place opens its page, as its key would.
+        assert_eq!(state(|s| (s.open.clone(), s.open_id.clone(), s.open_seq)), ("bank".into(), "atm_3".into(), seq + 1));
+        assert_eq!(use_here("atm_9"), Err("too_far".into()), "another place");
+        set_here(None);
+    }
 
     #[test]
     fn ones_own_property_offers_the_owners_page() {
