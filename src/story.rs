@@ -5,6 +5,8 @@
 //!
 //! The server says `welcome.story`: `"off"` or `"on"`; without the field it is off on an RP server
 //! (`mode: "rp"`) and on elsewhere. While it is off:
+//! - at the heroes' house ([`HOUSES`]) the game's "do it" keys are kept from it (the fiber,
+//!   `game::story_off`): its wardrobe, bed and fridge are not for an RP character;
 //! - the swap between the two heroes is refused (`crate::lead::order`: `story_off`).
 //!
 //! The script threads of the heroes' house ([`HOUSE`]) are NOT ended for players: tried in the game
@@ -28,6 +30,26 @@ static END_THREADS: AtomicBool = AtomicBool::new(false);
 /// the game's own everywhere (seen on 15.12 «всегда»), so it is left.
 pub const HOUSE: [u32; 3] = [0xDF84_4FC3, 0x77ED_AB43, 0x44B0_B194];
 
+/// The heroes' houses: x, y, z and the reach (m) within which the game's own actions are kept off.
+/// The one of the 100 % save: the burnt house, its wardrobe, bed and fridge still on the map.
+pub const HOUSES: [([f32; 3], f32); 1] = [([-2352.0, -5530.0, 7.0], 40.0)];
+
+/// Whether `p` is at one of the heroes' houses (any floor of it).
+pub fn at_house(p: [f32; 3]) -> bool {
+    HOUSES.iter().any(|(h, r)| (p[0] - h[0]).hypot(p[1] - h[1]) <= *r && (p[2] - h[2]).abs() <= 25.0)
+}
+
+/// The game's controls kept from it at a house while the story is off (GTA's names, hashed as
+/// `places_act` does): what its prompts there are answered with.
+pub const HOUSE_CONTROLS: [&str; 4] = ["INPUT_CONTEXT", "INPUT_CONTEXT_SECONDARY", "INPUT_TALK", "INPUT_PICKUP"];
+
+static AT_HOUSE: AtomicBool = AtomicBool::new(false);
+
+/// The fiber says whether the player is at a house with the story off (`status.ini`).
+pub fn seen_at_house(at: bool) {
+    AT_HOUSE.store(at, Ordering::Relaxed);
+}
+
 /// Whether a thread of this script is ended while the story is off.
 pub fn doomed(hash: u32) -> bool {
     HOUSE.contains(&hash)
@@ -46,6 +68,7 @@ pub fn off_in(payload: Option<&Value>) -> bool {
 /// The server's greeting (none: left, or no greeting).
 pub fn welcome(payload: Option<&Value>) {
     OFF.store(off_in(payload), Ordering::Relaxed);
+    AT_HOUSE.store(false, Ordering::Relaxed);
     END_THREADS.store(false, Ordering::Relaxed);
     ENDED.store(0, Ordering::Relaxed);
 }
@@ -74,6 +97,8 @@ pub fn status_keys() -> Vec<(&'static str, String)> {
     vec![
         ("story", if is_off() { "off" } else { "on" }.to_string()),
         ("story_ended", ENDED.load(Ordering::Relaxed).to_string()),
+        // 1: at the heroes' house, its actions kept off (F10 may say «Дом заброшен»).
+        ("story_house", u8::from(is_off() && AT_HOUSE.load(Ordering::Relaxed)).to_string()),
     ]
 }
 
@@ -90,6 +115,14 @@ mod tests {
         assert!(!off_in(Some(&json!({ "mode": "rp", "story": "on" }))));
         assert!(!off_in(Some(&json!({ "server": "S" }))));
         assert!(!off_in(None));
+    }
+
+    #[test]
+    fn the_house_is_the_burnt_one_and_not_the_street_or_the_airport() {
+        assert!(at_house([-2352.0, -5530.0, 7.3]) && at_house([-2340.0, -5545.0, 4.0]));
+        assert!(!at_house([-2269.0, -5700.0, 5.0]), "where the 100 % save starts");
+        assert!(!at_house([-2240.8, -652.4, 3.2]), "the airport's way out");
+        assert!(!at_house([-2352.0, -5530.0, 80.0]), "a helicopter over it");
     }
 
     #[test]
@@ -121,20 +154,12 @@ mod tests {
         welcome(Some(&json!({ "mode": "rp" })));
         ended();
         assert!(is_off() && !ends_threads(), "a server never has the threads ended");
-        assert_eq!(
-            status_keys(),
-            vec![
-                ("story", "off".to_string()),
-                ("story_ended", "1".to_string())
-            ]
-        );
+        seen_at_house(true);
+        let keys = |a: &str, b: &str, c: &str| {
+            vec![("story", a.to_string()), ("story_ended", b.to_string()), ("story_house", c.to_string())]
+        };
+        assert_eq!(status_keys(), keys("off", "1", "1"));
         welcome(None);
-        assert_eq!(
-            status_keys(),
-            vec![
-                ("story", "on".to_string()),
-                ("story_ended", "0".to_string())
-            ]
-        );
+        assert_eq!(status_keys(), keys("on", "0", "0"));
     }
 }
