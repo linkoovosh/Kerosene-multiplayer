@@ -1,6 +1,7 @@
 //! LinkoArts: the fiber's side of the story kept off (`crate::story`): every two seconds the script
 //! threads are walked and those of the heroes' house are ended (`TERMINATE_THREAD`), each said once
-//! in the log. Nothing is done while the story is on (single player, the free online).
+//! in the log. Research only (`storyoff 1` in `Multi\debug.txt`): in the game on 19.12 this crashed
+//! it within a minute, so no server's word turns it on.
 
 use super::*;
 
@@ -17,7 +18,7 @@ pub(super) struct StoryOff {
 
 impl StoryOff {
     pub(super) unsafe fn tick(&mut self, hook: &Hook, now: Instant) {
-        if !crate::story::is_off() || self.next.is_some_and(|at| now < at) {
+        if !crate::story::ends_threads() || self.next.is_some_and(|at| now < at) {
             return;
         }
         self.next = Some(now + EVERY);

@@ -5,9 +5,12 @@
 //!
 //! The server says `welcome.story`: `"off"` or `"on"`; without the field it is off on an RP server
 //! (`mode: "rp"`) and on elsewhere. While it is off:
-//! - the script threads of the heroes' house ([`HOUSE`]) are ended as they start (the fiber,
-//!   `game::story_off`): its wardrobe, bed and garage are theirs;
 //! - the swap between the two heroes is refused (`crate::lead::order`: `story_off`).
+//!
+//! The script threads of the heroes' house ([`HOUSE`]) are NOT ended for players: tried in the game
+//! on 19.12 with the 100 % save, `TERMINATE_THREAD` on them crashed the game 47 s later (the game's
+//! own abort with `DF844FC3` starting again), and a thread asked to exit (`_REQUEST_THREAD_EXIT`) is
+//! started again at once. Ending them stays a research order (`story_debug`'s `storyoff 1`).
 //!
 //! No natives here: what the net thread and the game's fiber share. `status.ini` `[account]`:
 //! `story=on|off`.
@@ -17,6 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static OFF: AtomicBool = AtomicBool::new(false);
 static ENDED: AtomicU32 = AtomicU32::new(0);
+/// Research only: the house's threads ended (crashes the game, see above).
+static END_THREADS: AtomicBool = AtomicBool::new(false);
 
 /// The script name hashes (`_GET_HASH_OF_THREAD`) of the heroes' house, seen in the game with the
 /// 100 % save on 19.12 at (-2352, -5530) and gone away from it. `6853100B` runs there too but is
@@ -41,12 +46,19 @@ pub fn off_in(payload: Option<&Value>) -> bool {
 /// The server's greeting (none: left, or no greeting).
 pub fn welcome(payload: Option<&Value>) {
     OFF.store(off_in(payload), Ordering::Relaxed);
+    END_THREADS.store(false, Ordering::Relaxed);
     ENDED.store(0, Ordering::Relaxed);
 }
 
 /// Research only (`story_debug`'s `storyoff`): off or on with no server.
 pub fn force(off: bool) {
     OFF.store(off, Ordering::Relaxed);
+    END_THREADS.store(off, Ordering::Relaxed);
+}
+
+/// Whether the fiber ends the house's threads: never by a server's word.
+pub fn ends_threads() -> bool {
+    is_off() && END_THREADS.load(Ordering::Relaxed)
 }
 
 pub fn is_off() -> bool {
@@ -108,7 +120,7 @@ mod tests {
         let _lead = crate::lead::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         welcome(Some(&json!({ "mode": "rp" })));
         ended();
-        assert!(is_off());
+        assert!(is_off() && !ends_threads(), "a server never has the threads ended");
         assert_eq!(
             status_keys(),
             vec![
