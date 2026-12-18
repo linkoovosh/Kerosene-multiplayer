@@ -66,9 +66,6 @@ pub fn status_keys() -> Vec<(&'static str, String)> {
 }
 
 #[cfg(test)]
-pub(crate) static TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -92,7 +89,10 @@ mod tests {
 
     #[test]
     fn the_swap_between_the_heroes_is_refused_while_it_is_off() {
-        let _g = TEST.lock().unwrap_or_else(|e| e.into_inner());
+        // The swap's own tests and net's greetings read and set this: the same locks, the same order.
+        let _perks = crate::perks::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _rp = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lead = crate::lead::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         welcome(Some(&json!({ "mode": "rp" })));
         assert_eq!(crate::lead::order("7"), Err("story_off".to_string()));
         welcome(None);
@@ -102,7 +102,10 @@ mod tests {
 
     #[test]
     fn leaving_turns_it_on_again_and_the_count_starts_over() {
-        let _g = TEST.lock().unwrap_or_else(|e| e.into_inner());
+        // The swap's own tests and net's greetings read and set this: the same locks, the same order.
+        let _perks = crate::perks::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _rp = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lead = crate::lead::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         welcome(Some(&json!({ "mode": "rp" })));
         ended();
         assert!(is_off());
