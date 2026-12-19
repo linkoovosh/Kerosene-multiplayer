@@ -23,6 +23,8 @@ pub(super) struct StoryOff {
     /// When the player came into the world (story off), for the leftovers' first minute.
     entered: Option<Instant>,
     next_leftovers: Option<Instant>,
+    /// The vehicles at the way in already written to the log.
+    seen: Vec<Entity>,
 }
 
 impl StoryOff {
@@ -85,20 +87,33 @@ impl StoryOff {
                 continue;
             }
             let p = unsafe { coords(hook, car) };
-            if (p[0] - at[0]).hypot(p[1] - at[1]) > crate::story::WAY_IN_REACH || !unsafe { seat_free(hook, car, -1) } {
+            if (p[0] - at[0]).hypot(p[1] - at[1]) > crate::story::WAY_IN_REACH {
                 continue;
             }
-            // What the multiplayer draws (other players' cars, their spawns, the host's street) is never ours to take.
-            if OURS.lock().is_ok_and(|ours| ours.contains(&car)) {
-                continue;
-            }
+            let ours = OURS.lock().is_ok_and(|ours| ours.contains(&car));
             let pop = unsafe { cell(hook, id::GET_ENTITY_POPULATION_TYPE, &car.cells()) } as u32;
-            if RANDOM_POPULATION.contains(&pop) {
+            let model = unsafe { cell(hook, id::GET_ENTITY_MODEL, &car.cells()) };
+            let empty = unsafe { seat_free(hook, car, -1) };
+            // Written once: a vehicle the street does not own (population 7 and up), what to add to the list.
+            if pop >= 7 && !self.seen.contains(&car) {
+                self.seen.push(car);
+                log_line(hook, &format!("story: at the way in: vehicle {model:016X}, population {pop}, empty {empty}, ours {ours}"));
+            }
+            // What the multiplayer draws (other players' cars, their spawns, the host's street) is never ours to take;
+            // of the rest only the save's own leftovers by model (the heroes' motorbike), empty.
+            if ours || !empty || !(pop == crate::story::HEROES_OWN || crate::story::LEFTOVERS.contains(&model)) {
                 continue;
             }
-            let model = unsafe { cell(hook, id::GET_ENTITY_MODEL, &car.cells()) };
-            unsafe { delete(hook, car) };
-            log_line(hook, &format!("story: the save's vehicle {model:08X} (population {pop}) taken from the way in"));
+            let [a, b] = car.cells();
+            let mut reference = car;
+            unsafe {
+                call(hook, id::SET_ENTITY_AS_MISSION_ENTITY, &[a, b, 1, 1]);
+                call(hook, id::DELETE_VEHICLE, &[&mut reference as *mut Entity as u64]);
+                if exists(hook, car) {
+                    delete(hook, car);
+                }
+            }
+            log_line(hook, &format!("story: the save's vehicle {model:016X} taken from the way in"));
         }
     }
 

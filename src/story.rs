@@ -54,6 +54,16 @@ pub fn out_of_house(p: [f32; 3]) -> Option<[f32; 2]> {
 pub const WAY_IN: [f32; 3] = [-2240.8, -652.4, 3.2];
 pub const WAY_IN_REACH: f32 = 15.0;
 
+/// The save's own vehicles taken from the way in, by model key (found in the game).
+/// The population type of the heroes' own vehicle the save brings along (19.12: by door 4 it was the Sanchez in one start,
+/// an SUV in the next, both 8; the street's traffic and parked cars are 1-6).
+pub const HEROES_OWN: u32 = 8;
+
+pub const LEFTOVERS: [u64; 1] = [
+    // `sanchez`: the heroes' motorbike, parked by door 4 in every start from the 100 % save (19.12, population 8).
+    0x10D3_23D5_55AC_74DB,
+];
+
 /// The game's controls kept from it at a house while the story is off (GTA's names, hashed as
 /// `places_act` does): what its prompts there are answered with.
 pub const HOUSE_CONTROLS: [&str; 4] = ["INPUT_CONTEXT", "INPUT_CONTEXT_SECONDARY", "INPUT_TALK", "INPUT_PICKUP"];
