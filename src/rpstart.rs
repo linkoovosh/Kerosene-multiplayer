@@ -131,6 +131,8 @@ struct State {
     model_now: u64,
     /// `going`, `ok`, `error:<why>`.
     model_answer: String,
+    /// The server has said which characters there are.
+    listed: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -202,6 +204,7 @@ pub fn characters(payload: &Value, playing: bool, now: Instant) -> Option<i64> {
             })
             .collect();
         s.list.sort_by_key(|c| c.slot);
+        s.listed = true;
         if playing {
             s.pick_due = None;
             return None;
@@ -325,7 +328,8 @@ pub fn status_keys(now: Instant) -> Vec<(&'static str, String)> {
             ("char_role", role),
             ("backstory", story.clone().unwrap_or_default()),
             ("spawn_need", u8::from(story.is_none()).to_string()),
-            ("char_step", e.step().to_string()),
+            // Empty: no editor to show (a character is there and nobody began a new one).
+            ("char_step", if e.sex.is_some() || (s.listed && s.list.is_empty() && s.played.is_none()) { e.step().to_string() } else { String::new() }),
             ("char_sex", e.sex.clone().unwrap_or_default()),
             ("char_base", e.base.clone().unwrap_or_default()),
             ("char_model", s.model_answer.clone()),
@@ -652,6 +656,9 @@ mod tests {
         let now = Instant::now();
         welcome(Some(&rp()));
         let run = |cmd: &str, f: &[(&str, &str)]| order(cmd, &get(f), false).unwrap();
+        // Before the server said who there is: no editor. Nobody there: the editor.
+        assert_eq!(key("char_step", now), "");
+        characters(&json!({ "list": [], "slots": 2 }), false, now);
         assert_eq!(key("char_step", now), "sex");
         // Ahead of the order: refused, and said.
         assert_eq!(run("rp_char_step", &[("step", "clothes"), ("value", "top:top_tee")]), Err("step_order".into()));
