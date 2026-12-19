@@ -29,6 +29,10 @@ base64 = "0.22.1"
 native-tls = "0.2.14"
 # Win32 is called directly (kernel32), so no windows-sys features to track.
 
+[features]
+# The RP places' audit in the game (`src/game/audit_act.rs`): a research build, never a release.
+audit = []
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
