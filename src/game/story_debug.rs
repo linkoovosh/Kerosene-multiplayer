@@ -8,6 +8,8 @@
 //! * `missionflag <0|1>` — `SET_MISSION_FLAG`;
 //! * `coords` — the player's place, heading, health, and the screen's fade;
 //! * `tp <x> <y> [z]` — to a place, the ground found there (`perks_act`'s teleport);
+//! * `hold <x> <y> <z> [heading°]` — put as the server's held teleport puts (`indoors`,
+//!   `enter_act`: into rooms, the floor waited for);
 //! * `script <name>` — whether a script of that name exists (`DOES_SCRIPT_WITH_NAME_HASH_EXIST`);
 //! * `money` — the game's four balances (`wallet`); `setmoney <n>` — set as the server's would be;
 //!   `setmoneyraw <cash> <bank> <stash>` — each as it is (the online base's money);
@@ -214,6 +216,16 @@ impl StoryDebug {
                         format!("teleport to ({x:.0}, {y:.0}): {}", if ok { "started" } else { "busy" })
                     }
                     _ => "tp <x> <y> [z]".into(),
+                },
+                "hold" => match (num(0), num(1), num(2)) {
+                    (Some(x), Some(y), Some(z)) => {
+                        let mut payload = serde_json::json!({ "p": [x, y, z], "hold": true, "name": "debug" });
+                        if let Some(h) = num(3) {
+                            payload["h"] = serde_json::json!(h);
+                        }
+                        format!("held teleport to ({x:.1}, {y:.1}, {z:.1}): {}", crate::indoors::hold(&payload))
+                    }
+                    _ => "hold <x> <y> <z> [heading]".into(),
                 },
                 "script" => match args.first() {
                     Some(name) => {
