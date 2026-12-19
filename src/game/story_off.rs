@@ -18,6 +18,8 @@ pub(super) struct StoryOff {
     next: Option<Instant>,
     /// `crate::story::HOUSE_CONTROLS`, hashed once.
     controls: Vec<u64>,
+    /// When the closed ground was last said.
+    said: Option<Instant>,
 }
 
 impl StoryOff {
@@ -33,6 +35,21 @@ impl StoryOff {
         }
         for c in &self.controls {
             unsafe { call(hook, DISABLE_CONTROL_ACTION, &[0, *c, 1]) };
+        }
+        // Nobody's house on an RP server: whoever comes in is put back outside it (seen 19.12: the
+        // game still plays the heroes' lines inside with the keys kept off).
+        let p = unsafe { coords(hook, ped) };
+        if let Some(out) = crate::story::out_of_house(p) {
+            let z = unsafe { ground_z(hook, [out[0], out[1], p[2] + 1.5]) }.map_or(p[2], |g| g + 1.0);
+            let who = unsafe { vehicle_in(hook, ped) }.unwrap_or(ped);
+            let [a, b] = who.cells();
+            let xy = (out[0].to_bits() as u64) | ((out[1].to_bits() as u64) << 32);
+            unsafe { call(hook, id::SET_ENTITY_COORDS_NO_OFFSET, &[a, b, xy, z.to_bits() as u64, 0, 0, 0, NO_RADIUS]) };
+            if self.said.is_none_or(|t| t.elapsed() > Duration::from_secs(20)) {
+                self.said = Some(Instant::now());
+                crate::chat::local("warn", "Закрытая территория", "Сгоревший дом огорожен: сюда нельзя.");
+                log_line(hook, "story: put out of the heroes' house");
+            }
         }
     }
 

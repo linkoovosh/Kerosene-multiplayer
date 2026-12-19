@@ -1465,6 +1465,8 @@ fn handle(
         }
         "profile" => {
             money_of(Some(&message.payload));
+            // LinkoArts: the base of the RP character now played (its look's model): Kerosene's model changer.
+            crate::rpstart::want_model(message.payload.get("character").and_then(|c| c.get("m")).and_then(Value::as_str));
             shared.update(|s| {
                 if let Some(p) = s.account.profile.as_mut() {
                     p.merge(&message.payload);

@@ -32,11 +32,21 @@ pub const HOUSE: [u32; 3] = [0xDF84_4FC3, 0x77ED_AB43, 0x44B0_B194];
 
 /// The heroes' houses: x, y, z and the reach (m) within which the game's own actions are kept off.
 /// The one of the 100 % save: the burnt house, its wardrobe, bed and fridge still on the map.
-pub const HOUSES: [([f32; 3], f32); 1] = [([-2352.0, -5530.0, 7.0], 40.0)];
+pub const HOUSES: [([f32; 3], f32); 1] = [([-2352.0, -5530.0, 7.0], 30.0)];
 
 /// Whether `p` is at one of the heroes' houses (any floor of it).
 pub fn at_house(p: [f32; 3]) -> bool {
     HOUSES.iter().any(|(h, r)| (p[0] - h[0]).hypot(p[1] - h[1]) <= *r && (p[2] - h[2]).abs() <= 25.0)
+}
+
+/// Where one standing at a heroes' house is put: 4 m outside its reach, the way they came from
+/// (east of it for one at its very middle). `None`: not at a house.
+pub fn out_of_house(p: [f32; 3]) -> Option<[f32; 2]> {
+    let (h, r) = HOUSES.iter().find(|(h, r)| (p[0] - h[0]).hypot(p[1] - h[1]) <= *r && (p[2] - h[2]).abs() <= 25.0)?;
+    let (dx, dy) = (p[0] - h[0], p[1] - h[1]);
+    let d = dx.hypot(dy);
+    let (ux, uy) = if d < 0.5 { (1.0, 0.0) } else { (dx / d, dy / d) };
+    Some([h[0] + ux * (r + 4.0), h[1] + uy * (r + 4.0)])
 }
 
 /// The game's controls kept from it at a house while the story is off (GTA's names, hashed as
@@ -161,5 +171,18 @@ mod tests {
         assert_eq!(status_keys(), keys("off", "1", "1"));
         welcome(None);
         assert_eq!(status_keys(), keys("on", "0", "0"));
+    }
+}
+
+#[cfg(test)]
+mod house_tests {
+    #[test]
+    fn one_in_the_heroes_house_is_put_outside_it() {
+        let (h, r) = super::HOUSES[0];
+        assert_eq!(super::out_of_house([h[0] + r + 1.0, h[1], h[2]]), None);
+        let out = super::out_of_house([h[0], h[1] - 10.0, h[2]]).unwrap();
+        assert!((out[0] - h[0]).abs() < 0.01 && (out[1] - (h[1] - r - 4.0)).abs() < 0.01);
+        assert!(super::out_of_house([h[0], h[1], h[2]]).is_some());
+        assert!(!super::at_house([out[0], out[1], h[2]]));
     }
 }
