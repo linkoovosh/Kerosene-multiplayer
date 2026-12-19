@@ -796,7 +796,7 @@ fn rp_load(shared: &Shared) {
                 next_list = now + Duration::from_millis(250);
                 near = places::all();
             }
-            let prompts = near.iter().find_map(|p| p.use_.as_ref()).map_or(0, |u| places::prompt_line(u).len());
+            let prompts = near.iter().find_map(|p| p.use_.as_ref()).map_or(0, |u| places::prompt_line(u, "").len());
             let (_, fires) = fire::list();
             for f in &fires {
                 let _ = fire::flame_points(f.at, f.radius, 6);

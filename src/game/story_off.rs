@@ -24,7 +24,7 @@ pub(super) struct StoryOff {
 
 impl StoryOff {
     /// Every frame: at a heroes' house with the story off the game's "do it" keys are not its own.
-    unsafe fn house(&mut self, hook: &Hook, ped: Entity) {
+    unsafe fn house(&mut self, hook: &Hook, ped: Entity, in_world: bool) {
         let at = crate::story::is_off() && ped.valid() && crate::story::at_house(unsafe { coords(hook, ped) });
         crate::story::seen_at_house(at);
         if !at {
@@ -37,7 +37,11 @@ impl StoryOff {
             unsafe { call(hook, DISABLE_CONTROL_ACTION, &[0, *c, 1]) };
         }
         // Nobody's house on an RP server: whoever comes in is put back outside it (seen 19.12: the
-        // game still plays the heroes' lines inside with the keys kept off).
+        // game still plays the heroes' lines inside with the keys kept off). Not moved before the
+        // player is in the world (`Shared::in_world`): nothing of the mod's moves them on the first frames.
+        if !in_world {
+            return;
+        }
         let p = unsafe { coords(hook, ped) };
         if let Some(out) = crate::story::out_of_house(p) {
             let z = unsafe { ground_z(hook, [out[0], out[1], p[2] + 1.5]) }.map_or(p[2], |g| g + 1.0);
@@ -53,8 +57,8 @@ impl StoryOff {
         }
     }
 
-    pub(super) unsafe fn tick(&mut self, hook: &Hook, ped: Entity, now: Instant) {
-        unsafe { self.house(hook, ped) };
+    pub(super) unsafe fn tick(&mut self, hook: &Hook, ped: Entity, in_world: bool, now: Instant) {
+        unsafe { self.house(hook, ped, in_world) };
         if !crate::story::ends_threads() || self.next.is_some_and(|at| now < at) {
             return;
         }

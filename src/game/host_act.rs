@@ -4,6 +4,10 @@
 //! the player is [`FAR`] away or the place is. Each player's game makes its own.
 //!
 //! Natives: the ones `game.rs` already uses. Not watched in game yet.
+//!
+//! Nobody is made before the player is in the world (`Shared::in_world`, the 4 s Kerosene waits
+//! before it touches the player): the candidate of 0.49.0 made the guide on the first frame at the
+//! arrival point and the fiber faulted (0xC0000005) once in four entries, 19.12.
 
 use super::*;
 
@@ -33,8 +37,20 @@ fn apart2(a: [f32; 2], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
 
+/// The guide's place to make someone at: the nearest within [`NEAR`], and none before the player
+/// is in the world.
+fn to_stand_at(places: &[crate::places::Place], me: [f32; 3], in_world: bool) -> Option<&crate::places::Place> {
+    if !in_world {
+        return None;
+    }
+    places
+        .iter()
+        .filter(|p| p.kind == "guide" && apart2(p.at, me) <= NEAR)
+        .min_by(|a, b| apart2(a.at, me).total_cmp(&apart2(b.at, me)))
+}
+
 impl HostAct {
-    pub(super) unsafe fn tick(&mut self, hook: &Hook, spawner: &mut create::Spawner, ped: Entity, now: Instant) {
+    pub(super) unsafe fn tick(&mut self, hook: &Hook, spawner: &mut create::Spawner, ped: Entity, in_world: bool, now: Instant) {
         if self.next.is_some_and(|at| now < at) {
             return;
         }
@@ -55,13 +71,7 @@ impl HostAct {
         if self.stood.is_some() || !spawner.room() {
             return;
         }
-        let Some(place) = places
-            .iter()
-            .filter(|p| p.kind == "guide" && apart2(p.at, me) <= NEAR)
-            .min_by(|a, b| apart2(a.at, me).total_cmp(&apart2(b.at, me)))
-        else {
-            return;
-        };
+        let Some(place) = to_stand_at(&places, me, in_world) else { return };
         let z = match place.z {
             Some(z) => z,
             None => unsafe { ground_z(hook, [place.at[0], place.at[1], me[2]]) }.unwrap_or(me[2]),
@@ -97,5 +107,27 @@ mod tests {
         assert!((facing([0.0, 0.0], [-5.0, 0.0]) - 90.0).abs() < 0.01);
         assert!((facing([0.0, 0.0], [0.0, -5.0]) - 180.0).abs() < 0.01);
         assert!((facing([0.0, 0.0], [5.0, 0.0]) - 270.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn nobody_is_made_at_the_arrival_point_before_the_player_is_in_the_world() {
+        let guide = |id: &str, at: [f32; 2]| crate::places::Place {
+            id: id.into(),
+            kind: "guide".into(),
+            name: "Гид".into(),
+            sign: String::new(),
+            at,
+            z: None,
+            radius: 3.0,
+            reach: None,
+            kind_title: String::new(),
+            use_: None,
+        };
+        let places = [guide("far", [60.0, 0.0]), guide("near", [5.0, 0.0]), guide("out", [500.0, 0.0])];
+        // The first frames (the fault of 19.12): the player stands at the point, not yet in the world.
+        assert_eq!(to_stand_at(&places, [0.0, 0.0, 0.0], false), None);
+        // In the world: the nearest within reach.
+        assert_eq!(to_stand_at(&places, [0.0, 0.0, 0.0], true).map(|p| p.id.as_str()), Some("near"));
+        assert_eq!(to_stand_at(&places, [400.0, 0.0, 0.0], true).map(|p| p.id.as_str()), None);
     }
 }

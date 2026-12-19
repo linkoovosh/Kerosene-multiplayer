@@ -5,8 +5,13 @@
 //! key prompt (the F10 session's run of 19.12 had name tags over Home and over the map).
 //!
 //! A larp that does not write it leaves the block at 0: everything drawn as before.
+//!
+//! The server's greeting is a window of larp's too, opened from this mod's `welcome=1` and
+//! answered only by its «Далее» (`welcome_done`): while it waits the mod draws none of its own
+//! either, whatever the block says yet (the candidate's run of 19.12: the key's plate and the
+//! status strip over the greeting in its first seconds).
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// One of larp's windows is open.
 pub const WINDOW: u32 = 1;
@@ -15,6 +20,14 @@ pub const MAP: u32 = 2;
 
 /// The block's view (`0` until opened; `1`: it could not be).
 static VIEW: AtomicUsize = AtomicUsize::new(0);
+
+/// The server's greeting waits for its «Далее» (the fiber sets it from the account).
+static GREETING: AtomicBool = AtomicBool::new(false);
+
+/// The fiber: whether the server's greeting waits for its answer.
+pub fn set_greeting(waiting: bool) {
+    GREETING.store(waiting, Ordering::Relaxed);
+}
 
 /// The block's name: the process's own (larp makes the same).
 pub fn name(pid: u32) -> String {
@@ -69,7 +82,12 @@ pub fn bits() -> u32 {
 
 /// Whether larp's window or the game's map covers the game now: the mod draws none of its own.
 pub fn covered() -> bool {
-    bits() & (WINDOW | MAP) != 0
+    hides(bits(), GREETING.load(Ordering::Relaxed))
+}
+
+/// Whether what larp wrote (`bits`) or the greeting waiting hides the mod's own drawings.
+fn hides(bits: u32, greeting: bool) -> bool {
+    greeting || bits & (WINDOW | MAP) != 0
 }
 
 #[cfg(test)]
@@ -81,6 +99,17 @@ mod tests {
         // larp-hle `src/cover.rs` makes the same name and writes the same bits.
         assert_eq!(name(42), "Local\\LinkoArts-Cover.42");
         assert_eq!((WINDOW, MAP), (1, 2));
+    }
+
+    #[test]
+    fn the_greeting_waiting_hides_the_mods_drawings_before_larp_says_so() {
+        assert!(!hides(0, false));
+        // The greeting's first seconds: larp's bit not seen yet, the greeting waits.
+        assert!(hides(0, true));
+        assert!(hides(WINDOW, false));
+        assert!(hides(MAP, false));
+        // Answered and nothing of larp's open: drawn again.
+        assert!(!hides(0, false));
     }
 
     #[cfg(windows)]

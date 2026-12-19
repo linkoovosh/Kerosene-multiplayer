@@ -5561,7 +5561,10 @@ unsafe extern "system" fn script_main() {
         if now >= next_keys {
             next_keys = now + Duration::from_millis(500);
             // From the greeting on (signing in, making an RP character), not only in a lobby.
-            let locked = shared.status().account.menu_locked();
+            let status = shared.status();
+            let locked = status.account.menu_locked();
+            // The server's greeting waiting for its «Далее»: nothing of the mod's over it (`crate::cover`).
+            crate::cover::set_greeting(status.account.welcome_pending && status.account.welcome.is_some());
             unsafe { hook_keys.tick(hook, locked) };
         }
         // Said only in a lobby: alone there is nothing of ours to weigh (a single-player start's
@@ -5800,7 +5803,7 @@ unsafe fn tick(
     }
     // LinkoArts: the arrival guide where the server has one (`crate::rpstart`).
     if let Ok(mut host) = HOST.lock() {
-        unsafe { host.get_or_insert_with(Default::default).tick(hook, spawner, ped, now) };
+        unsafe { host.get_or_insert_with(Default::default).tick(hook, spawner, ped, shared.in_world(), now) };
     }
     // LinkoArts: a civil job's work vehicle, and a repair for the mechanic's call (`crate::jobs`).
     let mut own: Vec<Entity> = perks.bought().into_iter().collect();

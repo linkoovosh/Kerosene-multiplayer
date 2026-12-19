@@ -156,7 +156,7 @@ impl ProgressAct {
         unsafe { self.money_step(hook, shared, ped, now) };
         unsafe { self.reveal_step(hook, shared, now) };
         unsafe { self.debug.tick(hook, shared, perks, &mut self.wallet, ped, now) };
-        unsafe { self.story_off.tick(hook, ped, now) };
+        unsafe { self.story_off.tick(hook, ped, shared.in_world(), now) };
         unsafe { self.scan(hook, ped) };
         if now < self.next_snapshot {
             return;

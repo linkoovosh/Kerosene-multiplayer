@@ -403,7 +403,7 @@ impl PlacesAct {
             && self.arrived != Some(j.at)
         {
             self.arrived = Some(j.at);
-            let what = j.use_.as_ref().map_or("ждите оплату".to_string(), crate::places::prompt_line);
+            let what = j.use_.as_ref().map_or("ждите оплату".to_string(), |u| crate::places::prompt_line(u, &j.name));
             unsafe { say(hook, &format!("Вы на месте. {what}")) };
         }
 
@@ -574,7 +574,7 @@ impl PlacesAct {
             0.0
         };
         if !paused {
-            unsafe { prompt(hook, &u.key, &crate::places::prompt_line(u), progress, waiting || self.let_go) };
+            unsafe { prompt(hook, &u.key, &crate::places::prompt_line(u, &p.name), progress, waiting || self.let_go) };
         }
         self.hold.as_ref().filter(|_| !riding).and_then(|_| crate::jobs::scenario_of(&u.anim))
     }

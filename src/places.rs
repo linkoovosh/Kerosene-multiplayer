@@ -382,7 +382,7 @@ pub fn job_keys(job: Option<&Place>, server: Option<(&str, &str)>) -> String {
     let (step, hint) = match (server, &p.use_, inside) {
         (Some((step, hint)), _, _) if !step.is_empty() => (step, hint.to_string()),
         (_, _, false) => ("go", format!("Едьте к метке: {}", p.name)),
-        (_, Some(u), true) => ("hold", prompt_line(u)),
+        (_, Some(u), true) => ("hold", prompt_line(u, &p.name)),
         (_, None, true) => ("wait", "Вы на месте, ждите оплату".to_string()),
     };
     format!("job_step={step}\njob_key={key}\njob_dist_m={}\njob_hint={}\n", d.map_or(String::new(), |d| format!("{:.0}", d)), line(&hint))
@@ -415,8 +415,10 @@ pub fn take_mark() -> Option<([f32; 2], Option<f32>, String)> {
 
 /// The words the corner shows: the place's own when they already say the key («Сдать заказ —
 /// зажмите E»), else «Зажмите E — …».
-pub fn prompt_line(u: &Use) -> String {
-    if u.prompt.to_lowercase().contains("зажмите") { u.prompt.clone() } else { format!("Зажмите {} — {}", u.key, u.prompt) }
+/// The key's plate at a place: the key, then the same words as the panel's item ([`what_of`] of
+/// `name`, the place's): «Зажмите E — Взять смену», not «Курьер: взять смену» (the run of 19.12).
+pub fn prompt_line(u: &Use, name: &str) -> String {
+    format!("Зажмите {} — {}", u.key, what_of(u, name))
 }
 
 /// `[rp]`'s `open` (a page Home / F10 opens: `bank`, `licenses`, `car_shop`, `biz`), `open_seq`,
@@ -759,7 +761,7 @@ mod tests {
         set_me([100.0, 0.0, 0.0]);
         assert_eq!(job_keys(Some(&p), None), "job_step=go\njob_key=E\njob_dist_m=100\njob_hint=Едьте к метке: Пристань\n");
         set_me([3.0, 4.0, 0.0]);
-        assert_eq!(job_keys(Some(&p), None), "job_step=hold\njob_key=E\njob_dist_m=5\njob_hint=Зажмите E — доставить заказ\n");
+        assert_eq!(job_keys(Some(&p), None), "job_step=hold\njob_key=E\njob_dist_m=5\njob_hint=Зажмите E — Доставить заказ\n");
         p.use_ = None;
         assert_eq!(job_keys(Some(&p), None), "job_step=wait\njob_key=\njob_dist_m=5\njob_hint=Вы на месте, ждите оплату\n");
         // The server's step and hint win.
@@ -779,7 +781,7 @@ mod tests {
         ])));
         let list = state(|s| s.server.clone());
         let u = list[0].use_.clone().unwrap();
-        assert_eq!((list[0].sign.as_str(), prompt_line(&u).as_str()), ("Взять смену — зажмите E", "Взять смену — зажмите E"));
+        assert_eq!((list[0].sign.as_str(), prompt_line(&u, &list[0].name).as_str()), ("Взять смену — зажмите E", "Зажмите E — Взять смену"));
         used(&u, "courier_ocean");
         assert_eq!(take_used().map(|(op, p)| (op, p["job"].clone(), p["id"].clone())), Some(("job_start", json!("courier"), json!("courier_ocean"))));
         // A menu: the page opens, nothing is sent.
