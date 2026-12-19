@@ -1256,7 +1256,7 @@ mod tests {
         let s = sites_of("# c\nhouse_d -2302.7 -5468.0\nx/y 1 2 3,5 - 40\nbad one\n");
         assert_eq!(s.len(), 2);
         assert_eq!(s[0], Site { id: "house_d".into(), x: -2302.7, y: -5468.0, z: None, h: None, radius: None });
-        assert_eq!((s[1].id.as_str(), s[1].z, s[1].h, s[1].radius), ("x_y", Some(3.5), None, None));
+        assert_eq!((s[1].id.as_str(), s[1].z, s[1].h, s[1].radius), ("x_y", Some(3.5), None, Some(40.0)));
     }
 
     #[test]
