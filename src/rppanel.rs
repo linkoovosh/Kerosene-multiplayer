@@ -289,8 +289,10 @@ pub fn find(id: &str) -> Option<([f32; 2], String)> {
 
 /// F10's orders sent through as they are (0.48.26: property, garage; 0.48.27: elections, the
 /// licence test, applications, the arrest and the lawyer; the police's convoy): `rp_<op>` → `<op>`.
-pub const THROUGH: [&str; 58] = [
+pub const THROUGH: [&str; 60] = [
     "rp_property_buy",
+    "rp_property_enter",
+    "rp_property_exit",
     "rp_property_sell",
     "rp_property_tax",
     "rp_properties",

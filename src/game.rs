@@ -44,6 +44,7 @@ mod hook_keys;
 mod biz_act;
 // LinkoArts: the car's radio as it was across a character swap (`crate::radio`).
 mod radio_act;
+mod enter_act;
 // LinkoArts: the RP places measured in the game (a research build only: `--features audit`).
 #[cfg(feature = "audit")]
 mod audit_act;
@@ -5834,6 +5835,8 @@ unsafe fn tick(
     }
 
     let mut peers = shared.peers();
+    // LinkoArts: those in another home stand in the same rooms and are not drawn (`crate::indoors`).
+    peers.retain(|(uid, _)| crate::indoors::seen(uid));
     // How the doubles are given legs: what the settings say, or, in the legs
     // test, whichever way the test is on -- with a double of its own to watch.
     let mut mode = cfg.gait;
@@ -6393,6 +6396,8 @@ unsafe fn tick(
         unsafe { place(hook, ped, p) };
         log_line(hook, "teleport: the server moved this player");
     }
+    // LinkoArts: the server put this player on a floor to be waited for (a home's rooms, its door).
+    unsafe { enter_act::tick(hook, ped, now) };
     if !shared.previewing() {
         unsafe { name_tags(hook, &peers, puppets) };
         if let Ok(mut ranks) = RANKS.lock() {
