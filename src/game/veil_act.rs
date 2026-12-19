@@ -19,6 +19,9 @@ const DISABLE_CONTROL_ACTION: u64 = 0xF863_0943_0166_4992;
 const STILL_CONTROLS: [&str; 9] = [
     "INPUT_MOVE_LR", "INPUT_MOVE_UD", "INPUT_SPRINT", "INPUT_JUMP", "INPUT_ENTER", "INPUT_ATTACK", "INPUT_AIM", "INPUT_DUCK", "INPUT_COVER",
 ];
+/// The load scene waited for at most this long (the F10 session, 19.12: asked at the way in it never said it was
+/// loaded, and the veil stood its whole 30 s; after a move it took 6-8 s).
+const SCENE_MOST: Duration = Duration::from_secs(6);
 /// Frozen at most this long, floor or not.
 const FREEZE_MOST: Duration = Duration::from_secs(8);
 
@@ -30,6 +33,8 @@ pub(super) struct VeilAct {
     was_in_world: bool,
     frozen: bool,
     controls: Vec<u64>,
+    scene_at: Option<Instant>,
+    said_late: bool,
 }
 
 impl VeilAct {
@@ -51,6 +56,8 @@ impl VeilAct {
             self.veil = Some(crate::veil::Veil::new(now));
             self.why = why;
             self.scene = false;
+            self.scene_at = None;
+            self.said_late = false;
         }
         let Some(v) = self.veil.as_mut() else { return };
         if !ped.valid() {
@@ -67,13 +74,21 @@ impl VeilAct {
             for c in &self.controls {
                 unsafe { call(hook, DISABLE_CONTROL_ACTION, &[0, *c, 1]) };
             }
-            if !self.scene {
+            let collision = unsafe { cell(hook, HAS_COLLISION_LOADED_AROUND_ENTITY, &ped.cells()) } & 0xFF != 0;
+            // The scene is asked for once the ground is there (asked before, at the way in, it never finished).
+            if !self.scene && collision {
                 self.scene = true;
+                self.scene_at = Some(now);
                 unsafe { call(hook, NEW_LOAD_SCENE_START_SPHERE, &[xy, z, u64::from(SCENE_RADIUS.to_bits()), 0]) };
             }
-            let collision = unsafe { cell(hook, HAS_COLLISION_LOADED_AROUND_ENTITY, &ped.cells()) } & 0xFF != 0;
             let scene_on = unsafe { cell(hook, IS_LOAD_SCENE_ACTIVE, &[]) } & 0xFF != 0;
-            let scene_in = !scene_on || unsafe { cell(hook, IS_LOAD_SCENE_LOADED, &[]) } & 0xFF != 0;
+            let scene_loaded = unsafe { cell(hook, IS_LOAD_SCENE_LOADED, &[]) } & 0xFF != 0;
+            let scene_late = self.scene_at.is_some_and(|t| now.duration_since(t) >= SCENE_MOST);
+            if scene_late && scene_on && !scene_loaded && !self.said_late {
+                self.said_late = true;
+                log_line(hook, "veil: the load scene not loaded after 6 s: the ground is enough");
+            }
+            let scene_in = self.scene && (!scene_on || scene_loaded || scene_late);
             ready = collision && scene_in;
             // Held up only while there is nothing under the feet, and only for the first moments.
             let freeze = !collision && now.duration_since(v.since) < FREEZE_MOST;
