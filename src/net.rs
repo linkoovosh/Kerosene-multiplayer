@@ -1424,7 +1424,17 @@ fn handle(
             Ok(false)
         }
         // LinkoArts: an admin's `tp`.
+        // LinkoArts: who of the lobby is in which home (`crate::indoors`).
+        "inside_tags" => {
+            crate::indoors::tags(&message.payload, &shared.self_uid());
+            Ok(false)
+        }
         "teleport" => {
+            // LinkoArts: onto a floor that is waited for (a home's rooms, its door in the street).
+            if crate::indoors::hold(&message.payload) {
+                (log)("multi: the server puts this player on a floor (held until it is there)");
+                return Ok(false);
+            }
             // LinkoArts: to the spawn (`spawn_point`'s answer, or z unknown): the game finds the
             // ground there and a spot not in a wall or a car (`crate::progress`).
             let spawn = message.payload.get("spawn").and_then(Value::as_bool) == Some(true)

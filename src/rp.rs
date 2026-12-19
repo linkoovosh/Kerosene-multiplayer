@@ -1377,6 +1377,7 @@ pub fn reset() {
     state(|s| *s = State::default());
     crate::rpcity::reset();
     crate::places::reset();
+    crate::indoors::reset();
     crate::fire::reset();
     crate::rppanel::reset();
     crate::police::reset();

@@ -44,6 +44,10 @@ mod hook_keys;
 mod biz_act;
 // LinkoArts: the car's radio as it was across a character swap (`crate::radio`).
 mod radio_act;
+mod enter_act;
+// LinkoArts: the RP places measured in the game (a research build only: `--features audit`).
+#[cfg(feature = "audit")]
+mod audit_act;
 
 // ---- Win32 -----------------------------------------------------------------
 
@@ -5508,6 +5512,8 @@ unsafe extern "system" fn script_main() {
     // LinkoArts: «Мои облики» through Modmee's look entry (`crate::lookbook`).
     let mut looks = look_act::LookAct::default();
     let mut radio = radio_act::RadioAct::default();
+    #[cfg(feature = "audit")]
+    let mut audit = audit_act::Audit::default();
     // LinkoArts: ViceHook's console and plugin reload, off on a server locked against menus.
     let mut hook_keys = unsafe { hook_keys::HookKeys::new(hook, story_debug::DIR.get().map(|p| p.as_path())) };
     let mut next_keys = Instant::now();
@@ -5544,6 +5550,10 @@ unsafe extern "system" fn script_main() {
         }
         // Every frame, solo and online: the swap is seen the frame it happens.
         unsafe { radio.tick(hook, now) };
+        #[cfg(feature = "audit")]
+        unsafe {
+            audit.tick(hook, now)
+        };
         if now >= next_keys {
             next_keys = now + Duration::from_millis(500);
             // From the greeting on (signing in, making an RP character), not only in a lobby.
@@ -5825,6 +5835,8 @@ unsafe fn tick(
     }
 
     let mut peers = shared.peers();
+    // LinkoArts: those in another home stand in the same rooms and are not drawn (`crate::indoors`).
+    peers.retain(|(uid, _)| crate::indoors::seen(uid));
     // How the doubles are given legs: what the settings say, or, in the legs
     // test, whichever way the test is on -- with a double of its own to watch.
     let mut mode = cfg.gait;
@@ -6384,6 +6396,8 @@ unsafe fn tick(
         unsafe { place(hook, ped, p) };
         log_line(hook, "teleport: the server moved this player");
     }
+    // LinkoArts: the server put this player on a floor to be waited for (a home's rooms, its door).
+    unsafe { enter_act::tick(hook, ped, now) };
     if !shared.previewing() {
         unsafe { name_tags(hook, &peers, puppets) };
         if let Ok(mut ranks) = RANKS.lock() {

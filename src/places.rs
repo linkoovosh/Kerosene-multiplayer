@@ -154,7 +154,14 @@ pub fn use_of(v: &Value, fallback_prompt: &str) -> Option<Use> {
     let hold_ms = v.get("hold_ms").and_then(Value::as_u64).unwrap_or(1000).min(HOLD_MOST) as u32;
     // `prompt`, else server-core's `label` («Сдать заказ — зажмите E»), else the sign.
     let prompt = [text_of(v, "prompt", 80), text_of(v, "label", 80)].into_iter().find(|p| !p.is_empty()).unwrap_or_else(|| fallback_prompt.to_string());
-    let menu = v.get("menu").and_then(Value::as_bool) == Some(true);
+    let mut menu = v.get("menu").and_then(Value::as_bool) == Some(true);
+    // LinkoArts: a home one goes into (`crate::indoors`): its key sends the way in.
+    let mut action = action;
+    if v.get("enter").and_then(Value::as_bool) == Some(true)
+        && let Some(enter) = v.get("enter_action").and_then(Value::as_str).and_then(op_of)
+    {
+        (action, menu, args) = (enter, false, json!({}));
+    }
     let foot = v.get("foot").and_then(Value::as_bool) == Some(true);
     let anim = text_of(v, "anim", 16).to_ascii_lowercase();
     Some(Use { action, args, vk, key, hold_ms, prompt, menu, foot, anim })
@@ -488,6 +495,33 @@ mod tests {
         assert_eq!((u.action, u.menu, p.sign.as_str()), ("property", true, "Ваше"));
         used(u, &p.id);
         assert!(rp_keys().starts_with("open=property\n") && rp_keys().contains("open_id=house_d\n"));
+        crate::rppanel::reset();
+        reset();
+    }
+
+    #[test]
+    fn a_home_one_goes_into_sends_the_way_in_and_is_not_the_owners_page() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::rppanel::reset();
+        reset();
+        let v = json!({
+            "id": "house_d", "kind": "property", "name": "Дом", "pos": [1.0, 2.0, 3.0], "radius": 6.0, "action": "property_buy", "menu": false,
+            "label": "Ваша недвижимость: войти — зажмите E", "enter": true, "enter_action": "property_enter", "owned": true,
+        });
+        let mut p = parse(&v).unwrap();
+        crate::rppanel::properties(&json!({ "list": [], "mine": [{ "id": "house_d", "name": "Дом", "kind": "house" }] }));
+        mine(&mut p);
+        let u = p.use_.as_ref().unwrap();
+        assert_eq!((u.action, u.menu, u.prompt.as_str()), ("property_enter", false, "Ваша недвижимость: войти — зажмите E"));
+        used(u, &p.id);
+        let sent = take_used().unwrap();
+        assert_eq!((sent.0, sent.1["id"].as_str()), ("property_enter", Some("house_d")));
+        // Without `enter` (inside, or a home with rooms of its own): the page as before.
+        let mut plain = v.clone();
+        plain.as_object_mut().unwrap().remove("enter");
+        let mut p = parse(&plain).unwrap();
+        mine(&mut p);
+        assert_eq!(p.use_.as_ref().unwrap().action, "property");
         crate::rppanel::reset();
         reset();
     }
