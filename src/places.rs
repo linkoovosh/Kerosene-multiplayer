@@ -476,6 +476,15 @@ pub fn what_of(u: &Use, name: &str) -> String {
                 w = rest.trim_matches(|c: char| c.is_whitespace() || "—-".contains(c)).to_string();
             }
         }
+        // «Курьер: взять смену» at «Курьер · Ки-Ленто»: the name's head before a colon (F10's run of
+        // 19.12, the release's courier places).
+        if let Some((head, rest)) = w.split_once(':')
+            && !head.trim().is_empty()
+            && !rest.trim().is_empty()
+            && name.to_lowercase().starts_with(&head.trim().to_lowercase())
+        {
+            w = rest.trim().to_string();
+        }
     }
     // The words only the place's name or its head («Банкомат» of «Банкомат · Вайс-Сити Бич»,
     // F10's run of 19.12): no words of their own.
@@ -630,6 +639,9 @@ mod tests {
             reach: None,
         };
         assert_eq!(what_of(&use_of(&json!({ "action": "bank", "menu": true, "label": "Банкомат — зажмите E" }), "").unwrap(), "Банкомат · Вайс-Сити Бич"), "Деньги и счёт");
+        let courier = use_of(&json!({ "action": "job_start", "job": "courier", "label": "Курьер: взять смену — зажмите E" }), "").unwrap();
+        assert_eq!(what_of(&courier, "Курьер · Ки-Ленто"), "Взять смену");
+        assert_eq!(what_of(&courier, "Склад"), "Курьер: взять смену", "a head that is not the place's name stays");
         set_here(None);
         assert_eq!(here_keys(None), "here_id=\nhere_kind=\nhere_name=\nhere_what=\nhere_key=\n");
         assert_eq!(use_here("atm_3"), Err("too_far".into()), "not stood in");
