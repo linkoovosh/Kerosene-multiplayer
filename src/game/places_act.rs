@@ -411,7 +411,9 @@ impl PlacesAct {
         // the game is paused, or without the camera.
         let dt = self.last.map_or(0.0, |t| now.duration_since(t).as_secs_f32()).min(0.25);
         self.last = Some(now);
-        let paused = unsafe { self.paused(hook, now) };
+        // LinkoArts: nothing either under larp's windows or the game's map (`crate::cover`).
+        let covered = crate::cover::covered();
+        let paused = unsafe { self.paused(hook, now) } || covered;
         let read = if paused { None } else { unsafe { View::read(hook, me) } };
         if let Some((_, degrees)) = read
             && self.units_told != Some(degrees)
@@ -519,20 +521,22 @@ impl PlacesAct {
         }
 
         // The key to hold, in the ring of a place with something to do; the job's scenario while held.
-        let scenario = unsafe { self.key(hook, ped, inside.map(|(_, p)| p), paused, now) };
+        let scenario = unsafe { self.key(hook, ped, inside.map(|(_, p)| p), paused, covered, now) };
         unsafe { self.play(hook, ped, scenario) };
     }
 
     /// The key of the place the player is in: held, its progress in the corner, the place's op sent
     /// at its end. The scenario to play while it is held (`point.anim`), if one fits.
-    unsafe fn key(&mut self, hook: &Hook, ped: Entity, inside: Option<Place>, paused: bool, now: Instant) -> Option<u32> {
+    unsafe fn key(&mut self, hook: &Hook, ped: Entity, inside: Option<Place>, paused: bool, covered: bool, now: Instant) -> Option<u32> {
         crate::places::set_here(inside.as_ref());
+        // Under larp's window E is the window's (a letter typed), not the place's: held no further.
+        let inside = inside.filter(|_| !covered);
         let Some(p) = inside else {
             self.hold = None;
             self.let_go = false;
             return None;
         };
-        let u = p.use_.as_ref()?;
+        let u = &crate::places::as_now(p.use_.as_ref()?);
         // LinkoArts: a point done on foot: out of the car first (the server would say `on_foot`).
         let riding = unsafe { vehicle_in(hook, ped) }.is_some();
         if u.foot && riding {

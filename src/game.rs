@@ -6385,9 +6385,12 @@ unsafe fn tick(
         log_line(hook, "teleport: the server moved this player");
     }
     if !shared.previewing() {
-        unsafe { name_tags(hook, &peers, puppets) };
-        if let Ok(mut ranks) = RANKS.lock() {
-            unsafe { ranks.get_or_insert_with(Default::default).tick(hook, ped, &peers, puppets, now) };
+        // LinkoArts: none over larp's windows or the game's map (`crate::cover`).
+        if !crate::cover::covered() {
+            unsafe { name_tags(hook, &peers, puppets) };
+            if let Ok(mut ranks) = RANKS.lock() {
+                unsafe { ranks.get_or_insert_with(Default::default).tick(hook, ped, &peers, puppets, now) };
+            }
         }
         // LinkoArts: the RP places: rings, signs, the key to hold, the shift's waypoint.
         if let Ok(mut places) = PLACES.lock() {
@@ -8292,7 +8295,8 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
             }
         }
     }
-    if !HUD.load(Ordering::Relaxed) {
+    // LinkoArts: the strip is not drawn over larp's windows or the game's map (`crate::cover`).
+    if !HUD.load(Ordering::Relaxed) || crate::cover::covered() {
         return;
     }
     let peers = shared.peers();

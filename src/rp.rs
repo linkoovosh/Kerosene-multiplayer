@@ -97,6 +97,13 @@ const LOG_MOST: usize = 20;
 pub const NEAR: f32 = 10.0;
 /// An order the server has not answered in this long: `timeout`.
 const ANSWER_WAIT: Duration = Duration::from_secs(15);
+/// Orders the server answers only when the other player does: a cash offer stands 30 s there
+/// (`expired` after it); waited on longer here, so «не подтвердил» is what is told, not `timeout`.
+const OFFER_WAIT: Duration = Duration::from_secs(40);
+
+fn wait_of(cmd: &str) -> Duration {
+    if cmd == "rp_give_cash" { OFFER_WAIT } else { ANSWER_WAIT }
+}
 /// The orders the build may send.
 const ORDERS: [&str; 15] = [
     "rp_license_buy",
@@ -693,7 +700,7 @@ fn text_of(v: &Value, k: &str) -> String {
 
 /// Orders the server left unanswered too long: `timeout`.
 fn expire(s: &mut State, now: Instant) {
-    if let Some(at) = s.waiting.iter().position(|(_, _, since, _)| now >= *since + ANSWER_WAIT) {
+    if let Some(at) = s.waiting.iter().position(|(_, cmd, since, _)| now >= *since + wait_of(cmd)) {
         let (rid, cmd, _, _) = s.waiting.remove(at);
         s.answer = format!("{rid}:{cmd}:error:timeout");
         s.answer_text.clear();
@@ -1547,6 +1554,11 @@ fn place_of(j: &JobNow) -> crate::places::Place {
     }
 }
 
+/// The job of the shift under way (`None`: none, or not on an RP server).
+pub fn shift_job() -> Option<String> {
+    state(|s| if s.rp { s.job.as_ref().map(|j| j.job.clone()).filter(|j| !j.is_empty()) } else { None })
+}
+
 /// The shift's point as a place, while a shift is under way.
 pub fn job_place() -> Option<crate::places::Place> {
     state(|s| if s.rp { s.job.as_ref().map(place_of) } else { None })
@@ -1696,6 +1708,31 @@ mod tests {
         welcome(Some(&json!({ "mode": "rp", "rp": {} })));
         character(&json!({ "first_name": "Иван", "last_name": "Петров", "passport": "123456" }));
         assert!(drain().is_empty());
+        reset();
+    }
+
+    #[test]
+    fn a_cash_offer_is_waited_on_past_the_servers_thirty_seconds_and_a_shift_s_start_ends_it() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        reset();
+        welcome(Some(&json!({ "mode": "rp", "rp": {} })));
+        character(&json!({ "first_name": "Иван", "last_name": "Петров", "passport": "123456", "cash": 1200 }));
+        set_near(vec![("u2".into(), "Анна".into(), 2.0)]);
+        assert_eq!(order("rp_give_cash", &f(&[("to", "u2"), ("amount", "100")]), "g1", now), Ok(()));
+        take_outgoing();
+        // The other player has 30 s to say yes: no «сервер не ответил» before the server's `expired`.
+        assert!(!status_text(now + Duration::from_secs(31)).contains("g1:rp_give_cash:error:timeout"));
+        assert!(status_text(now + Duration::from_secs(41)).contains("answer=g1:rp_give_cash:error:timeout\n"));
+
+        // A shift's start, while that shift is under way, is its end (the place said «взять смену» on).
+        let start = crate::places::use_of(&json!({ "action": "job_start", "job": "courier", "label": "Курьер: взять смену — зажмите E" }), "").unwrap();
+        assert_eq!(crate::places::as_now(&start).action, "job_start", "no shift");
+        job(&json!({ "job": "courier", "title": "Курьер", "active": true, "point": { "name": "Пристань", "pos": [1.0, 2.0, null] } }));
+        let now_use = crate::places::as_now(&start);
+        assert_eq!((now_use.action, now_use.prompt.as_str(), now_use.args.clone()), ("job_stop", "Закончить смену", json!({})));
+        let trucker = crate::places::use_of(&json!({ "action": "job_start", "job": "trucker", "prompt": "Дальнобойщик" }), "").unwrap();
+        assert_eq!(crate::places::as_now(&trucker).action, "job_start", "another job's start stays");
         reset();
     }
 

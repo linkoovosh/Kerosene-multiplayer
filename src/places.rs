@@ -414,20 +414,75 @@ pub fn rp_keys() -> String {
     state(|s| format!("open={}\nopen_seq={}\nopen_id={}\n", s.open, s.open_seq, s.open_id))
 }
 
+/// The place's use as it is now: a shift's start, while that shift is under way, ends it
+/// (the server answers `on_job` to a second start; the place said «взять смену» on, 19.12).
+pub fn as_now(u: &Use) -> Use {
+    let mut now = u.clone();
+    if u.action != "job_start" {
+        return now;
+    }
+    let Some(on) = crate::rp::shift_job() else { return now };
+    let its = u.args.get("job").and_then(Value::as_str).unwrap_or("");
+    if its.is_empty() || its == on {
+        now.action = "job_stop";
+        now.args = json!({});
+        now.prompt = "Закончить смену".into();
+        now.menu = false;
+        now.anim.clear();
+    }
+    now
+}
+
+/// What is done at a place, as a line of the build's «Взаимодействие» (its key is the row's digit):
+/// the prompt without «зажмите E» and without the place's own name before it; a bank's page with
+/// no words of its own is «Деньги и счёт».
+pub fn what_of(u: &Use, name: &str) -> String {
+    let mut w = u.prompt.trim().to_string();
+    let low = w.to_lowercase();
+    if let Some(at) = low.find("зажмите") {
+        // «Сдать заказ — зажмите E» / «Зажмите E — сдать заказ» / «…, зажмите E»: the other half.
+        let (before, after) = (w[..at].to_string(), w[at..].to_string());
+        let after = after.split_once(['—', '-', ',']).map_or(String::new(), |(_, r)| r.to_string());
+        let pick = if before.trim_matches(|c: char| c.is_whitespace() || "—-,:.".contains(c)).is_empty() { after } else { before };
+        w = pick.trim_matches(|c: char| c.is_whitespace() || "—-,:.".contains(c)).to_string();
+    }
+    let name = name.trim();
+    if !name.is_empty() {
+        for sep in [":", " —", " -"] {
+            if let Some(rest) = w.strip_prefix(&format!("{name}{sep}")) {
+                w = rest.trim_matches(|c: char| c.is_whitespace() || "—-".contains(c)).to_string();
+            }
+        }
+    }
+    if w.is_empty() || w.eq_ignore_ascii_case(name) || w.to_lowercase() == name.to_lowercase() {
+        w = match u.action {
+            "bank" => "Деньги и счёт".into(),
+            "licenses" => "Лицензии".into(),
+            "car_shop" => "Автосалон".into(),
+            "biz" => "Бизнес".into(),
+            _ => if w.is_empty() { name.to_string() } else { w },
+        };
+    }
+    let mut c = w.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
 /// `[rp]`'s `here_*` (see [`rp_keys`]).
 pub fn here_keys() -> String {
-    state(|s| {
+    let here = state(|s| s.here.clone());
+    {
         let mut t = String::new();
-        let here = s.here.as_ref().and_then(|p| p.use_.as_ref().map(|u| (p, u)));
-        let (id, kind, name, what, key) = match here {
-            Some((p, u)) => (p.id.as_str(), map_kind(&p.kind), p.name.as_str(), u.prompt.as_str(), u.key.as_str()),
+        let now = here.as_ref().and_then(|p| p.use_.as_ref().map(|u| (p, as_now(u))));
+        let what = now.as_ref().map_or(String::new(), |(p, u)| what_of(u, &p.name));
+        let (id, kind, name, what, key) = match &now {
+            Some((p, u)) => (p.id.as_str(), map_kind(&p.kind), p.name.as_str(), what.as_str(), u.key.as_str()),
             None => ("", "", "", "", ""),
         };
         for (k, v) in [("here_id", id), ("here_kind", kind), ("here_name", name), ("here_what", what), ("here_key", key)] {
             t.push_str(&format!("{k}={}\n", line(v)));
         }
         t
-    })
+    }
 }
 
 /// The fiber: the place the player stands in now (`None`: none).
@@ -445,7 +500,7 @@ pub fn use_here(id: &str) -> Result<(), String> {
     let here = state(|s| s.here.clone());
     let Some(p) = here.filter(|p| p.id == id) else { return Err("too_far".into()) };
     let Some(u) = p.use_.as_ref() else { return Err("nothing_here".into()) };
-    used(u, &p.id);
+    used(&as_now(u), &p.id);
     Ok(())
 }
 
@@ -516,6 +571,19 @@ mod tests {
         assert_eq!(map_kind("heist"), "heist");
         assert_eq!(map_kind("atm"), "bank");
         assert_eq!(map_kind("courier"), "job");
+    }
+
+    #[test]
+    fn what_is_done_at_a_place_is_said_without_its_key_and_its_name() {
+        let w = |v: Value, name: &str| what_of(&use_of(&v, name).unwrap(), name);
+        assert_eq!(w(json!({ "action": "bank", "menu": true, "label": "Банкомат — зажмите E" }), "Банкомат"), "Деньги и счёт");
+        assert_eq!(w(json!({ "action": "bank", "menu": true, "label": "Банк — зажмите E" }), "Банк"), "Деньги и счёт");
+        assert_eq!(w(json!({ "action": "job_start", "label": "Курьер: взять смену — зажмите E" }), "Курьер"), "Взять смену");
+        assert_eq!(w(json!({ "action": "job_deliver", "label": "Зажмите E — сдать заказ" }), "Пристань"), "Сдать заказ");
+        assert_eq!(w(json!({ "action": "job_deliver", "label": "Сдать поставку — зажмите E" }), "Магазин 24/7"), "Сдать поставку");
+        assert_eq!(w(json!({ "action": "bank", "menu": true, "prompt": "Деньги и счёт" }), "Банкомат"), "Деньги и счёт");
+        assert_eq!(w(json!({ "action": "biz", "menu": true, "label": "Магазин 24/7 — зажмите E" }), "Магазин 24/7"), "Бизнес");
+        assert_eq!(w(json!({ "action": "repair", "prompt": "начать ремонт" }), "Щитовая"), "Начать ремонт");
     }
 
     #[test]
