@@ -20,6 +20,9 @@ pub(super) struct StoryOff {
     controls: Vec<u64>,
     /// When the closed ground was last said.
     said: Option<Instant>,
+    /// When the player came into the world (story off), for the leftovers' first minute.
+    entered: Option<Instant>,
+    next_leftovers: Option<Instant>,
 }
 
 impl StoryOff {
@@ -57,8 +60,47 @@ impl StoryOff {
         }
     }
 
+    /// The save's leftovers at the RP way in (seen 19.12: the heroes' motorbike stood by door 4 at
+    /// every start from the 100 % save): in the first minute in the world, an empty vehicle the
+    /// story put there (not the street's, population 1-5) within [`crate::story::WAY_IN_REACH`]
+    /// of the way in is taken away. Nothing of a player's is parked there.
+    unsafe fn leftovers(&mut self, hook: &Hook, ped: Entity, in_world: bool, now: Instant) {
+        if !crate::story::is_off() || !in_world || !ped.valid() {
+            self.entered = None;
+            return;
+        }
+        let since = *self.entered.get_or_insert(now);
+        if now.duration_since(since) > Duration::from_secs(60) || self.next_leftovers.is_some_and(|t| now < t) {
+            return;
+        }
+        self.next_leftovers = Some(now + Duration::from_secs(2));
+        let at = crate::story::WAY_IN;
+        let mut found = Vec::new();
+        match unsafe { scan_managed(hook, id::GET_PED_NEARBY_VEHICLES, ped, None) } {
+            Some(list) => found = list,
+            None => unsafe { closest_vehicles(hook, at, crate::story::WAY_IN_REACH, &mut found) },
+        }
+        for car in found {
+            if !unsafe { exists(hook, car) } {
+                continue;
+            }
+            let p = unsafe { coords(hook, car) };
+            if (p[0] - at[0]).hypot(p[1] - at[1]) > crate::story::WAY_IN_REACH || !unsafe { seat_free(hook, car, -1) } {
+                continue;
+            }
+            let pop = unsafe { cell(hook, id::GET_ENTITY_POPULATION_TYPE, &car.cells()) } as u32;
+            if RANDOM_POPULATION.contains(&pop) {
+                continue;
+            }
+            let model = unsafe { cell(hook, id::GET_ENTITY_MODEL, &car.cells()) };
+            unsafe { delete(hook, car) };
+            log_line(hook, &format!("story: the save's vehicle {model:08X} (population {pop}) taken from the way in"));
+        }
+    }
+
     pub(super) unsafe fn tick(&mut self, hook: &Hook, ped: Entity, in_world: bool, now: Instant) {
         unsafe { self.house(hook, ped, in_world) };
+        unsafe { self.leftovers(hook, ped, in_world, now) };
         if !crate::story::ends_threads() || self.next.is_some_and(|at| now < at) {
             return;
         }

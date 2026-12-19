@@ -49,6 +49,11 @@ pub fn out_of_house(p: [f32; 3]) -> Option<[f32; 2]> {
     Some([h[0] + ux * (r + 4.0), h[1] + uy * (r + 4.0)])
 }
 
+/// The RP way in (the server's spawn, door 4 of the airport's arrivals) and the reach around it
+/// within which the save's own vehicles are taken away (`story_off`).
+pub const WAY_IN: [f32; 3] = [-2240.8, -652.4, 3.2];
+pub const WAY_IN_REACH: f32 = 15.0;
+
 /// The game's controls kept from it at a house while the story is off (GTA's names, hashed as
 /// `places_act` does): what its prompts there are answered with.
 pub const HOUSE_CONTROLS: [&str; 4] = ["INPUT_CONTEXT", "INPUT_CONTEXT_SECONDARY", "INPUT_TALK", "INPUT_PICKUP"];
