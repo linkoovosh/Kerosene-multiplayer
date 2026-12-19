@@ -412,7 +412,8 @@ impl PlacesAct {
         let dt = self.last.map_or(0.0, |t| now.duration_since(t).as_secs_f32()).min(0.25);
         self.last = Some(now);
         // LinkoArts: nothing either under larp's windows or the game's map (`crate::cover`).
-        let covered = crate::cover::covered();
+        // Lying knocked out (larp's «Без сознания» over it) nothing is done at a place either.
+        let covered = crate::cover::covered() || crate::rp::is_down();
         let paused = unsafe { self.paused(hook, now) } || covered;
         let read = if paused { None } else { unsafe { View::read(hook, me) } };
         if let Some((_, degrees)) = read
@@ -628,7 +629,8 @@ unsafe fn column(hook: &Hook, view: &View, at: [f32; 2], z: f32, top: f32, rgba:
 /// the screen, in the middle (Home's notices are at the top right: the owner's test saw them over
 /// each other, 16.12).
 unsafe fn prompt(hook: &Hook, key: &str, what: &str, progress: f32, done: bool) {
-    let (left, top, width, height) = (0.36, 0.835, 0.28, 0.058);
+    // Above the game's subtitles (two lines from about 0.84 of the height down; the run of 19.12).
+    let (left, top, width, height) = (0.36, 0.735, 0.28, 0.058);
     // On an RP server in its banner's look: black glass, an orange bar and key cap.
     let rp = crate::rp::is_rp();
     let (cap, cap_ink) = if rp { (ink::RP_ACCENT, ink::RP_INK) } else { (0xE9EEF7F0, 0x080B12FF) };
