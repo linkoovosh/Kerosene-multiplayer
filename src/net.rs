@@ -2159,6 +2159,8 @@ fn forget_token(live: &Live, kind: Kind) {
 
 /// The saved character put on this player: its clothes and body (the fiber does it).
 fn restore_character(shared: &Shared, character: &Value, log: &Log) {
+    // The base of an RP character (a preset's or a street model's): Kerosene's model changer.
+    crate::rpstart::want_model(character.get("m").and_then(Value::as_str));
     let look = account::Look::parse(character);
     if look.is_empty() {
         return;

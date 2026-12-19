@@ -125,6 +125,12 @@ struct State {
     shacks: Option<Value>,
     alarm: Option<(String, Instant)>,
     my_shack: String,
+    /// The model to ask Kerosene for (the fiber takes it): a base's, the played character's, 0: none.
+    model_ask: Option<u64>,
+    /// The model asked for last (0: the save's own).
+    model_now: u64,
+    /// `going`, `ok`, `error:<why>`.
+    model_answer: String,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -244,6 +250,34 @@ pub fn character(c: &Value) {
     });
 }
 
+/// The model a base or a kept look names is to be worn (Kerosene's model changer does it, on the
+/// fiber): asked once per model. `None`: the look names none, nothing is asked.
+pub fn want_model(m: Option<&str>) {
+    let Some(key) = m.and_then(|m| u64::from_str_radix(m.trim(), 16).ok()) else { return };
+    state(|s| wear(s, key));
+}
+
+fn wear(s: &mut State, key: u64) {
+    if s.model_now != key || s.model_answer.starts_with("error") {
+        s.model_ask = Some(key);
+    }
+}
+
+/// The fiber's: the model to hand Kerosene now.
+pub fn take_model() -> Option<u64> {
+    state(|s| {
+        let key = s.model_ask.take()?;
+        s.model_now = key;
+        s.model_answer = "going".into();
+        Some(key)
+    })
+}
+
+/// Kerosene's answer.
+pub fn model_done(ok: bool, why: &str) {
+    state(|s| s.model_answer = if ok { "ok".into() } else { format!("error:{}", line(why)) });
+}
+
 /// The server's `guide`, `shack`, `shacks`, `shack_alarm`, `backstories`: `true` when it is one.
 pub fn message(op: &str, payload: &Value, now: Instant) -> bool {
     state(|s| match op {
@@ -294,6 +328,7 @@ pub fn status_keys(now: Instant) -> Vec<(&'static str, String)> {
             ("char_step", e.step().to_string()),
             ("char_sex", e.sex.clone().unwrap_or_default()),
             ("char_base", e.base.clone().unwrap_or_default()),
+            ("char_model", s.model_answer.clone()),
             ("char_tattoo", e.tattoo.clone().unwrap_or_default().join(",")),
             (
                 "char_clothes",
@@ -439,6 +474,10 @@ fn step(s: &mut State, step: &str, value: &str) -> Result<Order, String> {
             let sex = s.editor.sex.clone().unwrap_or_default();
             if !s.bases.iter().any(|b| b.id == value && b.sex == sex) {
                 return refuse(s, "bad_base", "Такой основы для этого пола нет.");
+            }
+            // Seen at once: the base is tried on.
+            if let Some(key) = s.bases.iter().find(|b| b.id == value).and_then(|b| u64::from_str_radix(&b.model, 16).ok()) {
+                wear(s, key);
             }
             s.editor.base = Some(value);
             s.editor.tattoo = None;

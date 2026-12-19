@@ -5585,6 +5585,16 @@ unsafe fn lead_tick(hook: &Hook, shared: &Shared, ped: Entity, now: Instant) {
             crate::chat::local("warn", "Персонаж", &text);
         }
     }
+    // An RP character's base (`crate::rpstart`), once the player stands in the world.
+    if placed
+        && !in_vehicle
+        && let Some(key) = crate::rpstart::take_model()
+    {
+        log_line(hook, &format!("rp: the model {key:016X} (Kerosene)"));
+        if let Err(why) = crate::addon::wear_model(key) {
+            crate::rpstart::model_done(false, why);
+        }
+    }
 }
 
 /// LinkoArts: a single-player start's pass: four times a second the player (its model and car, for
