@@ -429,12 +429,22 @@ pub fn rp_keys() -> String {
 
 /// The place's use as it is now: a shift's start, while that shift is under way, ends it
 /// (the server answers `on_job` to a second start; the place said «взять смену» on, 19.12).
+/// Takes `crate::rp`'s lock: not to be called under it (use [`as_now_in`] there).
 pub fn as_now(u: &Use) -> Use {
+    if u.action != "job_start" {
+        return u.clone();
+    }
+    as_now_in(u, crate::rp::shift_job().as_deref())
+}
+
+/// [`as_now`] with the shift under way (`shift`: its job) given, for a caller that holds
+/// `crate::rp`'s lock (`rp::status_text`: taking it again there hung the game, 19.12).
+pub fn as_now_in(u: &Use, shift: Option<&str>) -> Use {
     let mut now = u.clone();
     if u.action != "job_start" {
         return now;
     }
-    let Some(on) = crate::rp::shift_job() else { return now };
+    let Some(on) = shift else { return now };
     let its = u.args.get("job").and_then(Value::as_str).unwrap_or("");
     if its.is_empty() || its == on {
         now.action = "job_stop";
@@ -467,7 +477,10 @@ pub fn what_of(u: &Use, name: &str) -> String {
             }
         }
     }
-    if w.is_empty() || w.eq_ignore_ascii_case(name) || w.to_lowercase() == name.to_lowercase() {
+    // The words only the place's name or its head («Банкомат» of «Банкомат · Вайс-Сити Бич»,
+    // F10's run of 19.12): no words of their own.
+    let (wl, nl) = (w.to_lowercase(), name.to_lowercase());
+    if w.is_empty() || wl == nl || (!nl.is_empty() && nl.starts_with(&wl)) {
         w = match u.action {
             "bank" => "Деньги и счёт".into(),
             "licenses" => "Лицензии".into(),
@@ -480,12 +493,13 @@ pub fn what_of(u: &Use, name: &str) -> String {
     c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
 }
 
-/// `[rp]`'s `here_*` (see [`rp_keys`]).
-pub fn here_keys() -> String {
+/// `[rp]`'s `here_*` (see [`rp_keys`]), with the shift under way (`shift`: its job). Called by
+/// `rp::status_text` under `crate::rp`'s lock, so it takes nothing of `crate::rp`.
+pub fn here_keys(shift: Option<&str>) -> String {
     let here = state(|s| s.here.clone());
     {
         let mut t = String::new();
-        let now = here.as_ref().and_then(|p| p.use_.as_ref().map(|u| (p, as_now(u))));
+        let now = here.as_ref().and_then(|p| p.use_.as_ref().map(|u| (p, as_now_in(u, shift))));
         let what = now.as_ref().map_or(String::new(), |(p, u)| what_of(u, &p.name));
         let (id, kind, name, what, key) = match &now {
             Some((p, u)) => (p.id.as_str(), map_kind(&p.kind), p.name.as_str(), what.as_str(), u.key.as_str()),
@@ -615,11 +629,12 @@ mod tests {
             use_: use_of(&json!({ "action": "bank", "menu": true, "prompt": "Деньги и счёт" }), ""),
             reach: None,
         };
+        assert_eq!(what_of(&use_of(&json!({ "action": "bank", "menu": true, "label": "Банкомат — зажмите E" }), "").unwrap(), "Банкомат · Вайс-Сити Бич"), "Деньги и счёт");
         set_here(None);
-        assert_eq!(here_keys(), "here_id=\nhere_kind=\nhere_name=\nhere_what=\nhere_key=\n");
+        assert_eq!(here_keys(None), "here_id=\nhere_kind=\nhere_name=\nhere_what=\nhere_key=\n");
         assert_eq!(use_here("atm_3"), Err("too_far".into()), "not stood in");
         set_here(Some(&atm));
-        assert_eq!(here_keys(), "here_id=atm_3\nhere_kind=bank\nhere_name=Банкомат\nhere_what=Деньги и счёт\nhere_key=E\n");
+        assert_eq!(here_keys(None), "here_id=atm_3\nhere_kind=bank\nhere_name=Банкомат\nhere_what=Деньги и счёт\nhere_key=E\n");
         let seq = state(|s| s.open_seq);
         assert_eq!(use_here("atm_3"), Ok(()));
         // A menu place opens its page, as its key would.

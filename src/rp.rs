@@ -598,7 +598,9 @@ pub fn status_text(now: Instant) -> String {
         let job_place = s.job.as_ref().map(place_of);
         t.push_str(&crate::places::job_keys(job_place.as_ref(), s.job.as_ref().map(|j| (j.step.as_str(), j.hint.as_str()))));
         t.push_str(&crate::places::rp_keys());
-        t.push_str(&crate::places::here_keys());
+        // The shift as `shift_job` says it, read here: this lock is held.
+        let shift = s.job.as_ref().map(|j| j.job.as_str()).filter(|j| !j.is_empty());
+        t.push_str(&crate::places::here_keys(shift));
         t.push_str(&crate::fire::rp_keys());
         t.push_str(&crate::rppanel::rp_keys());
         t.push_str(&crate::rpems::rp_keys(now));
@@ -1753,6 +1755,40 @@ mod tests {
         assert_eq!((now_use.action, now_use.prompt.as_str(), now_use.args.clone()), ("job_stop", "Закончить смену", json!({})));
         let trucker = crate::places::use_of(&json!({ "action": "job_start", "job": "trucker", "prompt": "Дальнобойщик" }), "").unwrap();
         assert_eq!(crate::places::as_now(&trucker).action, "job_start", "another job's start stays");
+        reset();
+    }
+
+    /// The status written while the player stands at a shift's place with that shift under way:
+    /// `status_text` holds this module's lock and the place's words ask for the shift (the game hung
+    /// on 19.12 at `courier_key_lento`, the lock taken twice). Run on a thread of its own so that a
+    /// lock taken twice fails here rather than hanging the tests.
+    #[test]
+    fn the_status_at_a_shifts_place_during_the_shift_is_written_without_taking_the_lock_twice() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        welcome(Some(&json!({ "mode": "rp", "rp": {} })));
+        character(&json!({ "first_name": "Иван", "last_name": "Петров", "passport": "123456" }));
+        job(&json!({ "job": "courier", "title": "Курьер", "active": true, "point": { "name": "Пристань", "pos": [1.0, 2.0, null] } }));
+        let place = crate::places::Place {
+            id: "courier_key_lento".into(),
+            kind: "courier".into(),
+            name: "Курьер · Ки-Ленто".into(),
+            sign: String::new(),
+            at: [0.0, 0.0],
+            z: None,
+            radius: 2.0,
+            kind_title: String::new(),
+            use_: crate::places::use_of(&json!({ "action": "job_start", "job": "courier", "label": "Курьер: взять смену — зажмите E" }), ""),
+            reach: None,
+        };
+        crate::places::set_here(Some(&place));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(status_text(Instant::now()));
+        });
+        let t = rx.recv_timeout(Duration::from_secs(10)).expect("status_text took the RP lock twice");
+        assert!(t.contains("here_id=courier_key_lento\n") && t.contains("here_what=Закончить смену\n"), "{t}");
+        crate::places::set_here(None);
         reset();
     }
 
