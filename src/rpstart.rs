@@ -133,6 +133,9 @@ struct State {
     model_answer: String,
     /// The server has said which characters there are.
     listed: bool,
+    /// One more with every `guide` and every `shack` of the server (a window opens on the change).
+    guide_seq: u64,
+    shack_seq: u64,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -286,10 +289,12 @@ pub fn message(op: &str, payload: &Value, now: Instant) -> bool {
     state(|s| match op {
         "guide" => {
             s.guide = Some(payload.clone());
+            s.guide_seq += 1;
             true
         }
         "shack" => {
             s.shack = Some(payload.clone());
+            s.shack_seq += 1;
             true
         }
         "shacks" => {
@@ -333,6 +338,8 @@ pub fn status_keys(now: Instant) -> Vec<(&'static str, String)> {
             ("char_sex", e.sex.clone().unwrap_or_default()),
             ("char_base", e.base.clone().unwrap_or_default()),
             ("char_model", s.model_answer.clone()),
+            ("guide_seq", s.guide_seq.to_string()),
+            ("shack_seq", s.shack_seq.to_string()),
             ("char_tattoo", e.tattoo.clone().unwrap_or_default().join(",")),
             (
                 "char_clothes",
@@ -541,6 +548,8 @@ pub fn order(cmd: &str, get: &dyn Fn(&str) -> String, playing: bool) -> Option<R
             "stash_put" => "shack_stash_put",
             "stash_take" => "shack_stash_take",
             "frozen_take" => "shack_frozen_take",
+            // Inside (the server of the places audit: `property_enter`).
+            "enter" => "property_enter",
             _ => return None,
         })
     };
