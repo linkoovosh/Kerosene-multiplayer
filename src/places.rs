@@ -90,6 +90,9 @@ struct State {
     open: String,
     open_id: String,
     open_seq: u64,
+    /// LinkoArts: the place the player stands in (the fiber says), for the build's «Взаимодействие»
+    /// with objects (`[rp] here_*`, `rp_place_use`).
+    here: Option<Place>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -288,6 +291,17 @@ pub fn map_kind(kind: &str) -> &'static str {
         "bank" => "bank",
         "shop" | "license" | "exam" | "business" => "shop",
         "apply" | "court" => "place",
+        // LinkoArts RP's look: the criminal world's places apart (the server's crime kinds), each
+        // with the icon of what goes on there.
+        "gang" | "gang_base" | "mafia" | "turf" | "war" | "incident" => "crime",
+        "market" | "drop" | "van" => "crime_money",
+        "heist" => "heist",
+        // The start (RP start's server): the guide at each arrival, the slums' trailers and abandoned
+        // houses, the pawn shops that sell their locks, a hotel's rooms by the week.
+        "guide" => "guide",
+        "shack" | "trailer" => "shack",
+        "pawn" => "pawn",
+        "hotel" => "rent",
         _ => "place",
     }
 }
@@ -407,8 +421,100 @@ pub fn prompt_line(u: &Use) -> String {
 
 /// `[rp]`'s `open` (a page Home / F10 opens: `bank`, `licenses`, `car_shop`, `biz`), `open_seq`,
 /// and `open_id`: the place it was opened at (a business: whose card `[rp_biz_card]` is to be).
+/// [`here_keys`], `here_*`: the place the player stands in with something to do there (its id, its kind as the
+/// map has it, its name, what is done there, the key).
 pub fn rp_keys() -> String {
     state(|s| format!("open={}\nopen_seq={}\nopen_id={}\n", s.open, s.open_seq, s.open_id))
+}
+
+/// The place's use as it is now: a shift's start, while that shift is under way, ends it
+/// (the server answers `on_job` to a second start; the place said «взять смену» on, 19.12).
+pub fn as_now(u: &Use) -> Use {
+    let mut now = u.clone();
+    if u.action != "job_start" {
+        return now;
+    }
+    let Some(on) = crate::rp::shift_job() else { return now };
+    let its = u.args.get("job").and_then(Value::as_str).unwrap_or("");
+    if its.is_empty() || its == on {
+        now.action = "job_stop";
+        now.args = json!({});
+        now.prompt = "Закончить смену".into();
+        now.menu = false;
+        now.anim.clear();
+    }
+    now
+}
+
+/// What is done at a place, as a line of the build's «Взаимодействие» (its key is the row's digit):
+/// the prompt without «зажмите E» and without the place's own name before it; a bank's page with
+/// no words of its own is «Деньги и счёт».
+pub fn what_of(u: &Use, name: &str) -> String {
+    let mut w = u.prompt.trim().to_string();
+    let low = w.to_lowercase();
+    if let Some(at) = low.find("зажмите") {
+        // «Сдать заказ — зажмите E» / «Зажмите E — сдать заказ» / «…, зажмите E»: the other half.
+        let (before, after) = (w[..at].to_string(), w[at..].to_string());
+        let after = after.split_once(['—', '-', ',']).map_or(String::new(), |(_, r)| r.to_string());
+        let pick = if before.trim_matches(|c: char| c.is_whitespace() || "—-,:.".contains(c)).is_empty() { after } else { before };
+        w = pick.trim_matches(|c: char| c.is_whitespace() || "—-,:.".contains(c)).to_string();
+    }
+    let name = name.trim();
+    if !name.is_empty() {
+        for sep in [":", " —", " -"] {
+            if let Some(rest) = w.strip_prefix(&format!("{name}{sep}")) {
+                w = rest.trim_matches(|c: char| c.is_whitespace() || "—-".contains(c)).to_string();
+            }
+        }
+    }
+    if w.is_empty() || w.eq_ignore_ascii_case(name) || w.to_lowercase() == name.to_lowercase() {
+        w = match u.action {
+            "bank" => "Деньги и счёт".into(),
+            "licenses" => "Лицензии".into(),
+            "car_shop" => "Автосалон".into(),
+            "biz" => "Бизнес".into(),
+            _ => if w.is_empty() { name.to_string() } else { w },
+        };
+    }
+    let mut c = w.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+/// `[rp]`'s `here_*` (see [`rp_keys`]).
+pub fn here_keys() -> String {
+    let here = state(|s| s.here.clone());
+    {
+        let mut t = String::new();
+        let now = here.as_ref().and_then(|p| p.use_.as_ref().map(|u| (p, as_now(u))));
+        let what = now.as_ref().map_or(String::new(), |(p, u)| what_of(u, &p.name));
+        let (id, kind, name, what, key) = match &now {
+            Some((p, u)) => (p.id.as_str(), map_kind(&p.kind), p.name.as_str(), what.as_str(), u.key.as_str()),
+            None => ("", "", "", "", ""),
+        };
+        for (k, v) in [("here_id", id), ("here_kind", kind), ("here_name", name), ("here_what", what), ("here_key", key)] {
+            t.push_str(&format!("{k}={}\n", line(v)));
+        }
+        t
+    }
+}
+
+/// The fiber: the place the player stands in now (`None`: none).
+pub fn set_here(p: Option<&Place>) {
+    state(|s| {
+        if s.here.as_ref().map(|h| &h.id) != p.map(|p| &p.id) {
+            s.here = p.cloned();
+        }
+    });
+}
+
+/// `rp_place_use {id}` (the build's «Взаимодействие»): the place the player stands in done as if
+/// its key were held to the end; the server checks the distance as it does for the key.
+pub fn use_here(id: &str) -> Result<(), String> {
+    let here = state(|s| s.here.clone());
+    let Some(p) = here.filter(|p| p.id == id) else { return Err("too_far".into()) };
+    let Some(u) = p.use_.as_ref() else { return Err("nothing_here".into()) };
+    used(&as_now(u), &p.id);
+    Ok(())
 }
 
 /// A refusal `too_far` with the place to go to (server-core): marked as the waypoint.
@@ -469,6 +575,58 @@ pub fn take_used() -> Option<(&'static str, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_criminal_worlds_places_are_a_kind_of_their_own_on_the_map() {
+        assert_eq!(map_kind("turf"), "crime");
+        assert_eq!(map_kind("gang_base"), "crime");
+        assert_eq!(map_kind("market"), "crime_money");
+        assert_eq!(map_kind("heist"), "heist");
+        assert_eq!((map_kind("guide"), map_kind("shack"), map_kind("pawn"), map_kind("hotel")), ("guide", "shack", "pawn", "rent"));
+        assert_eq!(map_kind("atm"), "bank");
+        assert_eq!(map_kind("courier"), "job");
+    }
+
+    #[test]
+    fn what_is_done_at_a_place_is_said_without_its_key_and_its_name() {
+        let w = |v: Value, name: &str| what_of(&use_of(&v, name).unwrap(), name);
+        assert_eq!(w(json!({ "action": "bank", "menu": true, "label": "Банкомат — зажмите E" }), "Банкомат"), "Деньги и счёт");
+        assert_eq!(w(json!({ "action": "bank", "menu": true, "label": "Банк — зажмите E" }), "Банк"), "Деньги и счёт");
+        assert_eq!(w(json!({ "action": "job_start", "label": "Курьер: взять смену — зажмите E" }), "Курьер"), "Взять смену");
+        assert_eq!(w(json!({ "action": "job_deliver", "label": "Зажмите E — сдать заказ" }), "Пристань"), "Сдать заказ");
+        assert_eq!(w(json!({ "action": "job_deliver", "label": "Сдать поставку — зажмите E" }), "Магазин 24/7"), "Сдать поставку");
+        assert_eq!(w(json!({ "action": "bank", "menu": true, "prompt": "Деньги и счёт" }), "Банкомат"), "Деньги и счёт");
+        assert_eq!(w(json!({ "action": "biz", "menu": true, "label": "Магазин 24/7 — зажмите E" }), "Магазин 24/7"), "Бизнес");
+        assert_eq!(w(json!({ "action": "repair", "prompt": "начать ремонт" }), "Щитовая"), "Начать ремонт");
+    }
+
+    #[test]
+    fn the_place_stood_in_is_told_to_the_build_and_done_from_it() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let atm = Place {
+            id: "atm_3".into(),
+            kind: "atm".into(),
+            name: "Банкомат".into(),
+            sign: String::new(),
+            at: [0.0, 0.0],
+            z: None,
+            radius: 2.0,
+            kind_title: String::new(),
+            use_: use_of(&json!({ "action": "bank", "menu": true, "prompt": "Деньги и счёт" }), ""),
+            reach: None,
+        };
+        set_here(None);
+        assert_eq!(here_keys(), "here_id=\nhere_kind=\nhere_name=\nhere_what=\nhere_key=\n");
+        assert_eq!(use_here("atm_3"), Err("too_far".into()), "not stood in");
+        set_here(Some(&atm));
+        assert_eq!(here_keys(), "here_id=atm_3\nhere_kind=bank\nhere_name=Банкомат\nhere_what=Деньги и счёт\nhere_key=E\n");
+        let seq = state(|s| s.open_seq);
+        assert_eq!(use_here("atm_3"), Ok(()));
+        // A menu place opens its page, as its key would.
+        assert_eq!(state(|s| (s.open.clone(), s.open_id.clone(), s.open_seq)), ("bank".into(), "atm_3".into(), seq + 1));
+        assert_eq!(use_here("atm_9"), Err("too_far".into()), "another place");
+        set_here(None);
+    }
 
     #[test]
     fn ones_own_property_offers_the_owners_page() {

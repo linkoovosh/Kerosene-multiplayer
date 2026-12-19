@@ -229,16 +229,26 @@ fn height_of(p: &Place) -> f32 {
 
 /// A colour by the place's kind (`0xRRGGBBAA`, the alpha given apart).
 fn tint(kind: &str) -> u32 {
-    match crate::places::map_kind(kind) {
+    let kind = crate::places::map_kind(kind);
+    // LinkoArts RP's look: jobs and the city's places in the banner's orange; the services keep
+    // their own colours, which say what they are.
+    if crate::rp::is_rp() && matches!(kind, "job" | "place" | "guide") {
+        return ink::RP_ACCENT & 0xFFFF_FF00;
+    }
+    // The criminal world: red.
+    if matches!(kind, "crime" | "crime_money" | "heist") {
+        return 0xE0_38_3E_00;
+    }
+    match kind {
         "job" => 0xF0_6E_B4_00,
-        "rent" | "property" => 0x3F_D1_C2_00,
+        "rent" | "property" | "shack" => 0x3F_D1_C2_00,
         "ems" => 0x6E_C6_FF_00,
         "police" | "jail" => 0x5C_86_FF_00,
         "fire" => 0xFF_6A_3D_00,
         "ranger" => 0x9C_C8_5A_00,
         "call" => 0xFF_B0_3F_00,
         "taxi" => 0xFF_D2_3F_00,
-        "bank" | "shop" | "garage" => 0x7B_E0_7B_00,
+        "bank" | "shop" | "garage" | "pawn" => 0x7B_E0_7B_00,
         "place" => 0xC8_A8_FF_00,
         _ => 0xE9_EE_F7_00,
     }
@@ -401,7 +411,10 @@ impl PlacesAct {
         // the game is paused, or without the camera.
         let dt = self.last.map_or(0.0, |t| now.duration_since(t).as_secs_f32()).min(0.25);
         self.last = Some(now);
-        let paused = unsafe { self.paused(hook, now) };
+        // LinkoArts: nothing either under larp's windows or the game's map (`crate::cover`).
+        // Lying knocked out (larp's «Без сознания» over it) nothing is done at a place either.
+        let covered = crate::cover::covered() || crate::rp::is_down();
+        let paused = unsafe { self.paused(hook, now) } || covered;
         let read = if paused { None } else { unsafe { View::read(hook, me) } };
         if let Some((_, degrees)) = read
             && self.units_told != Some(degrees)
@@ -509,19 +522,22 @@ impl PlacesAct {
         }
 
         // The key to hold, in the ring of a place with something to do; the job's scenario while held.
-        let scenario = unsafe { self.key(hook, ped, inside.map(|(_, p)| p), paused, now) };
+        let scenario = unsafe { self.key(hook, ped, inside.map(|(_, p)| p), paused, covered, now) };
         unsafe { self.play(hook, ped, scenario) };
     }
 
     /// The key of the place the player is in: held, its progress in the corner, the place's op sent
     /// at its end. The scenario to play while it is held (`point.anim`), if one fits.
-    unsafe fn key(&mut self, hook: &Hook, ped: Entity, inside: Option<Place>, paused: bool, now: Instant) -> Option<u32> {
+    unsafe fn key(&mut self, hook: &Hook, ped: Entity, inside: Option<Place>, paused: bool, covered: bool, now: Instant) -> Option<u32> {
+        crate::places::set_here(inside.as_ref());
+        // Under larp's window E is the window's (a letter typed), not the place's: held no further.
+        let inside = inside.filter(|_| !covered);
         let Some(p) = inside else {
             self.hold = None;
             self.let_go = false;
             return None;
         };
-        let u = p.use_.as_ref()?;
+        let u = &crate::places::as_now(p.use_.as_ref()?);
         // LinkoArts: a point done on foot: out of the car first (the server would say `on_foot`).
         let riding = unsafe { vehicle_in(hook, ped) }.is_some();
         if u.foot && riding {
@@ -613,21 +629,25 @@ unsafe fn column(hook: &Hook, view: &View, at: [f32; 2], z: f32, top: f32, rgba:
 /// the screen, in the middle (Home's notices are at the top right: the owner's test saw them over
 /// each other, 16.12).
 unsafe fn prompt(hook: &Hook, key: &str, what: &str, progress: f32, done: bool) {
-    let (left, top, width, height) = (0.36, 0.835, 0.28, 0.058);
+    // Above the game's subtitles (two lines from about 0.84 of the height down; the run of 19.12).
+    let (left, top, width, height) = (0.36, 0.735, 0.28, 0.058);
+    // On an RP server in its banner's look: black glass, an orange bar and key cap.
+    let rp = crate::rp::is_rp();
+    let (cap, cap_ink) = if rp { (ink::RP_ACCENT, ink::RP_INK) } else { (0xE9EEF7F0, 0x080B12FF) };
     unsafe {
-        rect(hook, left, top, width, height, ink::GLASS);
-        rect(hook, left, top, 0.0032, height, ink::ACCENT);
+        rect(hook, left, top, width, height, ink::glass());
+        rect(hook, left, top, if rp { 0.0048 } else { 0.0032 }, height, ink::accent());
         // The key's cap.
         let (kx, ky, kw, kh) = (left + 0.014, top + 0.011, 0.024, 0.036);
-        rect(hook, kx, ky, kw, kh, 0xE9EEF7F0);
-        text(hook, key, kx + kw * 0.5, ky + 0.004, 0.024, 0x080B12FF, 1);
+        rect(hook, kx, ky, kw, kh, cap);
+        text(hook, key, kx + kw * 0.5, ky + 0.004, 0.024, cap_ink, 1);
         let line = if done { "Готово".to_string() } else { what.to_string() };
         text(hook, &line, kx + kw + 0.012, top + 0.017, 0.0175, ink::TEXT, 0);
         // How long it is held.
         let (bx, by, bw) = (left + 0.014, top + height - 0.008, width - 0.028);
         rect(hook, bx, by, bw, 0.0035, ink::LINE);
         let fill = if done { bw } else { bw * progress };
-        rect(hook, bx, by, fill, 0.0035, if done { ink::OK } else { ink::ACCENT });
+        rect(hook, bx, by, fill, 0.0035, if done { ink::OK } else { ink::accent() });
     }
 }
 

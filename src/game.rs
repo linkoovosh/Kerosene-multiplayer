@@ -6417,9 +6417,12 @@ unsafe fn tick(
     // LinkoArts: the server put this player on a floor to be waited for (a home's rooms, its door).
     unsafe { enter_act::tick(hook, ped, now) };
     if !shared.previewing() {
-        unsafe { name_tags(hook, &peers, puppets) };
-        if let Ok(mut ranks) = RANKS.lock() {
-            unsafe { ranks.get_or_insert_with(Default::default).tick(hook, ped, &peers, puppets, now) };
+        // LinkoArts: none over larp's windows or the game's map (`crate::cover`).
+        if !crate::cover::covered() {
+            unsafe { name_tags(hook, &peers, puppets) };
+            if let Ok(mut ranks) = RANKS.lock() {
+                unsafe { ranks.get_or_insert_with(Default::default).tick(hook, ped, &peers, puppets, now) };
+            }
         }
         // LinkoArts: the RP places: rings, signs, the key to hold, the shift's waypoint.
         if let Ok(mut places) = PLACES.lock() {
@@ -8295,6 +8298,18 @@ mod ink {
     pub const OK: u32 = 0x54D68AFF;
     pub const WARN: u32 = 0xFFB65CFF;
     pub const BAD: u32 = 0xFF6E6EFF;
+    /// LinkoArts RP's look (the server banner's): orange on black, the build's windows' own.
+    pub const RP_ACCENT: u32 = 0xFF7A00FF;
+    pub const RP_GLASS: u32 = 0x0B0B0CE0;
+    pub const RP_INK: u32 = 0x0B0B0CFF;
+
+    /// The accent and the glass of what the mod draws: the banner's on an RP server.
+    pub fn accent() -> u32 {
+        if crate::rp::is_rp() { RP_ACCENT } else { ACCENT }
+    }
+    pub fn glass() -> u32 {
+        if crate::rp::is_rp() { RP_GLASS } else { GLASS }
+    }
 }
 
 unsafe fn hud(hook: &Hook, shared: &Shared) {
@@ -8312,7 +8327,8 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
             }
         }
     }
-    if !HUD.load(Ordering::Relaxed) {
+    // LinkoArts: the strip is not drawn over larp's windows or the game's map (`crate::cover`).
+    if !HUD.load(Ordering::Relaxed) || crate::cover::covered() {
         return;
     }
     let peers = shared.peers();

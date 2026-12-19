@@ -45,6 +45,7 @@ pub mod rpcity;
 pub mod rpranks;
 pub mod places;
 pub mod indoors;
+pub mod cover;
 pub mod fire;
 pub mod rppanel;
 pub mod rpstart;
