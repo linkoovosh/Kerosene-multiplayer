@@ -6715,7 +6715,28 @@ struct Shaper {
     quiet: EditorQuiet,
     /// LinkoArts: when a slow pass was last said (its parts, in the log).
     slow_said: Option<Instant>,
+    /// LinkoArts: the RP editor's «Внешность» (`crate::editor_body`) on this player.
+    editor: EditorBody,
 }
+
+/// LinkoArts: the base's own body as it was before the editor's steps were put on it, read once
+/// per base model; the steps last written.
+#[derive(Default)]
+struct EditorBody {
+    at: Option<Instant>,
+    /// The model the own values are of, those values and the own size.
+    key: u64,
+    own: HashMap<u32, f32>,
+    own_size: Option<f32>,
+    /// When the base's model was first seen on: its body read a moment later (the game dresses it).
+    seen: Option<Instant>,
+    put: Option<crate::editor_body::Body>,
+}
+
+/// LinkoArts: how often the editor's body is written while it is shown (the game puts its own back).
+const EDITOR_BODY_EVERY: Duration = Duration::from_millis(250);
+/// After the base's model is on, its own body is read this much later.
+const EDITOR_BODY_SETTLE: Duration = Duration::from_millis(800);
 
 /// How often this player's own body is read (and so sent, and saved with the character).
 const OWN_SHAPE_EVERY: Duration = Duration::from_secs(5);
@@ -6729,6 +6750,59 @@ const SHAPE_FIGHTS: u16 = 40;
 const SHAPE_FIGHT_SPAN: Duration = Duration::from_secs(30);
 
 impl Shaper {
+    /// LinkoArts: while the RP editor is shown with a base on the player: its own body read once
+    /// (a moment after the model went on), then that body moved by the editor's steps, written
+    /// again and again (the game puts its own values back when it dresses or moves the ped).
+    unsafe fn editor_body(&mut self, hook: &Hook, fns: &ShapeFns, now: Instant) {
+        let e = &mut self.editor;
+        let Some((key, body)) = crate::rpstart::body_now() else {
+            *e = EditorBody::default();
+            return;
+        };
+        if e.at.is_some_and(|at| now < at + EDITOR_BODY_EVERY) {
+            return;
+        }
+        e.at = Some(now);
+        let me = unsafe { rd64(fns.base + PLAYER_PED_RVA) };
+        if me < 0x1_0000 {
+            return;
+        }
+        let store = unsafe { control_store(fns, me) };
+        if store == 0 {
+            return;
+        }
+        if e.key != key {
+            // Another base: its own body is read once it has settled.
+            let since = *e.seen.get_or_insert(now);
+            if now < since + EDITOR_BODY_SETTLE {
+                return;
+            }
+            e.own = unsafe { body_controls(store) }.into_iter().collect();
+            e.own_size = unsafe { size_of(me) };
+            e.key = key;
+            e.seen = None;
+            e.put = None;
+            log_line(hook, &format!("editor: the base {key:016X} has {} body controls, size {:?}", e.own.len(), e.own_size.map(|s| 1.0 + s)));
+        }
+        if body.is_own() && e.put.is_none_or(|p| p.is_own()) {
+            e.put = Some(body);
+            return;
+        }
+        if let Some(size) = e.own_size {
+            unsafe { size_set(me, body.size(size)) };
+        }
+        let have: HashMap<u32, f32> = unsafe { body_controls(store) }.into_iter().collect();
+        for (id, want) in body.controls(&e.own) {
+            if have.get(&id).is_some_and(|v| !crate::shape::close(*v, want)) {
+                unsafe { (fns.set_param)(store, id, want) };
+            }
+        }
+        if e.put != Some(body) {
+            e.put = Some(body);
+            log_line(hook, &format!("editor: the body put on ({})", body.to_line()));
+        }
+    }
+
     unsafe fn tick(
         &mut self,
         hook: &Hook,
@@ -6781,6 +6855,8 @@ impl Shaper {
                 }
             }
         }
+        // LinkoArts: the RP editor's figure, height and proportions on this player.
+        unsafe { self.editor_body(hook, &fns, now) };
         let t1 = Instant::now();
         self.copies.retain(|uid, _| peers.iter().any(|(u, _)| u == uid));
         let mut walked = false;

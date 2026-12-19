@@ -56,7 +56,8 @@ fn down(key: i32) -> bool {
 
 impl PreviewCam {
     pub(super) unsafe fn tick(&mut self, hook: &Hook, shared: &Shared, cfg: &Config, me: Entity, now: Instant) {
-        let wanted = shared.previewing() && me.valid();
+        // LinkoArts: and while the RP editor's steps are shown (`crate::rpstart`): the player seen from the front.
+        let wanted = (shared.previewing() || crate::rpstart::editing()) && me.valid();
         if wanted != self.on {
             self.on = wanted;
             // A character editor does not open on a player in a car (Modmee's waits for one on

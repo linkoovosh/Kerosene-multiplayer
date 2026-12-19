@@ -5,7 +5,9 @@
 //! `[rp]` keys: `slots`, `slot_need` (1: two characters and none chosen yet; the first is taken
 //! by itself after [`PICK_WAIT`]), `char_slot`, `char_role`, `backstory`, `spawn_need` (1: the
 //! character has no backstory yet), `char_step` (`sex|base|tattoo|clothes|save`), `char_sex`,
-//! `char_base`, `char_tattoo` (`id,id`), `char_clothes` (`slot:id,slot:id`), `char_refused`,
+//! `char_base`, `char_body` (`fat=0,muscle=0,height=0,hips=0`, `crate::editor_body`), `char_try`
+//! (the base tried on and its body, not confirmed yet: `id|fat=1,…`), `char_tattoo` (`id,id`),
+//! `char_clothes` (`slot:id,slot:id`), `char_refused`,
 //! `shack` (one's own), `locks`, `shack_alarm` (the shack whose lock is being broken) and
 //! `shack_alarm_left_s`.
 //!
@@ -20,7 +22,10 @@
 //!   `can` (`take,break,…`), `break_left_s`, `blocked`; `[rp_shacks]`
 //!   `pg_trailer_1=Трейлер №1…|trailer|free||asleep=0`; `[rp_frozen]` `pg_trailer_1:lockpick=Отмычка|2`
 //!
-//! Orders: `rp_slot_pick {slot}`, `rp_char_step {step, value}` (back is allowed, ahead is not),
+//! Orders: `rp_slot_pick {slot}`, `rp_char_step {step, value}` (back is allowed, ahead is not; the
+//! base's value is `id|fat=1|muscle=0|height=2|hips=-1`, with `|try=1` only tried on, the step
+//! not passed: «Подтвердить» sends it without), `rp_char_back {step}` (that step and the ones
+//! after it chosen again),
 //! `rp_char_save {slot, first_name, last_name, born, role}` (the editor's end: the character is
 //! made with its look; no name: the look of the character played is saved), `rp_spawn_pick {id}`,
 //! `rp_guide`, `rp_shacks`, `rp_shack {do, id, item, n, vehicle}` (`do`: `open`, `take`, `break`,
@@ -91,6 +96,10 @@ struct Slot {
 struct Editor {
     sex: Option<String>,
     base: Option<String>,
+    /// The base's body, confirmed with it.
+    body: crate::editor_body::Body,
+    /// A base tried on (and its body) while the step is not passed.
+    trying: Option<(String, crate::editor_body::Body)>,
     tattoo: Option<Vec<String>>,
     clothes: Option<Vec<(String, String)>>,
     refused: String,
@@ -334,9 +343,11 @@ pub fn status_keys(now: Instant) -> Vec<(&'static str, String)> {
             ("backstory", story.clone().unwrap_or_default()),
             ("spawn_need", u8::from(story.is_none()).to_string()),
             // Empty: no editor to show (a character is there and nobody began a new one).
-            ("char_step", if e.sex.is_some() || (s.listed && s.list.is_empty() && s.played.is_none()) { e.step().to_string() } else { String::new() }),
+            ("char_step", if shown(s) { e.step().to_string() } else { String::new() }),
             ("char_sex", e.sex.clone().unwrap_or_default()),
             ("char_base", e.base.clone().unwrap_or_default()),
+            ("char_body", e.body.to_line()),
+            ("char_try", e.trying.as_ref().map(|(id, b)| format!("{id}|{}", b.to_line())).unwrap_or_default()),
             ("char_model", s.model_answer.clone()),
             ("guide_seq", s.guide_seq.to_string()),
             ("shack_seq", s.shack_seq.to_string()),
@@ -483,16 +494,30 @@ fn step(s: &mut State, step: &str, value: &str) -> Result<Order, String> {
         }
         "base" => {
             let sex = s.editor.sex.clone().unwrap_or_default();
-            if !s.bases.iter().any(|b| b.id == value && b.sex == sex) {
+            let mut parts = value.split('|').map(str::trim);
+            let id = parts.next().unwrap_or_default().to_string();
+            let rest: Vec<&str> = parts.collect();
+            let trying = rest.iter().any(|p| p.replace(' ', "") == "try=1");
+            let Some(body) = crate::editor_body::Body::parse(rest.iter().copied().filter(|p| !p.starts_with("try"))) else {
+                return refuse(s, "bad_body", "Внешность: шаги от -5 до +5.");
+            };
+            if !s.bases.iter().any(|b| b.id == id && b.sex == sex) {
                 return refuse(s, "bad_base", "Такой основы для этого пола нет.");
             }
             // Seen at once: the base is tried on.
-            if let Some(key) = s.bases.iter().find(|b| b.id == value).and_then(|b| u64::from_str_radix(&b.model, 16).ok()) {
+            if let Some(key) = s.bases.iter().find(|b| b.id == id).and_then(|b| u64::from_str_radix(&b.model, 16).ok()) {
                 wear(s, key);
             }
-            s.editor.base = Some(value);
-            s.editor.tattoo = None;
-            s.editor.clothes = None;
+            if trying {
+                // Only tried on: the step stays, nothing after it is chosen again.
+                s.editor.trying = Some((id, body));
+            } else {
+                s.editor.base = Some(id);
+                s.editor.body = body;
+                s.editor.trying = None;
+                s.editor.tattoo = None;
+                s.editor.clothes = None;
+            }
         }
         "tattoo" => {
             let ids: Vec<String> = value.split(',').map(str::trim).filter(|v| !v.is_empty()).map(str::to_string).collect();
@@ -526,13 +551,73 @@ fn step(s: &mut State, step: &str, value: &str) -> Result<Order, String> {
     Ok(Order::Local)
 }
 
+/// «Назад»: `step` and the ones after it are chosen again (what was chosen at it stays tried on).
+fn back(s: &mut State, step: &str) -> Result<Order, String> {
+    let Some(at) = STEPS.iter().position(|x| *x == step) else {
+        return refuse(s, "bad_step", "Такого шага нет.");
+    };
+    let now_at = STEPS.iter().position(|x| *x == s.editor.step()).unwrap_or(0);
+    if at > now_at {
+        return refuse(s, "step_order", "Сначала закончите предыдущий шаг.");
+    }
+    let e = &mut s.editor;
+    match step {
+        "sex" => *e = Editor::default(),
+        "base" => {
+            // The base stays on the player while its step is shown again.
+            if let Some(base) = e.base.take() {
+                e.trying = Some((base, e.body));
+            }
+            e.tattoo = None;
+            e.clothes = None;
+        }
+        "tattoo" => {
+            e.tattoo = None;
+            e.clothes = None;
+        }
+        "clothes" => e.clothes = None,
+        _ => {}
+    }
+    e.refused.clear();
+    Ok(Order::Local)
+}
+
 /// The look the editor made: what the server keeps (`m`: the model; `start`: what was chosen).
 fn look(s: &State) -> Option<Value> {
     let e = &s.editor;
     let base = s.bases.iter().find(|b| Some(&b.id) == e.base.as_ref())?;
     let clothes: serde_json::Map<String, Value> =
         e.clothes.clone()?.into_iter().map(|(slot, id)| (slot, Value::from(id))).collect();
-    Some(json!({ "m": base.model, "start": { "base": base.id, "tattoo": e.tattoo.clone()?, "clothes": clothes } }))
+    let body: serde_json::Map<String, Value> =
+        crate::editor_body::Body::KEYS.iter().map(|k| (k.to_string(), Value::from(e.body.get(k).unwrap_or(0)))).collect();
+    Some(json!({ "m": base.model, "start": { "base": base.id, "body": body, "tattoo": e.tattoo.clone()?, "clothes": clothes } }))
+}
+
+/// Whether the editor is shown (`char_step` not empty): the preview camera looks at the player.
+pub fn editing() -> bool {
+    state(|s| s.on && shown(s))
+}
+
+fn shown(s: &State) -> bool {
+    s.editor.sex.is_some() || (s.listed && s.list.is_empty() && s.played.is_none())
+}
+
+/// The fiber: the body to put on the base worn now (tried or confirmed), while the editor is
+/// shown and the base's model is on the player. `None`: nothing of the editor's to put on.
+pub fn body_now() -> Option<(u64, crate::editor_body::Body)> {
+    state(|s| {
+        if !s.on || !shown(s) {
+            return None;
+        }
+        let e = &s.editor;
+        let (id, body) = match (&e.trying, &e.base) {
+            (Some((id, body)), _) => (id.clone(), *body),
+            (None, Some(id)) => (id.clone(), e.body),
+            _ => return None,
+        };
+        let key = s.bases.iter().find(|b| b.id == id).and_then(|b| u64::from_str_radix(&b.model, 16).ok())?;
+        (s.model_now == key && s.model_answer == "ok").then_some((key, body))
+    })
 }
 
 /// An order of the build's: `None` when it is not one of these.
@@ -564,6 +649,7 @@ pub fn order(cmd: &str, get: &dyn Fn(&str) -> String, playing: bool) -> Option<R
             Ok(Order::Send("character_select", json!({ "id": c.id })))
         }
         "rp_char_step" => step(s, &get("step"), &get("value")),
+        "rp_char_back" => back(s, &get("step")),
         "rp_char_save" => {
             if s.editor.step() != "save" {
                 return refuse(s, "step_order", "Сначала пройдите все шаги: пол, основа, тату, одежда.");
@@ -657,6 +743,45 @@ mod tests {
 
     fn key(k: &str, now: Instant) -> String {
         status_keys(now).into_iter().find(|(n, _)| *n == k).map(|(_, v)| v).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_base_is_tried_on_with_its_body_confirmed_apart_and_back_shows_a_step_again() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        welcome(Some(&rp()));
+        let run = |cmd: &str, f: &[(&str, &str)]| order(cmd, &get(f), false).unwrap();
+        characters(&json!({ "list": [], "slots": 2 }), false, now);
+        assert!(editing());
+        assert_eq!(run("rp_char_step", &[("step", "sex"), ("value", "f")]), Ok(Order::Local));
+        // Tried on: the step stays «base», the try is said, the model is asked for.
+        assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy|fat=2|height=-1|try=1")]), Ok(Order::Local));
+        assert_eq!((key("char_step", now), key("char_try", now)), ("base".into(), "mandy|fat=2,muscle=0,height=-1,hips=0".into()));
+        assert_eq!(take_model(), Some(0xAA));
+        // Its body goes on only once Kerosene said the model is on.
+        assert_eq!(body_now(), None);
+        model_done(true, "");
+        assert_eq!(body_now().map(|(k, b)| (k, b.fat, b.height)), Some((0xAA, 2, -1)));
+        // A step out of range is refused.
+        assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy|fat=9|try=1")]), Err("bad_body".into()));
+        // «Подтвердить»: the step is passed with its body.
+        assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy|fat=2|muscle=1")]), Ok(Order::Local));
+        assert_eq!((key("char_step", now), key("char_body", now), key("char_try", now)), ("tattoo".into(), "fat=2,muscle=1,height=0,hips=0".into(), String::new()));
+        // «Назад» from the tattoo: the base's step again, the base kept on as a try.
+        assert_eq!(run("rp_char_back", &[("step", "base")]), Ok(Order::Local));
+        assert_eq!((key("char_step", now), key("char_try", now)), ("base".into(), "mandy|fat=2,muscle=1,height=0,hips=0".into()));
+        assert_eq!(run("rp_char_back", &[("step", "clothes")]), Err("step_order".into()));
+        assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy|fat=2|muscle=1")]), Ok(Order::Local));
+        assert_eq!(run("rp_char_step", &[("step", "tattoo"), ("value", "")]), Ok(Order::Local));
+        assert_eq!(run("rp_char_step", &[("step", "clothes"), ("value", "top:top_tee,legs:legs_jeans,shoes:shoes_sneakers")]), Ok(Order::Local));
+        // The body is kept with the look.
+        let made = run("rp_char_save", &[("first_name", "Анна"), ("last_name", "Ли"), ("born", "1999-03-08"), ("slot", "1")]);
+        let Ok(Order::Send(_, p)) = made else { panic!("{made:?}") };
+        assert_eq!((p["look"]["start"]["body"]["fat"].as_i64(), p["look"]["start"]["body"]["muscle"].as_i64()), (Some(2), Some(1)));
+        // Back to the sex: everything chosen again.
+        assert_eq!(run("rp_char_back", &[("step", "sex")]), Ok(Order::Local));
+        assert_eq!(key("char_step", now), "sex");
+        reset();
     }
 
     #[test]

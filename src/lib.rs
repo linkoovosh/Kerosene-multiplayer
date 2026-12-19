@@ -49,6 +49,8 @@ pub mod cover;
 pub mod fire;
 pub mod rppanel;
 pub mod rpstart;
+/// LinkoArts: the RP editor's figure, height and proportions.
+pub mod editor_body;
 pub mod rpems;
 pub mod rpbiz;
 pub mod depts;
