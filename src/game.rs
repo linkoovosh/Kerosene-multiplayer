@@ -43,6 +43,7 @@ mod ems_act;
 mod look_act;
 mod hook_keys;
 mod biz_act;
+mod host_act;
 // LinkoArts: the car's radio as it was across a character swap (`crate::radio`).
 mod radio_act;
 
@@ -2904,6 +2905,8 @@ static FIRES: Mutex<Option<fire_act::FireAct>> = Mutex::new(None);
 static EMS: Mutex<Option<ems_act::EmsAct>> = Mutex::new(None);
 /// LinkoArts: the black market's weapons on an RP server (`crime_act`).
 static CRIME: Mutex<Option<crime_act::CrimeAct>> = Mutex::new(None);
+/// LinkoArts: who stands at RP places (the arrival guide).
+static HOST: Mutex<Option<host_act::HostAct>> = Mutex::new(None);
 /// LinkoArts: a civil job's work vehicle and repairs (`jobcar_act`).
 static JOBCAR: Mutex<Option<jobcar_act::JobCarAct>> = Mutex::new(None);
 
@@ -5784,6 +5787,10 @@ unsafe fn tick(
     // LinkoArts: the black market's weapons (`crate::crime`).
     if let Ok(mut crime) = CRIME.lock() {
         unsafe { crime.get_or_insert_with(Default::default).tick(hook, spawner, ped, now) };
+    }
+    // LinkoArts: the arrival guide where the server has one (`crate::rpstart`).
+    if let Ok(mut host) = HOST.lock() {
+        unsafe { host.get_or_insert_with(Default::default).tick(hook, spawner, ped, now) };
     }
     // LinkoArts: a civil job's work vehicle, and a repair for the mechanic's call (`crate::jobs`).
     let mut own: Vec<Entity> = perks.bought().into_iter().collect();
