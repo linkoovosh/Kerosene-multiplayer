@@ -1,0 +1,775 @@
+//! LinkoArts: a player's start on an RP server (the owner, 19.12, «ТЗ: Стартовый цикл игрока»):
+//! the slots, the editor's steps, the backstory, the guide and the slums' shacks. What the server
+//! says goes to `status.ini` for the build's windows; the build's orders are checked here.
+//!
+//! `[rp]` keys: `slots`, `slot_need` (1: two characters and none chosen yet; the first is taken
+//! by itself after [`PICK_WAIT`]), `char_slot`, `char_role`, `backstory`, `spawn_need` (1: the
+//! character has no backstory yet), `char_step` (`sex|base|tattoo|clothes|save`), `char_sex`,
+//! `char_base`, `char_tattoo` (`id,id`), `char_clothes` (`slot:id,slot:id`), `char_refused`,
+//! `shack` (one's own), `locks`, `shack_alarm` (the shack whose lock is being broken) and
+//! `shack_alarm_left_s`.
+//!
+//! Sections (one line a row, `id=…|…`):
+//! - `[rp_spawn]` `visa=Рабочая виза|Аэропорт…|Госслужащий…|icon=crest`
+//! - `[rp_slots]` `1=Иван Петров|crime|used`, `2=|state|free`
+//! - `[rp_base]` `mandy=Мэнди|sex=f|preset=1`
+//! - `[rp_wardrobe]` `top_tee=Футболка|slot=top`, `[rp_tattoo]` `arm_anchor=Якорь|arm`
+//! - `[rp_guide]` `title`, `hello`, `mark`; `[rp_guide_step]` `sleep=Где переночевать|…`;
+//!   `[rp_hotel]` `marbelle=Отель «Марбелл»…|stars=3|day=179|week=1253|free=24|dist=850`
+//! - `[rp_shack]` (the page of the one at hand) `id`, `name`, `kind`, `state`, `owner`, `asleep`,
+//!   `can` (`take,break,…`), `break_left_s`, `blocked`; `[rp_shacks]`
+//!   `pg_trailer_1=Трейлер №1…|trailer|free||asleep=0`; `[rp_frozen]` `pg_trailer_1:lockpick=Отмычка|2`
+//!
+//! Orders: `rp_slot_pick {slot}`, `rp_char_step {step, value}` (back is allowed, ahead is not),
+//! `rp_char_save {slot, first_name, last_name, born, role}` (the editor's end: the character is
+//! made with its look; no name: the look of the character played is saved), `rp_spawn_pick {id}`,
+//! `rp_guide`, `rp_shacks`, `rp_shack {do, id, item, n, vehicle}` (`do`: `open`, `take`, `break`,
+//! `claim`, `leave`, `alarm_call`, `stash_put`, `stash_take`, `frozen_take`), `rp_lock_buy`,
+//! `rp_rent_week {id}`.
+//!
+//! No natives here.
+
+use serde_json::{Value, json};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Two characters and no choice: the first one is taken after this.
+pub const PICK_WAIT: Duration = Duration::from_secs(45);
+
+pub const STEPS: [&str; 5] = ["sex", "base", "tattoo", "clothes", "save"];
+
+/// The narrow wardrobe a character starts with: id, title, slot. One a slot.
+pub const WARDROBE: [(&str, &str, &str); 12] = [
+    ("top_tee", "Футболка", "top"),
+    ("top_shirt", "Рубашка", "top"),
+    ("top_hoodie", "Худи", "top"),
+    ("top_tank", "Майка", "top"),
+    ("legs_jeans", "Джинсы", "legs"),
+    ("legs_shorts", "Шорты", "legs"),
+    ("legs_slacks", "Брюки", "legs"),
+    ("legs_sweats", "Спортивные штаны", "legs"),
+    ("shoes_sneakers", "Кроссовки", "shoes"),
+    ("shoes_boots", "Ботинки", "shoes"),
+    ("shoes_flops", "Шлёпанцы", "shoes"),
+    ("hat_cap", "Кепка", "hat"),
+];
+
+/// The starting tattoos: id, title, zone.
+pub const TATTOOS: [(&str, &str, &str); 8] = [
+    ("arm_anchor", "Якорь", "arm"),
+    ("arm_palm", "Пальма", "arm"),
+    ("arm_band", "Браслет-лента", "arm"),
+    ("chest_wings", "Крылья", "chest"),
+    ("chest_script", "Надпись", "chest"),
+    ("back_sun", "Солнце", "back"),
+    ("neck_star", "Звезда", "neck"),
+    ("leg_gator", "Аллигатор", "leg"),
+];
+
+/// The most tattoos a character starts with.
+pub const TATTOO_MOST: usize = 4;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Base {
+    id: String,
+    title: String,
+    sex: String,
+    preset: bool,
+    model: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Slot {
+    slot: i64,
+    id: i64,
+    name: String,
+    role: String,
+}
+
+/// The editor: what is chosen so far. `None`: the step is not passed yet.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Editor {
+    sex: Option<String>,
+    base: Option<String>,
+    tattoo: Option<Vec<String>>,
+    clothes: Option<Vec<(String, String)>>,
+    refused: String,
+}
+
+impl Editor {
+    fn step(&self) -> &'static str {
+        match (&self.sex, &self.base, &self.tattoo, &self.clothes) {
+            (None, ..) => "sex",
+            (_, None, ..) => "base",
+            (_, _, None, _) => "tattoo",
+            (_, _, _, None) => "clothes",
+            _ => "save",
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    on: bool,
+    /// id, title, place, about, icon.
+    stories: Vec<[String; 5]>,
+    bases: Vec<Base>,
+    slots: i64,
+    list: Vec<Slot>,
+    /// The character played: its slot, role, backstory.
+    played: Option<(i64, String, Option<String>)>,
+    pick_due: Option<Instant>,
+    editor: Editor,
+    guide: Option<Value>,
+    shack: Option<Value>,
+    shacks: Option<Value>,
+    alarm: Option<(String, Instant)>,
+    my_shack: String,
+    /// The model to ask Kerosene for (the fiber takes it): a base's, the played character's, 0: none.
+    model_ask: Option<u64>,
+    /// The model asked for last (0: the save's own).
+    model_now: u64,
+    /// `going`, `ok`, `error:<why>`.
+    model_answer: String,
+    /// The server has said which characters there are.
+    listed: bool,
+    /// One more with every `guide` and every `shack` of the server (a window opens on the change).
+    guide_seq: u64,
+    shack_seq: u64,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(State::default))
+}
+
+fn line(v: &str) -> String {
+    v.chars().filter(|c| !c.is_control() && *c != '|').take(200).collect()
+}
+
+fn text(v: &Value, k: &str) -> String {
+    match v.get(k) {
+        Some(Value::String(t)) => line(t),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => u8::from(*b).to_string(),
+        _ => String::new(),
+    }
+}
+
+/// `welcome.rp` of an RP server (`None`: not one, all of this is forgotten).
+pub fn welcome(rp: Option<&Value>) {
+    state(|s| {
+        *s = State::default();
+        let Some(rp) = rp else { return };
+        s.on = true;
+        let list = |k: &str| rp.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+        s.stories = list("backstories")
+            .iter()
+            .map(|b| [text(b, "id"), text(b, "title"), text(b, "place"), text(b, "about"), text(b, "icon")])
+            .filter(|b| !b[0].is_empty())
+            .collect();
+        s.bases = rp
+            .get("editor")
+            .and_then(|e| e.get("bases"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|b| Base {
+                id: text(b, "id"),
+                title: text(b, "title"),
+                sex: text(b, "sex"),
+                preset: b.get("preset").and_then(Value::as_bool) == Some(true),
+                model: text(b, "model"),
+            })
+            .filter(|b| !b.id.is_empty())
+            .collect();
+    });
+}
+
+/// `characters {list, slots}`: the id to play now, if that is plain (the only one). Two and none
+/// played: the choice is the player's ([`due`] takes the first after [`PICK_WAIT`]).
+pub fn characters(payload: &Value, playing: bool, now: Instant) -> Option<i64> {
+    state(|s| {
+        s.slots = payload.get("slots").and_then(Value::as_i64).unwrap_or(1).max(1);
+        s.list = payload
+            .get("list")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|c| {
+                let id = c.get("id").and_then(Value::as_i64)?;
+                let slot = c.get("slot").and_then(Value::as_i64).unwrap_or(1);
+                Some(Slot { slot, id, name: text(c, "name"), role: text(c, "role") })
+            })
+            .collect();
+        s.list.sort_by_key(|c| c.slot);
+        s.listed = true;
+        if playing {
+            s.pick_due = None;
+            return None;
+        }
+        match s.list.as_slice() {
+            [] => None,
+            [one] => Some(one.id),
+            _ => {
+                s.pick_due.get_or_insert(now + PICK_WAIT);
+                None
+            }
+        }
+    })
+}
+
+/// Nobody chose in time: the first character's id, once.
+pub fn due(now: Instant) -> Option<i64> {
+    state(|s| {
+        if s.pick_due.is_some_and(|t| now >= t) {
+            s.pick_due = None;
+            return s.list.first().map(|c| c.id);
+        }
+        None
+    })
+}
+
+/// `char {slot, role, backstory, shack, …}` (null: none played).
+pub fn character(c: &Value) {
+    state(|s| {
+        if c.is_null() {
+            s.played = None;
+            return;
+        }
+        s.pick_due = None;
+        let backstory = c.get("backstory").and_then(Value::as_str).map(line);
+        // An older server says neither: no menu then.
+        let knows = c.get("spawn_need").is_some();
+        s.played = Some((
+            c.get("slot").and_then(Value::as_i64).unwrap_or(1),
+            text(c, "role"),
+            if knows { backstory } else { Some(String::new()) },
+        ));
+        s.my_shack = c.get("shack").map(|h| text(h, "id")).unwrap_or_default();
+        // A character is played: the editor starts anew next time.
+        s.editor = Editor::default();
+    });
+}
+
+/// The model a base or a kept look names is to be worn (Kerosene's model changer does it, on the
+/// fiber): asked once per model. `None`: the look names none, nothing is asked.
+pub fn want_model(m: Option<&str>) {
+    let Some(key) = m.and_then(|m| u64::from_str_radix(m.trim(), 16).ok()) else { return };
+    state(|s| wear(s, key));
+}
+
+fn wear(s: &mut State, key: u64) {
+    if s.model_now != key || s.model_answer.starts_with("error") {
+        s.model_ask = Some(key);
+    }
+}
+
+/// The fiber's: the model to hand Kerosene now.
+pub fn take_model() -> Option<u64> {
+    state(|s| {
+        let key = s.model_ask.take()?;
+        s.model_now = key;
+        s.model_answer = "going".into();
+        Some(key)
+    })
+}
+
+/// Kerosene's answer.
+pub fn model_done(ok: bool, why: &str) {
+    state(|s| s.model_answer = if ok { "ok".into() } else { format!("error:{}", line(why)) });
+}
+
+/// The server's `guide`, `shack`, `shacks`, `shack_alarm`, `backstories`: `true` when it is one.
+pub fn message(op: &str, payload: &Value, now: Instant) -> bool {
+    state(|s| match op {
+        "guide" => {
+            s.guide = Some(payload.clone());
+            s.guide_seq += 1;
+            true
+        }
+        "shack" => {
+            s.shack = Some(payload.clone());
+            s.shack_seq += 1;
+            true
+        }
+        "shacks" => {
+            s.shacks = Some(payload.clone());
+            true
+        }
+        "shack_alarm" => {
+            let left = payload.get("left_s").and_then(Value::as_u64).unwrap_or(90).min(600);
+            s.alarm = Some((text(payload, "id"), now + Duration::from_secs(left)));
+            true
+        }
+        "backstories" => true,
+        _ => false,
+    })
+}
+
+/// The `[rp]` section's keys.
+pub fn status_keys(now: Instant) -> Vec<(&'static str, String)> {
+    state(|s| {
+        if !s.on {
+            return Vec::new();
+        }
+        if s.alarm.as_ref().is_some_and(|a| now >= a.1) {
+            s.alarm = None;
+        }
+        let e = &s.editor;
+        let (slot, role, story) = match &s.played {
+            Some((slot, role, story)) => (slot.to_string(), role.clone(), story.clone()),
+            None => (String::new(), String::new(), Some(String::new())),
+        };
+        let locks = s.shacks.as_ref().map(|v| text(v, "locks")).unwrap_or_default();
+        vec![
+            ("slots", s.slots.max(1).to_string()),
+            ("slot_need", u8::from(s.pick_due.is_some()).to_string()),
+            ("char_slot", slot),
+            ("char_role", role),
+            ("backstory", story.clone().unwrap_or_default()),
+            ("spawn_need", u8::from(story.is_none()).to_string()),
+            // Empty: no editor to show (a character is there and nobody began a new one).
+            ("char_step", if e.sex.is_some() || (s.listed && s.list.is_empty() && s.played.is_none()) { e.step().to_string() } else { String::new() }),
+            ("char_sex", e.sex.clone().unwrap_or_default()),
+            ("char_base", e.base.clone().unwrap_or_default()),
+            ("char_model", s.model_answer.clone()),
+            ("guide_seq", s.guide_seq.to_string()),
+            ("shack_seq", s.shack_seq.to_string()),
+            ("char_tattoo", e.tattoo.clone().unwrap_or_default().join(",")),
+            (
+                "char_clothes",
+                e.clothes.clone().unwrap_or_default().iter().map(|(k, v)| format!("{k}:{v}")).collect::<Vec<_>>().join(","),
+            ),
+            ("char_refused", line(&e.refused)),
+            ("shack", s.my_shack.clone()),
+            ("locks", locks),
+            ("shack_alarm", s.alarm.as_ref().map(|a| a.0.clone()).unwrap_or_default()),
+            (
+                "shack_alarm_left_s",
+                s.alarm.as_ref().map(|a| a.1.saturating_duration_since(now).as_secs().to_string()).unwrap_or_default(),
+            ),
+        ]
+    })
+}
+
+/// The sections after `[rp]`.
+pub fn status_sections() -> String {
+    state(|s| {
+        if !s.on {
+            return String::new();
+        }
+        let mut t = String::new();
+        if !s.stories.is_empty() {
+            t.push_str("[rp_spawn]\n");
+            for [id, title, place, about, icon] in &s.stories {
+                t.push_str(&format!("{id}={title}|{place}|{about}|icon={icon}\n"));
+            }
+        }
+        t.push_str("[rp_slots]\n");
+        let first_role = s.list.first().map(|c| c.role.clone()).unwrap_or_default();
+        for n in 1..=s.slots.max(1) {
+            match s.list.iter().find(|c| c.slot == n) {
+                Some(c) => t.push_str(&format!("{n}={}|{}|used\n", c.name, c.role)),
+                None => {
+                    // The free one is offered as the other side of the first.
+                    let other = match first_role.as_str() {
+                        "crime" => "state",
+                        "state" => "crime",
+                        _ => "",
+                    };
+                    t.push_str(&format!("{n}=|{other}|free\n"));
+                }
+            }
+        }
+        if !s.bases.is_empty() {
+            t.push_str("[rp_base]\n");
+            for b in &s.bases {
+                t.push_str(&format!("{}={}|sex={}|preset={}\n", b.id, b.title, b.sex, u8::from(b.preset)));
+            }
+            t.push_str("[rp_wardrobe]\n");
+            for (id, title, slot) in WARDROBE {
+                t.push_str(&format!("{id}={title}|slot={slot}\n"));
+            }
+            t.push_str("[rp_tattoo]\n");
+            for (id, title, zone) in TATTOOS {
+                t.push_str(&format!("{id}={title}|{zone}\n"));
+            }
+        }
+        if let Some(g) = &s.guide {
+            t.push_str(&format!("[rp_guide]\ntitle={}\nhello={}\nmark={}\n", text(g, "title"), text(g, "hello"), text(g, "mark")));
+            t.push_str("[rp_guide_step]\n");
+            for st in g.get("steps").and_then(Value::as_array).into_iter().flatten() {
+                t.push_str(&format!("{}={}|{}\n", text(st, "id"), text(st, "title"), text(st, "text")));
+            }
+            t.push_str("[rp_hotel]\n");
+            for h in g.get("hotels").and_then(Value::as_array).into_iter().flatten() {
+                t.push_str(&format!(
+                    "{}={}|stars={}|day={}|week={}|free={}|dist={}\n",
+                    text(h, "id"),
+                    text(h, "name"),
+                    text(h, "stars"),
+                    text(h, "price_day"),
+                    text(h, "price_week"),
+                    text(h, "free"),
+                    text(h, "dist_m")
+                ));
+            }
+        }
+        if let Some(h) = &s.shack {
+            let can: Vec<String> = h.get("can").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(line).collect();
+            t.push_str("[rp_shack]\n");
+            for k in ["id", "name", "kind", "state", "owner", "asleep", "break_left_s", "blocked", "locks"] {
+                t.push_str(&format!("{k}={}\n", text(h, k)));
+            }
+            t.push_str(&format!("can={}\n", can.join(",")));
+        }
+        if let Some(all) = &s.shacks {
+            t.push_str("[rp_shacks]\n");
+            for h in all.get("list").and_then(Value::as_array).into_iter().flatten() {
+                t.push_str(&format!(
+                    "{}={}|{}|{}|{}|asleep={}\n",
+                    text(h, "id"),
+                    text(h, "name"),
+                    text(h, "kind"),
+                    text(h, "state"),
+                    text(h, "owner"),
+                    text(h, "asleep")
+                ));
+            }
+            t.push_str("[rp_frozen]\n");
+            for f in all.get("frozen").and_then(Value::as_array).into_iter().flatten() {
+                t.push_str(&format!("{}:{}={}|{}\n", text(f, "shack"), text(f, "item"), text(f, "title"), text(f, "n")));
+            }
+        }
+        t
+    })
+}
+
+/// What an order of ours does.
+#[derive(Debug, PartialEq)]
+pub enum Order {
+    /// Sent to the server.
+    Send(&'static str, Value),
+    /// Done here: answered `ok` at once.
+    Local,
+}
+
+fn refuse(s: &mut State, code: &str, text: &str) -> Result<Order, String> {
+    s.editor.refused = text.to_string();
+    Err(code.to_string())
+}
+
+/// One step of the editor. Back is allowed (what came after is chosen again), ahead is not.
+fn step(s: &mut State, step: &str, value: &str) -> Result<Order, String> {
+    let Some(at) = STEPS.iter().position(|x| *x == step) else {
+        return refuse(s, "bad_step", "Такого шага нет.");
+    };
+    let now_at = STEPS.iter().position(|x| *x == s.editor.step()).unwrap_or(0);
+    if at > now_at {
+        return refuse(s, "step_order", "Сначала закончите предыдущий шаг.");
+    }
+    let value = value.trim().to_ascii_lowercase();
+    match step {
+        "sex" => {
+            if value != "f" && value != "m" {
+                return refuse(s, "bad_sex", "Пол: f или m.");
+            }
+            s.editor = Editor { sex: Some(value), ..Editor::default() };
+        }
+        "base" => {
+            let sex = s.editor.sex.clone().unwrap_or_default();
+            if !s.bases.iter().any(|b| b.id == value && b.sex == sex) {
+                return refuse(s, "bad_base", "Такой основы для этого пола нет.");
+            }
+            // Seen at once: the base is tried on.
+            if let Some(key) = s.bases.iter().find(|b| b.id == value).and_then(|b| u64::from_str_radix(&b.model, 16).ok()) {
+                wear(s, key);
+            }
+            s.editor.base = Some(value);
+            s.editor.tattoo = None;
+            s.editor.clothes = None;
+        }
+        "tattoo" => {
+            let ids: Vec<String> = value.split(',').map(str::trim).filter(|v| !v.is_empty()).map(str::to_string).collect();
+            if ids.len() > TATTOO_MOST || ids.iter().any(|i| !TATTOOS.iter().any(|t| t.0 == i)) {
+                return refuse(s, "bad_tattoo", "Тату — из списка, не больше четырёх.");
+            }
+            s.editor.tattoo = Some(ids);
+            s.editor.clothes = None;
+        }
+        "clothes" => {
+            let mut worn: Vec<(String, String)> = Vec::new();
+            for part in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+                let (slot, id) = part.split_once(':').unwrap_or(("", part));
+                let Some(item) = WARDROBE.iter().find(|w| w.0 == id && (slot.is_empty() || w.2 == slot)) else {
+                    return refuse(s, "bad_clothes", "Одежда — только из стартового гардероба.");
+                };
+                if worn.iter().any(|w| w.0 == item.2) {
+                    return refuse(s, "bad_clothes", "На одно место — одна вещь.");
+                }
+                worn.push((item.2.to_string(), item.0.to_string()));
+            }
+            // Nobody starts undressed.
+            if !["top", "legs", "shoes"].iter().all(|need| worn.iter().any(|w| w.0 == *need)) {
+                return refuse(s, "bad_clothes", "Нужны верх, низ и обувь.");
+            }
+            s.editor.clothes = Some(worn);
+        }
+        _ => return refuse(s, "bad_step", "Сохраняют командой rp_char_save."),
+    }
+    s.editor.refused.clear();
+    Ok(Order::Local)
+}
+
+/// The look the editor made: what the server keeps (`m`: the model; `start`: what was chosen).
+fn look(s: &State) -> Option<Value> {
+    let e = &s.editor;
+    let base = s.bases.iter().find(|b| Some(&b.id) == e.base.as_ref())?;
+    let clothes: serde_json::Map<String, Value> =
+        e.clothes.clone()?.into_iter().map(|(slot, id)| (slot, Value::from(id))).collect();
+    Some(json!({ "m": base.model, "start": { "base": base.id, "tattoo": e.tattoo.clone()?, "clothes": clothes } }))
+}
+
+/// An order of the build's: `None` when it is not one of these.
+pub fn order(cmd: &str, get: &dyn Fn(&str) -> String, playing: bool) -> Option<Result<Order, String>> {
+    let shack_do = |what: &str| -> Option<&'static str> {
+        Some(match what {
+            "open" => "shack_open",
+            "take" => "shack_take",
+            "break" => "shack_break",
+            "claim" => "shack_claim",
+            "leave" => "shack_leave",
+            "alarm_call" => "shack_alarm_call",
+            "stash_put" => "shack_stash_put",
+            "stash_take" => "shack_stash_take",
+            "frozen_take" => "shack_frozen_take",
+            // Inside (the server of the places audit: `property_enter`).
+            "enter" => "property_enter",
+            _ => return None,
+        })
+    };
+    Some(state(|s| match cmd {
+        "rp_slot_pick" => {
+            if playing {
+                return Err("switch_locked".into());
+            }
+            let slot = get("slot").parse::<i64>().unwrap_or(0);
+            let Some(c) = s.list.iter().find(|c| c.slot == slot) else { return Err("bad_slot".into()) };
+            s.pick_due = None;
+            Ok(Order::Send("character_select", json!({ "id": c.id })))
+        }
+        "rp_char_step" => step(s, &get("step"), &get("value")),
+        "rp_char_save" => {
+            if s.editor.step() != "save" {
+                return refuse(s, "step_order", "Сначала пройдите все шаги: пол, основа, тату, одежда.");
+            }
+            let Some(look) = look(s) else { return refuse(s, "bad_base", "Основа не выбрана.") };
+            let first = get("first_name");
+            if first.is_empty() {
+                // The look of the character played.
+                if !playing {
+                    return refuse(s, "no_char", "Назовите персонажа: имя, фамилия, дата рождения.");
+                }
+                return Ok(Order::Send("character_save", json!({ "character": look })));
+            }
+            // Which slots there are is the server's to say (`bad_slot`).
+            let slot = get("slot").parse::<i64>().ok().filter(|n| *n >= 1);
+            if s.list.iter().any(|c| Some(c.slot) == slot) {
+                return refuse(s, "slot_taken", "Этот слот уже занят.");
+            }
+            let role = get("role").to_ascii_lowercase();
+            if !["", "crime", "state"].contains(&role.as_str()) {
+                return refuse(s, "bad_role", "Роль: crime, state или пусто.");
+            }
+            let mut p = json!({
+                "first_name": first, "last_name": get("last_name"), "born": get("born"),
+                "sex": s.editor.sex.clone().unwrap_or_default(), "role": role, "look": look,
+            });
+            if let Some(slot) = slot {
+                p["slot"] = json!(slot);
+            }
+            Ok(Order::Send("character_create", p))
+        }
+        "rp_spawn_pick" => {
+            let id = get("id").to_ascii_lowercase();
+            if !s.stories.iter().any(|b| b[0] == id) {
+                return Err("bad_backstory".into());
+            }
+            if !matches!(&s.played, Some((_, _, None))) {
+                return Err(if playing { "picked" } else { "no_char" }.into());
+            }
+            Ok(Order::Send("backstory_pick", json!({ "id": id })))
+        }
+        "rp_guide" => Ok(Order::Send("guide", json!({}))),
+        "rp_shacks" => Ok(Order::Send("shacks", json!({}))),
+        "rp_lock_buy" => Ok(Order::Send("lock_buy", json!({}))),
+        "rp_rent_week" => Ok(Order::Send("rent", json!({ "id": get("id"), "days": 7 }))),
+        "rp_shack" => {
+            let Some(op) = shack_do(&get("do")) else { return Err("bad_do".into()) };
+            let mut p = json!({ "id": get("id") });
+            if op.contains("stash") || op.contains("frozen") {
+                p["item"] = json!(get("item"));
+                p["n"] = json!(get("n").parse::<i64>().unwrap_or(1));
+                p["vehicle"] = json!(get("vehicle"));
+            }
+            Ok(Order::Send(op, p))
+        }
+        _ => return Err(String::new()),
+    }))
+    .filter(|r| r != &Err(String::new()))
+}
+
+/// The ops of ours the server answers with a list or a `char`, not an `ok`.
+pub fn is_list(op: &str) -> bool {
+    matches!(op, "character_select" | "guide" | "shacks")
+}
+
+#[cfg(test)]
+pub fn reset() {
+    state(|s| *s = State::default());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rp() -> Value {
+        json!({
+            "backstories": [
+                { "id": "visa", "title": "Рабочая виза", "place": "Аэропорт", "about": "Госслужащий", "icon": "crest" },
+                { "id": "slums", "title": "Бедолага", "place": "Трейлеры", "about": "Из грязи", "icon": "house" },
+            ],
+            "editor": { "steps": STEPS, "bases": [
+                { "id": "mandy", "title": "Мэнди", "sex": "f", "preset": true, "model": "AA" },
+                { "id": "artem", "title": "Артём", "sex": "m", "preset": true, "model": "BB" },
+            ] },
+        })
+    }
+
+    fn get<'a>(f: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> String + 'a {
+        move |k| f.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()).unwrap_or_default()
+    }
+
+    fn key(k: &str, now: Instant) -> String {
+        status_keys(now).into_iter().find(|(n, _)| *n == k).map(|(_, v)| v).unwrap_or_default()
+    }
+
+    #[test]
+    fn the_editors_steps_go_in_order_back_is_allowed_and_the_end_makes_the_character_with_its_look() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        welcome(Some(&rp()));
+        let run = |cmd: &str, f: &[(&str, &str)]| order(cmd, &get(f), false).unwrap();
+        // Before the server said who there is: no editor. Nobody there: the editor.
+        assert_eq!(key("char_step", now), "");
+        characters(&json!({ "list": [], "slots": 2 }), false, now);
+        assert_eq!(key("char_step", now), "sex");
+        // Ahead of the order: refused, and said.
+        assert_eq!(run("rp_char_step", &[("step", "clothes"), ("value", "top:top_tee")]), Err("step_order".into()));
+        assert!(!key("char_refused", now).is_empty());
+        assert_eq!(run("rp_char_save", &[("first_name", "Анна")]), Err("step_order".into()));
+        assert_eq!(run("rp_char_step", &[("step", "sex"), ("value", "f")]), Ok(Order::Local));
+        assert_eq!((key("char_step", now), key("char_sex", now), key("char_refused", now)), ("base".into(), "f".into(), String::new()));
+        // A man's base is not a woman's.
+        assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "artem")]), Err("bad_base".into()));
+        assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy")]), Ok(Order::Local));
+        assert_eq!(run("rp_char_step", &[("step", "tattoo"), ("value", "arm_anchor,dragon")]), Err("bad_tattoo".into()));
+        assert_eq!(run("rp_char_step", &[("step", "tattoo"), ("value", "")]), Ok(Order::Local));
+        // Only the starting wardrobe, a thing a slot, nobody undressed.
+        assert_eq!(run("rp_char_step", &[("step", "clothes"), ("value", "top:fur_coat")]), Err("bad_clothes".into()));
+        assert_eq!(run("rp_char_step", &[("step", "clothes"), ("value", "top:top_tee,legs:legs_jeans")]), Err("bad_clothes".into()));
+        let worn = "top:top_tee,legs:legs_jeans,shoes:shoes_sneakers";
+        assert_eq!(run("rp_char_step", &[("step", "clothes"), ("value", worn)]), Ok(Order::Local));
+        assert_eq!((key("char_step", now), key("char_clothes", now)), ("save".into(), worn.into()));
+        // Back to the tattoo: the clothes are chosen again.
+        assert_eq!(run("rp_char_step", &[("step", "tattoo"), ("value", "arm_anchor")]), Ok(Order::Local));
+        assert_eq!(key("char_step", now), "clothes");
+        assert_eq!(run("rp_char_step", &[("step", "clothes"), ("value", worn)]), Ok(Order::Local));
+
+        let made = run("rp_char_save", &[("first_name", "Анна"), ("last_name", "Ли"), ("born", "1999-03-08"), ("slot", "2"), ("role", "state")]);
+        let Ok(Order::Send(op, p)) = made else { panic!("{made:?}") };
+        assert_eq!((op, p["sex"].as_str(), p["slot"].as_i64(), p["role"].as_str()), ("character_create", Some("f"), Some(2), Some("state")));
+        assert_eq!((p["look"]["m"].as_str(), p["look"]["start"]["tattoo"][0].as_str()), (Some("AA"), Some("arm_anchor")));
+        assert_eq!(p["look"]["start"]["clothes"]["shoes"], "shoes_sneakers");
+        // No name and nobody played: nothing to save the look to.
+        assert_eq!(run("rp_char_save", &[]), Err("no_char".into()));
+        assert!(matches!(order("rp_char_save", &get(&[]), true), Some(Ok(Order::Send("character_save", _)))));
+        assert_eq!(order("rp_unknown", &get(&[]), false), None);
+        reset();
+    }
+
+    #[test]
+    fn two_characters_wait_for_a_choice_and_a_character_without_a_backstory_needs_one() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        welcome(Some(&rp()));
+        let one = json!({ "list": [{ "id": 7, "slot": 1, "name": "Анна Ли", "role": "crime" }], "slots": 2 });
+        assert_eq!(characters(&one, false, now), Some(7));
+        assert!(status_sections().contains("[rp_slots]\n1=Анна Ли|crime|used\n2=|state|free\n"));
+        let two = json!({ "list": [
+            { "id": 9, "slot": 2, "name": "Олег Ким", "role": "state" }, { "id": 7, "slot": 1, "name": "Анна Ли", "role": "crime" },
+        ], "slots": 2 });
+        assert_eq!(characters(&two, false, now), None);
+        assert_eq!(key("slot_need", now), "1");
+        assert_eq!(due(now + Duration::from_secs(10)), None);
+        assert_eq!(order("rp_slot_pick", &get(&[("slot", "3")]), false), Some(Err("bad_slot".into())));
+        assert_eq!(order("rp_slot_pick", &get(&[("slot", "2")]), false), Some(Ok(Order::Send("character_select", json!({ "id": 9 })))));
+        assert_eq!(key("slot_need", now), "0");
+        // Nobody chose: the first, once.
+        assert_eq!(characters(&two, false, now), None);
+        assert_eq!(due(now + PICK_WAIT), Some(7));
+        assert_eq!(due(now + PICK_WAIT), None);
+        // No swap while one is played.
+        assert_eq!(order("rp_slot_pick", &get(&[("slot", "1")]), true), Some(Err("switch_locked".into())));
+
+        // The backstory: needed once.
+        assert_eq!(order("rp_spawn_pick", &get(&[("id", "visa")]), false), Some(Err("no_char".into())));
+        character(&json!({ "slot": 2, "role": "state", "backstory": null, "spawn_need": true, "shack": null }));
+        assert_eq!((key("spawn_need", now), key("char_slot", now), key("char_role", now)), ("1".into(), "2".into(), "state".into()));
+        assert!(status_sections().contains("[rp_spawn]\nvisa=Рабочая виза|Аэропорт|Госслужащий|icon=crest\n"));
+        assert_eq!(order("rp_spawn_pick", &get(&[("id", "moon")]), true), Some(Err("bad_backstory".into())));
+        assert_eq!(order("rp_spawn_pick", &get(&[("id", "slums")]), true), Some(Ok(Order::Send("backstory_pick", json!({ "id": "slums" })))));
+        character(&json!({ "slot": 2, "role": "state", "backstory": "slums", "spawn_need": false, "shack": { "id": "pg_trailer_1" } }));
+        assert_eq!((key("spawn_need", now), key("backstory", now), key("shack", now)), ("0".into(), "slums".into(), "pg_trailer_1".into()));
+        assert_eq!(order("rp_spawn_pick", &get(&[("id", "visa")]), true), Some(Err("picked".into())));
+        // An older server says nothing of it: no menu.
+        character(&json!({ "first_name": "Анна" }));
+        assert_eq!(key("spawn_need", now), "0");
+        reset();
+    }
+
+    #[test]
+    fn the_guide_and_a_shack_go_to_the_status_and_the_shacks_orders_to_the_server() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        welcome(Some(&rp()));
+        let guide = json!({ "title": "Гид штата Леонида", "hello": "Добро пожаловать", "mark": "marbelle",
+            "steps": [{ "id": "sleep", "title": "Где переночевать", "text": "Отели ниже" }],
+            "hotels": [{ "id": "marbelle", "name": "Отель «Марбелл»", "stars": 3, "price_day": 179, "price_week": 1253, "free": 24, "dist_m": 850.0 }] });
+        assert!(message("guide", &guide, now) && !message("homes", &json!({}), now));
+        let t = status_sections();
+        assert!(t.contains("[rp_guide]\ntitle=Гид штата Леонида\nhello=Добро пожаловать\nmark=marbelle\n"), "{t}");
+        assert!(t.contains("[rp_hotel]\nmarbelle=Отель «Марбелл»|stars=3|day=179|week=1253|free=24|dist=850"), "{t}");
+        message("shack", &json!({ "id": "pg_trailer_1", "name": "Трейлер №1", "kind": "trailer", "state": "taken", "owner": "Анна Ли",
+            "asleep": true, "can": ["break"], "break_left_s": null, "blocked": false, "locks": 1 }), now);
+        let t = status_sections();
+        assert!(t.contains("[rp_shack]\nid=pg_trailer_1\nname=Трейлер №1\nkind=trailer\nstate=taken\nowner=Анна Ли\nasleep=1\n"), "{t}");
+        assert!(t.contains("can=break\n"));
+        message("shack_alarm", &json!({ "id": "pg_trailer_1", "left_s": 90 }), now);
+        assert_eq!((key("shack_alarm", now), key("shack_alarm_left_s", now)), ("pg_trailer_1".into(), "90".into()));
+        assert_eq!(key("shack_alarm", now + Duration::from_secs(91)), "");
+        let o = order("rp_shack", &get(&[("do", "frozen_take"), ("id", "pg_trailer_1"), ("item", "lockpick"), ("n", "2"), ("vehicle", "burrito")]), true);
+        assert_eq!(o, Some(Ok(Order::Send("shack_frozen_take", json!({ "id": "pg_trailer_1", "item": "lockpick", "n": 2, "vehicle": "burrito" })))));
+        assert_eq!(order("rp_shack", &get(&[("do", "burn")]), true), Some(Err("bad_do".into())));
+        assert_eq!(order("rp_rent_week", &get(&[("id", "marbelle")]), true), Some(Ok(Order::Send("rent", json!({ "id": "marbelle", "days": 7 })))));
+        // Off an RP server: nothing.
+        welcome(None);
+        assert!(status_sections().is_empty() && status_keys(now).is_empty());
+        reset();
+    }
+}

@@ -29,6 +29,7 @@ mod perks_act;
 mod progress_act;
 mod wallet;
 mod story_debug;
+mod story_off;
 mod rp_act;
 mod nitro_act;
 mod police_act;
@@ -42,6 +43,7 @@ mod ems_act;
 mod look_act;
 mod hook_keys;
 mod biz_act;
+mod host_act;
 // LinkoArts: the car's radio as it was across a character swap (`crate::radio`).
 mod radio_act;
 mod enter_act;
@@ -2907,6 +2909,8 @@ static FIRES: Mutex<Option<fire_act::FireAct>> = Mutex::new(None);
 static EMS: Mutex<Option<ems_act::EmsAct>> = Mutex::new(None);
 /// LinkoArts: the black market's weapons on an RP server (`crime_act`).
 static CRIME: Mutex<Option<crime_act::CrimeAct>> = Mutex::new(None);
+/// LinkoArts: who stands at RP places (the arrival guide).
+static HOST: Mutex<Option<host_act::HostAct>> = Mutex::new(None);
 /// LinkoArts: a civil job's work vehicle and repairs (`jobcar_act`).
 static JOBCAR: Mutex<Option<jobcar_act::JobCarAct>> = Mutex::new(None);
 
@@ -5594,6 +5598,16 @@ unsafe fn lead_tick(hook: &Hook, shared: &Shared, ped: Entity, now: Instant) {
             crate::chat::local("warn", "Персонаж", &text);
         }
     }
+    // An RP character's base (`crate::rpstart`), once the player stands in the world.
+    if placed
+        && !in_vehicle
+        && let Some(key) = crate::rpstart::take_model()
+    {
+        log_line(hook, &format!("rp: the model {key:016X} (Kerosene)"));
+        if let Err(why) = crate::addon::wear_model(key) {
+            crate::rpstart::model_done(false, why);
+        }
+    }
 }
 
 /// LinkoArts: a single-player start's pass: four times a second the player (its model and car, for
@@ -5783,6 +5797,10 @@ unsafe fn tick(
     // LinkoArts: the black market's weapons (`crate::crime`).
     if let Ok(mut crime) = CRIME.lock() {
         unsafe { crime.get_or_insert_with(Default::default).tick(hook, spawner, ped, now) };
+    }
+    // LinkoArts: the arrival guide where the server has one (`crate::rpstart`).
+    if let Ok(mut host) = HOST.lock() {
+        unsafe { host.get_or_insert_with(Default::default).tick(hook, spawner, ped, now) };
     }
     // LinkoArts: a civil job's work vehicle, and a repair for the mechanic's call (`crate::jobs`).
     let mut own: Vec<Entity> = perks.bought().into_iter().collect();

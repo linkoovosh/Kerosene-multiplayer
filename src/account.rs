@@ -626,6 +626,10 @@ pub fn status_text(state: &AccountState) -> String {
     for (k, v) in crate::lead::status_keys() {
         line(&mut text, k, &v);
     }
+    // LinkoArts: the game's story kept off on an RP server (`crate::story`).
+    for (k, v) in crate::story::status_keys() {
+        line(&mut text, k, &v);
+    }
     // LinkoArts: «Мои облики» (`crate::lookbook`): how many, and the answer to `look_use`.
     for (k, v) in crate::lookbook::status_keys() {
         line(&mut text, k, &v);

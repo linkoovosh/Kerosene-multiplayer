@@ -105,6 +105,10 @@ pub fn now() -> Option<Lead> {
 /// F10's `command=switch_lead` (Home's «Сменить персонажа»): to the other lead. `Err`: why not,
 /// at once (`command=<id>:error:<why>`).
 pub fn order(id: &str) -> Result<(), String> {
+    // The story off (an RP server): one plays the character chosen in the menu, not the two heroes.
+    if crate::story::is_off() {
+        return Err("story_off".into());
+    }
     if crate::rp::is_down() {
         return Err("downed".into());
     }

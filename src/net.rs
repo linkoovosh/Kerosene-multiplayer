@@ -1406,6 +1406,7 @@ fn handle(
             crate::progress::set_spawn(message.payload.get("spawn"));
             crate::pack::wanted(message.payload.get("pack"));
             crate::rp::welcome(Some(&message.payload));
+            crate::story::welcome(Some(&message.payload));
             (log)(&format!("multi: the server greets: {}", welcome.server));
             shared.update(|s| {
                 let key = s.account.key.clone();
@@ -1609,6 +1610,11 @@ fn handle(
         }
         "homes" => {
             crate::rpcity::homes(&message.payload);
+            Ok(false)
+        }
+        // LinkoArts: the start (`crate::rpstart`): the guide, the slums' shacks.
+        "guide" | "shack" | "shacks" | "shack_alarm" | "backstories" => {
+            crate::rpstart::message(&message.op, &message.payload, Instant::now());
             Ok(false)
         }
         // LinkoArts: the convoy: led by a policeman, put in his car (`crate::rp`).
@@ -1989,6 +1995,7 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
     let Some(welcome) = welcome else {
         crate::pack::wanted(None);
         crate::rp::welcome(None);
+        crate::story::welcome(None);
         shared.update(|s| s.account.offline());
         crate::progress::signed_out();
         crate::money::reset();
@@ -2092,6 +2099,7 @@ fn wait_welcome(ws: &mut Ws, within: Duration) -> Result<Option<Welcome>, String
                     crate::progress::set_spawn(message.payload.get("spawn"));
                     crate::pack::wanted(message.payload.get("pack"));
                     crate::rp::welcome(Some(&message.payload));
+            crate::story::welcome(Some(&message.payload));
                     // A new greeting: the server says again whether a shift goes on.
                     crate::uniform::reset();
                     return Ok(Some(Welcome::parse(&message.payload)));
@@ -2161,6 +2169,8 @@ fn forget_token(live: &Live, kind: Kind) {
 
 /// The saved character put on this player: its clothes and body (the fiber does it).
 fn restore_character(shared: &Shared, character: &Value, log: &Log) {
+    // The base of an RP character (a preset's or a street model's): Kerosene's model changer.
+    crate::rpstart::want_model(character.get("m").and_then(Value::as_str));
     let look = account::Look::parse(character);
     if look.is_empty() {
         return;

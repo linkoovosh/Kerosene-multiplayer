@@ -186,10 +186,36 @@ pub(crate) struct ApiV1 {
     item_set_saved: unsafe extern "C" fn(*mut c_void, Item, i32) -> i32,
     /// LinkoArts: the character swap (our Kerosene's addon API 1.2).
     switch_lead: unsafe extern "C" fn(*mut c_void, i32, LeadFn, *mut c_void) -> i32,
+    /// LinkoArts: the model changer (our Kerosene's addon API 1.3).
+    wear_model: unsafe extern "C" fn(*mut c_void, u64, i32, LeadFn, *mut c_void) -> i32,
 }
 
-// 8 numbers, then 37 pointers: what `KeroseneApiV1` is on x86-64 (API 1.2).
-const _: [(); 8 * 4 + 37 * 8] = [(); size_of::<ApiV1>()];
+// 8 numbers, then 38 pointers: what `KeroseneApiV1` is on x86-64 (API 1.3).
+const _: [(); 8 * 4 + 38 * 8] = [(); size_of::<ApiV1>()];
+
+/// LinkoArts: whether the running Kerosene has the model changer for addons (`wear_model`, API 1.3).
+pub fn wear_supported() -> bool {
+    api().is_some_and(|api| api.abi_minor >= 3 && api.size as usize >= field_end(offset_of!(ApiV1, wear_model)))
+}
+
+unsafe extern "C" fn on_model(_user: *mut c_void, ok: i32, why: *const c_char) {
+    let why = if why.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(why) }.to_string_lossy().into_owned() };
+    crate::rpstart::model_done(ok != 0, &why);
+}
+
+/// LinkoArts: asks Kerosene to put the model `key` on the player (0: off); the answer comes to
+/// `crate::rpstart::model_done`.
+pub fn wear_model(key: u64) -> Result<(), &'static str> {
+    let Some(api) = api() else { return Err("Kerosene не загружен") };
+    if !wear_supported() {
+        return Err("нужен новый Kerosene");
+    }
+    match unsafe { (api.wear_model)(ctx(api), key, 0, on_model, core::ptr::null_mut()) } {
+        OK => Ok(()),
+        4 => Err("Kerosene занят"),
+        _ => Err("Kerosene отказал"),
+    }
+}
 
 /// `KeroLeadFn`: `(user, ok, why)`.
 type LeadFn = unsafe extern "C" fn(*mut c_void, i32, *const c_char);
@@ -429,10 +455,12 @@ mod tests {
     #[test]
     fn the_api_layout_stops_where_the_header_does() {
         assert_eq!(size_of::<InfoV1>(), 212);
-        assert_eq!(size_of::<ApiV1>(), 328);
+        assert_eq!(size_of::<ApiV1>(), 336);
         assert_eq!(offset_of!(ApiV1, item_set_text) as usize, 304);
         // LinkoArts: switch_lead (API 1.2) right after item_set_saved, the last of 1.1.
         assert_eq!(offset_of!(ApiV1, switch_lead) as usize, 320);
+        // LinkoArts: wear_model (API 1.3) after it.
+        assert_eq!(offset_of!(ApiV1, wear_model) as usize, 328);
         // LinkoArts: log is the 21st function and subscribe the 22nd, after
         // 8 numbers and 2 pointers.
         assert_eq!(offset_of!(ApiV1, log), 48 + 20 * 8);

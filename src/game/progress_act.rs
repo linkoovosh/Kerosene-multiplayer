@@ -113,6 +113,8 @@ pub(super) struct ProgressAct {
     reveal: Option<([f32; 2], Instant)>,
     /// Research only (`story_debug=1`).
     debug: story_debug::StoryDebug,
+    /// The story kept off on an RP server (`crate::story`).
+    story_off: story_off::StoryOff,
 }
 
 impl ProgressAct {
@@ -134,6 +136,7 @@ impl ProgressAct {
             bank_said: false,
             reveal: None,
             debug: story_debug::StoryDebug::default(),
+            story_off: story_off::StoryOff::default(),
         }
     }
 
@@ -153,6 +156,7 @@ impl ProgressAct {
         unsafe { self.money_step(hook, shared, ped, now) };
         unsafe { self.reveal_step(hook, shared, now) };
         unsafe { self.debug.tick(hook, shared, perks, &mut self.wallet, ped, now) };
+        unsafe { self.story_off.tick(hook, ped, now) };
         unsafe { self.scan(hook, ped) };
         if now < self.next_snapshot {
             return;
