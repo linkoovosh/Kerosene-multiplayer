@@ -1432,6 +1432,8 @@ fn handle(
         }
         "teleport" => {
             // LinkoArts: onto a floor that is waited for (a home's rooms, its door in the street).
+            // LinkoArts: wherever the server puts the player, the place is veiled until it is in (`crate::veil`).
+            crate::veil::ask(message.payload.get("name").and_then(Value::as_str).unwrap_or("the server's move"));
             if crate::indoors::hold(&message.payload) {
                 (log)("multi: the server puts this player on a floor (held until it is there)");
                 return Ok(false);

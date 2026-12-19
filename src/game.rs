@@ -47,6 +47,7 @@ mod host_act;
 // LinkoArts: the car's radio as it was across a character swap (`crate::radio`).
 mod radio_act;
 mod enter_act;
+mod veil_act;
 // LinkoArts: the RP places measured in the game (a research build only: `--features audit`).
 #[cfg(feature = "audit")]
 mod audit_act;
@@ -3120,6 +3121,8 @@ static MODULE: AtomicUsize = AtomicUsize::new(0);
 /// copies of their spawns and of the host's street), as of the fiber's last frame: what
 /// [`let_go_of_world`] removes when a newer copy takes over.
 static OURS: Mutex<Vec<Entity>> = Mutex::new(Vec::new());
+/// LinkoArts: the veil over a fresh place (`crate::veil`).
+static VEIL: Mutex<Option<veil_act::VeilAct>> = Mutex::new(None);
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static LIVE: OnceLock<Arc<Live>> = OnceLock::new();
@@ -5813,6 +5816,11 @@ unsafe fn tick(
         own.extend(jobcar.made());
     }
     unsafe { lead_tick(hook, shared, ped, now) };
+    // LinkoArts: the veil over a place still loading after the way in or a move (`crate::veil`).
+    if let Ok(mut veil) = VEIL.lock() {
+        let in_world = shared.status().in_world;
+        unsafe { veil.get_or_insert_with(Default::default).tick(hook, ped, in_world, now) };
+    }
     part_done(19, &mut part_at);
     // The world's peds and vehicles: ours out when we are the host, the host's
     // in when we are a client.
