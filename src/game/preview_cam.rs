@@ -22,6 +22,10 @@ const SET_CAM_FOV: u64 = 0x7726_2BD6_D899_91A6;
 const IS_CAM_RENDERING: u64 = 0x3AC9_2C60_BBEA_0759;
 const DESTROY_CAM: u64 = 0x2802_AEBA_B198_1F49;
 const OFFSET_IN_WORLD: u64 = 0x4F1E_D7B7_E766_0CD7;
+/// LinkoArts: where the camera on screen is (`places_act`'s).
+const GET_FINAL_RENDERED_CAM_COORD: u64 = 0x13D4_BE90_ACAD_1FDA;
+/// How often the RP editor's player is turned to the camera.
+const FACE_EVERY: Duration = Duration::from_millis(500);
 
 /// The camera type Kerosene's freecam renders with on this build (LinkoArts Launcher writes it as
 /// `freecam_cam_hash`).
@@ -48,6 +52,12 @@ pub(super) struct PreviewCam {
     face: bool,
     face_was: bool,
     last: Option<Instant>,
+    /// LinkoArts: the ped the camera was made for: another one (the RP editor's base put on by
+    /// Kerosene swaps the lead) gets a camera of its own, the game having dropped the old one.
+    ped: Entity,
+    /// LinkoArts: when the RP editor's player was last turned to the camera, and whether that was said.
+    faced: Option<Instant>,
+    face_said: bool,
 }
 
 fn down(key: i32) -> bool {
@@ -93,6 +103,24 @@ impl PreviewCam {
             unsafe { self.drop_cam(hook) };
             return;
         }
+        // LinkoArts: in the RP editor the game's own camera stays (a script camera did not show
+        // there, 20.12): the player, held still, is turned to face it, and so seen from the front.
+        if editor {
+            unsafe { self.drop_cam(hook) };
+            if self.faced.is_none_or(|at| now >= at + FACE_EVERY) {
+                self.faced = Some(now);
+                unsafe { self.face_camera(hook, me) };
+            }
+            return;
+        }
+        if me != self.ped {
+            self.ped = me;
+            if self.cam.is_some() {
+                log_line(hook, "preview: another ped: a camera of its own");
+                unsafe { self.drop_cam(hook) };
+                self.left = [cfg.preview_cam_hash, KEROSENE_CAMERA, joaat("DEFAULT_SCRIPTED_CAMERA")].into_iter().filter(|&h| h != 0).rev().collect();
+            }
+        }
         // The keys: turn round the player, close on the face.
         let dt = self.last.map_or(0.0, |at| now.duration_since(at).as_secs_f32().min(0.1));
         self.last = Some(now);
@@ -134,6 +162,28 @@ impl PreviewCam {
                 }
             }
             Some((handle, _)) => unsafe { self.place(hook, me, handle) },
+        }
+    }
+
+    /// LinkoArts: the player turned to face the camera on screen (heading in radians, 0 north,
+    /// counter-clockwise, as this build reads rotations).
+    unsafe fn face_camera(&mut self, hook: &Hook, me: Entity) {
+        let cam = unsafe { call(hook, GET_FINAL_RENDERED_CAM_COORD, &[]) };
+        if cam.is_null() {
+            return;
+        }
+        let cam = super::unpack(unsafe { [*cam, *cam.add(1)] });
+        let at = unsafe { super::coords(hook, me) };
+        let (dx, dy) = (cam[0] - at[0], cam[1] - at[1]);
+        if !(dx.is_finite() && dy.is_finite()) || dx.hypot(dy) < 0.3 {
+            return;
+        }
+        let want = (-dx).atan2(dy);
+        unsafe { super::set_heading(hook, me, want) };
+        if !self.face_said {
+            self.face_said = true;
+            let back = unsafe { super::heading(hook, me) };
+            log_line(hook, &format!("preview: the editor's player faces the camera (heading {want:.3}, read back {back:.3})"));
         }
     }
 

@@ -6460,6 +6460,9 @@ unsafe fn tick(
         part_done(14, &mut part_at);
         unsafe { dresser.shaper.tick(hook, shared, puppets, &peers, now) };
         part_done(15, &mut part_at);
+    } else {
+        // LinkoArts: the RP editor's body is the player's own, whatever the lobby's clothes do.
+        unsafe { dresser.shaper.editor_only(hook, now) };
     }
 }
 
@@ -6761,6 +6764,12 @@ impl Shaper {
     /// LinkoArts: while the RP editor is shown with a base on the player: its own body read once
     /// (a moment after the model went on), then that body moved by the editor's steps, written
     /// again and again (the game puts its own values back when it dresses or moves the ped).
+    /// LinkoArts: the editor's body alone (`outfit_sync=0`: the copies are not shaped).
+    unsafe fn editor_only(&mut self, hook: &Hook, now: Instant) {
+        let Some(fns) = *self.fns.get_or_insert_with(|| unsafe { shape_fns() }) else { return };
+        unsafe { self.editor_body(hook, &fns, now) };
+    }
+
     unsafe fn editor_body(&mut self, hook: &Hook, fns: &ShapeFns, now: Instant) {
         let e = &mut self.editor;
         let Some((key, body)) = crate::rpstart::body_now() else {
