@@ -86,14 +86,17 @@ impl PreviewCam {
                 log_line(hook, "preview: over");
             }
         }
-        if !self.on || !cfg.preview_camera {
+        // LinkoArts: the RP editor always has its camera (the player is what it changes), and its
+        // arrows are the editor's (its looks' steps), not the camera's.
+        let editor = crate::rpstart::editing() && !shared.previewing();
+        if !self.on || (!cfg.preview_camera && !editor) {
             unsafe { self.drop_cam(hook) };
             return;
         }
         // The keys: turn round the player, close on the face.
         let dt = self.last.map_or(0.0, |at| now.duration_since(at).as_secs_f32().min(0.1));
         self.last = Some(now);
-        if !down(KEY_CTRL) {
+        if !down(KEY_CTRL) && !editor {
             if down(KEY_LEFT) {
                 self.turn -= crate::preview::TURN_SPEED * dt;
             }
