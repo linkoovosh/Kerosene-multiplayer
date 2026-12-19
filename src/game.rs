@@ -5604,10 +5604,10 @@ unsafe fn lead_tick(hook: &Hook, shared: &Shared, ped: Entity, now: Instant) {
     // An RP character's base (`crate::rpstart`), once the player stands in the world.
     if placed
         && !in_vehicle
-        && let Some(key) = crate::rpstart::take_model()
+        && let Some((key, look)) = crate::rpstart::take_model()
     {
-        log_line(hook, &format!("rp: the model {key:016X} (Kerosene)"));
-        if let Err(why) = crate::addon::wear_model(key) {
+        log_line(hook, &format!("rp: the model {key:016X}, look {look} (Kerosene)"));
+        if let Err(why) = crate::addon::wear_model(key, look) {
             crate::rpstart::model_done(false, why);
         }
     }

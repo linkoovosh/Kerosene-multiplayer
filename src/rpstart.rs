@@ -81,6 +81,9 @@ struct Base {
     sex: String,
     preset: bool,
     model: String,
+    /// How many own looks (whole outfits) the model has (the server's `looks`): the editor's
+    /// clothes are one of them. `None`: not said (the old starting wardrobe by name).
+    looks: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -134,8 +137,11 @@ struct State {
     shacks: Option<Value>,
     alarm: Option<(String, Instant)>,
     my_shack: String,
-    /// The model to ask Kerosene for (the fiber takes it): a base's, the played character's, 0: none.
-    model_ask: Option<u64>,
+    /// The model to ask Kerosene for (the fiber takes it) and its look: a base's, the played
+    /// character's; 0: none.
+    model_ask: Option<(u64, i32)>,
+    /// The look worn now (with `model_now`).
+    look_now: i32,
     /// The model asked for last (0: the save's own).
     model_now: u64,
     /// `going`, `ok`, `error:<why>`.
@@ -192,8 +198,11 @@ pub fn welcome(rp: Option<&Value>) {
                 sex: text(b, "sex"),
                 preset: b.get("preset").and_then(Value::as_bool) == Some(true),
                 model: text(b, "model"),
+                looks: b.get("looks").and_then(Value::as_u64).map(|n| n.min(32) as u32),
             })
-            .filter(|b| !b.id.is_empty())
+            // A base with a count of its looks but none to choose between (one, or none) has no
+            // clothes to pick: not offered (the coordinator, 19.12).
+            .filter(|b| !b.id.is_empty() && b.looks.is_none_or(|n| n >= 2))
             .collect();
     });
 }
@@ -269,22 +278,41 @@ pub fn character(c: &Value) {
 /// fiber): asked once per model. `None`: the look names none, nothing is asked.
 pub fn want_model(m: Option<&str>) {
     let Some(key) = m.and_then(|m| u64::from_str_radix(m.trim(), 16).ok()) else { return };
-    state(|s| wear(s, key));
+    state(|s| wear(s, key, 0));
 }
 
-fn wear(s: &mut State, key: u64) {
-    if s.model_now != key || s.model_answer.starts_with("error") {
-        s.model_ask = Some(key);
+/// A kept character's look (`m`, and its clothes' look `start.clothes.look`, 1-based) put on.
+pub fn want_look(character: Option<&Value>) {
+    let Some(c) = character else { return };
+    let Some(key) = c.get("m").and_then(Value::as_str).and_then(|m| u64::from_str_radix(m.trim(), 16).ok()) else { return };
+    let look = look_index(c.get("start").and_then(|s| s.get("clothes")).and_then(|c| c.get("look")));
+    state(|s| wear(s, key, look));
+}
+
+/// A look's number as kept (`"2"` or `2`, 1-based) as Kerosene's index (0-based).
+fn look_index(v: Option<&Value>) -> i32 {
+    let n = match v {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(1),
+        Some(Value::String(t)) => t.trim().parse().unwrap_or(1),
+        _ => 1,
+    };
+    (n.clamp(1, 32) - 1) as i32
+}
+
+fn wear(s: &mut State, key: u64, look: i32) {
+    if s.model_now != key || s.look_now != look || s.model_answer.starts_with("error") {
+        s.model_ask = Some((key, look));
     }
 }
 
-/// The fiber's: the model to hand Kerosene now.
-pub fn take_model() -> Option<u64> {
+/// The fiber's: the model to hand Kerosene now, and its look.
+pub fn take_model() -> Option<(u64, i32)> {
     state(|s| {
-        let key = s.model_ask.take()?;
+        let (key, look) = s.model_ask.take()?;
         s.model_now = key;
+        s.look_now = look;
         s.model_answer = "going".into();
-        Some(key)
+        Some((key, look))
     })
 }
 
@@ -403,8 +431,18 @@ pub fn status_sections() -> String {
                 t.push_str(&format!("{}={}|sex={}|preset={}\n", b.id, b.title, b.sex, u8::from(b.preset)));
             }
             t.push_str("[rp_wardrobe]\n");
-            for (id, title, slot) in WARDROBE {
-                t.push_str(&format!("{id}={title}|slot={slot}\n"));
+            match base_looks(s) {
+                // The base's own looks: one is worn (slot `look`).
+                Some(n) => {
+                    for i in 1..=n {
+                        t.push_str(&format!("look:{i}=Образ {i}|slot=look\n"));
+                    }
+                }
+                None => {
+                    for (id, title, slot) in WARDROBE {
+                        t.push_str(&format!("{id}={title}|slot={slot}\n"));
+                    }
+                }
             }
             t.push_str("[rp_tattoo]\n");
             for (id, title, zone) in TATTOOS {
@@ -506,7 +544,7 @@ fn step(s: &mut State, step: &str, value: &str) -> Result<Order, String> {
             }
             // Seen at once: the base is tried on.
             if let Some(key) = s.bases.iter().find(|b| b.id == id).and_then(|b| u64::from_str_radix(&b.model, 16).ok()) {
-                wear(s, key);
+                wear(s, key, 0);
             }
             if trying {
                 // Only tried on: the step stays, nothing after it is chosen again.
@@ -526,6 +564,24 @@ fn step(s: &mut State, step: &str, value: &str) -> Result<Order, String> {
             }
             s.editor.tattoo = Some(ids);
             s.editor.clothes = None;
+        }
+        "clothes" if base_looks(s).is_some() => {
+            // One of the base's own looks (`look:2`, `|try=1`: only tried on).
+            let trying = value.split('|').any(|p| p.replace(' ', "") == "try=1");
+            let n = value.split('|').next().unwrap_or_default().trim().strip_prefix("look:").and_then(|n| n.trim().parse::<u32>().ok());
+            let most = base_looks(s).unwrap_or(1);
+            let Some(n) = n.filter(|n| (1..=most).contains(n)) else {
+                return refuse(s, "bad_clothes", "Одежда — один из образов этой основы.");
+            };
+            let key = base_key(s);
+            if let Some(key) = key {
+                wear(s, key, n as i32 - 1);
+            }
+            if trying {
+                s.editor.refused.clear();
+                return Ok(Order::Local);
+            }
+            s.editor.clothes = Some(vec![("look".to_string(), n.to_string())]);
         }
         "clothes" => {
             let mut worn: Vec<(String, String)> = Vec::new();
@@ -549,6 +605,18 @@ fn step(s: &mut State, step: &str, value: &str) -> Result<Order, String> {
     }
     s.editor.refused.clear();
     Ok(Order::Local)
+}
+
+/// The looks of the base worn now (confirmed, else tried), when the server counts them.
+fn base_looks(s: &State) -> Option<u32> {
+    let id = s.editor.base.clone().or_else(|| s.editor.trying.as_ref().map(|t| t.0.clone()))?;
+    s.bases.iter().find(|b| b.id == id)?.looks
+}
+
+/// The model key of the base worn now.
+fn base_key(s: &State) -> Option<u64> {
+    let id = s.editor.base.clone().or_else(|| s.editor.trying.as_ref().map(|t| t.0.clone()))?;
+    s.bases.iter().find(|b| b.id == id).and_then(|b| u64::from_str_radix(&b.model, 16).ok())
 }
 
 /// «Назад»: `step` and the ones after it are chosen again (what was chosen at it stays tried on).
@@ -746,6 +814,41 @@ mod tests {
     }
 
     #[test]
+    fn the_clothes_are_one_of_the_bases_own_looks_and_a_base_without_any_is_not_offered() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let mut r = rp();
+        r["editor"]["bases"][0]["looks"] = json!(3);
+        r["editor"]["bases"].as_array_mut().unwrap().push(json!({ "id": "bare", "title": "Голый", "sex": "f", "model": "CC", "looks": 1 }));
+        welcome(Some(&r));
+        let run = |cmd: &str, f: &[(&str, &str)]| order(cmd, &get(f), false).unwrap();
+        characters(&json!({ "list": [], "slots": 2 }), false, now);
+        // One look only: nothing to choose, not offered.
+        assert!(!status_sections().contains("bare="));
+        assert_eq!(run("rp_char_step", &[("step", "sex"), ("value", "f")]), Ok(Order::Local));
+        assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy")]), Ok(Order::Local));
+        assert_eq!(take_model(), Some((0xAA, 0)));
+        model_done(true, "");
+        assert_eq!(run("rp_char_step", &[("step", "tattoo"), ("value", "")]), Ok(Order::Local));
+        // The wardrobe is the base's three looks.
+        assert!(status_sections().contains("look:3=Образ 3|slot=look"), "{}", status_sections());
+        assert_eq!(run("rp_char_step", &[("step", "clothes"), ("value", "look:4")]), Err("bad_clothes".into()));
+        // Tried on: look 2 (Kerosene's index 1), the step stays.
+        assert_eq!(run("rp_char_step", &[("step", "clothes"), ("value", "look:2|try=1")]), Ok(Order::Local));
+        assert_eq!((key("char_step", now), take_model()), ("clothes".into(), Some((0xAA, 1))));
+        assert_eq!(run("rp_char_step", &[("step", "clothes"), ("value", "look:2")]), Ok(Order::Local));
+        assert_eq!(key("char_step", now), "save");
+        let made = run("rp_char_save", &[("first_name", "Анна"), ("last_name", "Ли"), ("born", "1999-03-08"), ("slot", "1")]);
+        let Ok(Order::Send(_, p)) = made else { panic!("{made:?}") };
+        assert_eq!(p["look"]["start"]["clothes"]["look"], "2");
+        // Kept and played again: the base in that look.
+        reset();
+        want_look(Some(&p["look"]));
+        assert_eq!(take_model(), Some((0xAA, 1)));
+        reset();
+    }
+
+    #[test]
     fn a_base_is_tried_on_with_its_body_confirmed_apart_and_back_shows_a_step_again() {
         let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -756,8 +859,8 @@ mod tests {
         assert_eq!(run("rp_char_step", &[("step", "sex"), ("value", "f")]), Ok(Order::Local));
         // Tried on: the step stays «base», the try is said, the model is asked for.
         assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy|fat=2|height=-1|try=1")]), Ok(Order::Local));
-        assert_eq!((key("char_step", now), key("char_try", now)), ("base".into(), "mandy|fat=2,muscle=0,height=-1,hips=0".into()));
-        assert_eq!(take_model(), Some(0xAA));
+        assert_eq!((key("char_step", now), key("char_try", now)), ("base".into(), "mandy|fat=2,muscle=0,height=-1,chest=0,hips=0,butt=0".into()));
+        assert_eq!(take_model(), Some((0xAA, 0)));
         // Its body goes on only once Kerosene said the model is on.
         assert_eq!(body_now(), None);
         model_done(true, "");
@@ -766,10 +869,10 @@ mod tests {
         assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy|fat=9|try=1")]), Err("bad_body".into()));
         // «Подтвердить»: the step is passed with its body.
         assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy|fat=2|muscle=1")]), Ok(Order::Local));
-        assert_eq!((key("char_step", now), key("char_body", now), key("char_try", now)), ("tattoo".into(), "fat=2,muscle=1,height=0,hips=0".into(), String::new()));
+        assert_eq!((key("char_step", now), key("char_body", now), key("char_try", now)), ("tattoo".into(), "fat=2,muscle=1,height=0,chest=0,hips=0,butt=0".into(), String::new()));
         // «Назад» from the tattoo: the base's step again, the base kept on as a try.
         assert_eq!(run("rp_char_back", &[("step", "base")]), Ok(Order::Local));
-        assert_eq!((key("char_step", now), key("char_try", now)), ("base".into(), "mandy|fat=2,muscle=1,height=0,hips=0".into()));
+        assert_eq!((key("char_step", now), key("char_try", now)), ("base".into(), "mandy|fat=2,muscle=1,height=0,chest=0,hips=0,butt=0".into()));
         assert_eq!(run("rp_char_back", &[("step", "clothes")]), Err("step_order".into()));
         assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy|fat=2|muscle=1")]), Ok(Order::Local));
         assert_eq!(run("rp_char_step", &[("step", "tattoo"), ("value", "")]), Ok(Order::Local));

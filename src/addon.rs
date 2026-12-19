@@ -203,14 +203,14 @@ unsafe extern "C" fn on_model(_user: *mut c_void, ok: i32, why: *const c_char) {
     crate::rpstart::model_done(ok != 0, &why);
 }
 
-/// LinkoArts: asks Kerosene to put the model `key` on the player (0: off); the answer comes to
-/// `crate::rpstart::model_done`.
-pub fn wear_model(key: u64) -> Result<(), &'static str> {
+/// LinkoArts: asks Kerosene to put the model `key` on the player in its own look `look` (0: its
+/// first; key 0: off); the answer comes to `crate::rpstart::model_done`.
+pub fn wear_model(key: u64, look: i32) -> Result<(), &'static str> {
     let Some(api) = api() else { return Err("Kerosene не загружен") };
     if !wear_supported() {
         return Err("нужен новый Kerosene");
     }
-    match unsafe { (api.wear_model)(ctx(api), key, 0, on_model, core::ptr::null_mut()) } {
+    match unsafe { (api.wear_model)(ctx(api), key, look, on_model, core::ptr::null_mut()) } {
         OK => Ok(()),
         4 => Err("Kerosene занят"),
         _ => Err("Kerosene отказал"),
