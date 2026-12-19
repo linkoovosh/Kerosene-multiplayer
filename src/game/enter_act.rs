@@ -8,6 +8,12 @@ use super::*;
 
 const REQUEST_COLLISION_AT_COORD: u64 = 0x9D5F_CC36_F5C8_DF0E;
 const HAS_COLLISION_LOADED_AROUND_ENTITY: u64 = 0xAD46_30A3_414E_9FF6;
+/// `INTERIOR::` of 1.0.2.1 (VISE's `interiors-props-timecycles-1.0.2.1.md`): the rooms at a point
+/// (a packed vector), kept in memory while one is in them, and whether they are ready.
+const GET_INTERIOR_AT_COORDS: u64 = 0xA3B9_6F8F_322C_9361;
+const PIN_INTERIOR_IN_MEMORY: u64 = 0x4097_FE97_42C2_CC15;
+const UNPIN_INTERIOR: u64 = 0x7EB0_9FAA_F802_E5F4;
+const IS_INTERIOR_READY: u64 = 0x2BA2_4037_6BEA_9F2D;
 
 /// The ped's origin over its feet, m.
 const LIFT: f32 = 1.0;
@@ -24,11 +30,15 @@ struct Held {
     at: crate::indoors::Hold,
     since: Instant,
     floor_since: Option<Instant>,
+    /// The rooms at the point, once the game says which.
+    rooms: i32,
 }
 
 #[derive(Default)]
 pub(super) struct Enter {
     held: Option<Held>,
+    /// The rooms kept in memory for the player who is in them.
+    pinned: i32,
 }
 
 static ENTER: Mutex<Option<Enter>> = Mutex::new(None);
@@ -57,7 +67,12 @@ impl Enter {
                 place(hook, ped, over);
             }
             log_line(hook, &format!("enter: held at {:.1} {:.1} {:.1} ({}) until its floor is there", at.p[0], at.p[1], at.p[2], at.name));
-            self.held = Some(Held { at, since: now, floor_since: None });
+            // The rooms one was in before are let go of.
+            if self.pinned != 0 {
+                unsafe { call(hook, UNPIN_INTERIOR, &[self.pinned as u32 as u64]) };
+                self.pinned = 0;
+            }
+            self.held = Some(Held { at, since: now, floor_since: None, rooms: 0 });
             return;
         }
         let Some(h) = self.held.as_mut() else { return };
@@ -66,7 +81,18 @@ impl Enter {
         unsafe { call(hook, REQUEST_COLLISION_AT_COORD, &[xy, z]) };
         // Kept over the point (a frozen ped does not fall, but the game may nudge it).
         unsafe { place(hook, ped, [p[0], p[1], p[2] + LIFT]) };
-        let loaded = (unsafe { cell(hook, HAS_COLLISION_LOADED_AROUND_ENTITY, &ped.cells()) }) & 0xFF != 0;
+        // Rooms there: kept in memory, and waited for.
+        if h.rooms == 0 {
+            let [rxy, rz] = pack([p[0], p[1], p[2] + LIFT]);
+            h.rooms = (unsafe { cell(hook, GET_INTERIOR_AT_COORDS, &[rxy, rz]) }) as u32 as i32;
+            if h.rooms != 0 {
+                unsafe { call(hook, PIN_INTERIOR_IN_MEMORY, &[h.rooms as u32 as u64]) };
+                self.pinned = h.rooms;
+                log_line(hook, &format!("enter: rooms {} there, kept in memory", h.rooms));
+            }
+        }
+        let rooms_ready = h.rooms == 0 || (unsafe { cell(hook, IS_INTERIOR_READY, &[h.rooms as u32 as u64]) }) & 0xFF != 0;
+        let loaded = rooms_ready && (unsafe { cell(hook, HAS_COLLISION_LOADED_AROUND_ENTITY, &ped.cells()) }) & 0xFF != 0;
         let floor = unsafe { ground_from(hook, p, p[2] + LOOK_FROM) }.filter(|g| (g - p[2]).abs() <= FLOOR_NEAR);
         let held = now.duration_since(h.since);
         match (loaded, floor) {
