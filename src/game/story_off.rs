@@ -11,6 +11,8 @@ const TERMINATE_THREAD: u64 = 0xBF15_E5AD_7812_AD51;
 const GET_HASH_OF_THREAD: u64 = 0xCA4D_7C2F_8DB3_4762;
 const EVERY: Duration = Duration::from_secs(2);
 
+/// (vehicle, state): 2 locked.
+const SET_VEHICLE_DOORS_LOCKED: u64 = 0xF8A2_AA26_6908_7595;
 const DISABLE_CONTROL_ACTION: u64 = 0xF863_0943_0166_4992;
 
 #[derive(Default)]
@@ -20,11 +22,11 @@ pub(super) struct StoryOff {
     controls: Vec<u64>,
     /// When the closed ground was last said.
     said: Option<Instant>,
-    /// When the player came into the world (story off), for the leftovers' first minute.
-    entered: Option<Instant>,
     next_leftovers: Option<Instant>,
     /// The vehicles at the way in already written to the log.
     seen: Vec<Entity>,
+    /// The save's vehicles hidden at the way in (each said once).
+    hidden: Vec<Entity>,
 }
 
 impl StoryOff {
@@ -63,19 +65,17 @@ impl StoryOff {
     }
 
     /// The save's leftovers at the RP way in (seen 19.12: the heroes' motorbike stood by door 4 at
-    /// every start from the 100 % save): in the first minute in the world, an empty vehicle the
-    /// story put there (not the street's, population 1-5) within [`crate::story::WAY_IN_REACH`]
-    /// of the way in is taken away. Nothing of a player's is parked there.
+    /// every start from the 100 % save): every few seconds, an empty vehicle the
+    /// heroes own (population 8, [`crate::story::HEROES_OWN`]) within [`crate::story::WAY_IN_REACH`]
+    /// of the way in is hidden for this player. Nothing the multiplayer draws is touched.
     unsafe fn leftovers(&mut self, hook: &Hook, ped: Entity, in_world: bool, now: Instant) {
         if !crate::story::is_off() || !in_world || !ped.valid() {
-            self.entered = None;
             return;
         }
-        let since = *self.entered.get_or_insert(now);
-        if now.duration_since(since) > Duration::from_secs(60) || self.next_leftovers.is_some_and(|t| now < t) {
+        if self.next_leftovers.is_some_and(|t| now < t) {
             return;
         }
-        self.next_leftovers = Some(now + Duration::from_secs(2));
+        self.next_leftovers = Some(now + Duration::from_secs(3));
         let at = crate::story::WAY_IN;
         let mut found = Vec::new();
         match unsafe { scan_managed(hook, id::GET_PED_NEARBY_VEHICLES, ped, None) } {
@@ -104,16 +104,19 @@ impl StoryOff {
             if ours || !empty || !(pop == crate::story::HEROES_OWN || crate::story::LEFTOVERS.contains(&model)) {
                 continue;
             }
+            // The game puts it back whenever it is deleted (19.12), so it is kept out of sight where it stands, for this
+            // player only: unseen, nothing bumps into it, frozen, locked. Done again every pass: the game may bring a new one.
             let [a, b] = car.cells();
-            let mut reference = car;
             unsafe {
-                call(hook, id::SET_ENTITY_AS_MISSION_ENTITY, &[a, b, 1, 1]);
-                call(hook, id::DELETE_VEHICLE, &[&mut reference as *mut Entity as u64]);
-                if exists(hook, car) {
-                    delete(hook, car);
-                }
+                call(hook, id::SET_ENTITY_VISIBLE, &[a, b, 0]);
+                call(hook, id::SET_ENTITY_COLLISION, &[a, b, 0, 0, 0]);
+                call(hook, id::FREEZE_ENTITY_POSITION, &[a, b, 1]);
+                call(hook, SET_VEHICLE_DOORS_LOCKED, &[a, b, 2]);
             }
-            log_line(hook, &format!("story: the save's vehicle {model:016X} taken from the way in"));
+            if !self.hidden.contains(&car) {
+                self.hidden.push(car);
+                log_line(hook, &format!("story: the save's vehicle {model:016X} hidden at the way in"));
+            }
         }
     }
 
