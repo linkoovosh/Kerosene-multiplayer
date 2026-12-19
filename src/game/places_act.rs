@@ -232,7 +232,7 @@ fn tint(kind: &str) -> u32 {
     let kind = crate::places::map_kind(kind);
     // LinkoArts RP's look: jobs and the city's places in the banner's orange; the services keep
     // their own colours, which say what they are.
-    if crate::rp::is_rp() && matches!(kind, "job" | "place") {
+    if crate::rp::is_rp() && matches!(kind, "job" | "place" | "guide") {
         return ink::RP_ACCENT & 0xFFFF_FF00;
     }
     // The criminal world: red.
@@ -241,14 +241,14 @@ fn tint(kind: &str) -> u32 {
     }
     match kind {
         "job" => 0xF0_6E_B4_00,
-        "rent" | "property" => 0x3F_D1_C2_00,
+        "rent" | "property" | "shack" => 0x3F_D1_C2_00,
         "ems" => 0x6E_C6_FF_00,
         "police" | "jail" => 0x5C_86_FF_00,
         "fire" => 0xFF_6A_3D_00,
         "ranger" => 0x9C_C8_5A_00,
         "call" => 0xFF_B0_3F_00,
         "taxi" => 0xFF_D2_3F_00,
-        "bank" | "shop" | "garage" => 0x7B_E0_7B_00,
+        "bank" | "shop" | "garage" | "pawn" => 0x7B_E0_7B_00,
         "place" => 0xC8_A8_FF_00,
         _ => 0xE9_EE_F7_00,
     }

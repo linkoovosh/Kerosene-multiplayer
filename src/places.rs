@@ -289,6 +289,12 @@ pub fn map_kind(kind: &str) -> &'static str {
         "gang" | "gang_base" | "mafia" | "turf" | "war" | "incident" => "crime",
         "market" | "drop" | "van" => "crime_money",
         "heist" => "heist",
+        // The start (RP start's server): the guide at each arrival, the slums' trailers and abandoned
+        // houses, the pawn shops that sell their locks, a hotel's rooms by the week.
+        "guide" => "guide",
+        "shack" | "trailer" => "shack",
+        "pawn" => "pawn",
+        "hotel" => "rent",
         _ => "place",
     }
 }
@@ -569,6 +575,7 @@ mod tests {
         assert_eq!(map_kind("gang_base"), "crime");
         assert_eq!(map_kind("market"), "crime_money");
         assert_eq!(map_kind("heist"), "heist");
+        assert_eq!((map_kind("guide"), map_kind("shack"), map_kind("pawn"), map_kind("hotel")), ("guide", "shack", "pawn", "rent"));
         assert_eq!(map_kind("atm"), "bank");
         assert_eq!(map_kind("courier"), "job");
     }

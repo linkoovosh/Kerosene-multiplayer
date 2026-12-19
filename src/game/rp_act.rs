@@ -73,6 +73,10 @@ fn mark_style(kind: &str) -> (&'static str, Option<&'static str>) {
         "crime" => ("blip_style_mission", Some("blip_emoji_skull")),
         "crime_money" => ("blip_style_mission", Some("blip_cash")),
         "heist" => ("blip_style_mission", Some("blip_weapon_pistol")),
+        // The start: the guide as a person, a trailer as a home, a pawn shop by the lock it sells.
+        "guide" => ("blip_style_friendly", Some("blip_npc")),
+        "shack" => ("blip_style_safehouse", None),
+        "pawn" => ("blip_style_store", Some("blip_lock")),
         _ => ("blip_style_waypoint", None),
     }
 }
