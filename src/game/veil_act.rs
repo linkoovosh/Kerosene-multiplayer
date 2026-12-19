@@ -1,4 +1,4 @@
-//! LinkoArts: the fiber's side of the veil (`crate::veil`): the screen dark and the player still while the place
+//! LinkoArts: the fiber's side of the veil (`crate::veil`): the screen dark and the player's keys kept while the place
 //! they came to loads, then let go. Natives: the collision ones `enter_act` uses, and the load scene of 1.0.2.1
 //! (`NEW_LOAD_SCENE_START_SPHERE`, `IS_LOAD_SCENE_LOADED`; its arguments as the other coordinate natives take them).
 
@@ -12,6 +12,15 @@ const IS_LOAD_SCENE_ACTIVE: u64 = 0x3888_A0D5_30BA_20AF;
 const IS_LOAD_SCENE_LOADED: u64 = 0xA3F8_F868_F6F6_08E4;
 /// How far round the player the scene is asked for, m.
 const SCENE_RADIUS: f32 = 80.0;
+const DISABLE_CONTROL_ACTION: u64 = 0xF863_0943_0166_4992;
+/// The keys kept from the game under the veil (GTA's names, hashed as `story_off` does): the player stands still
+/// without being frozen. A frozen hero was there at every «Автосохранение не удалось» the F10 session found (19.12),
+/// so the freeze is only for the first moments, while there is no floor to stand on.
+const STILL_CONTROLS: [&str; 9] = [
+    "INPUT_MOVE_LR", "INPUT_MOVE_UD", "INPUT_SPRINT", "INPUT_JUMP", "INPUT_ENTER", "INPUT_ATTACK", "INPUT_AIM", "INPUT_DUCK", "INPUT_COVER",
+];
+/// Frozen at most this long, floor or not.
+const FREEZE_MOST: Duration = Duration::from_secs(8);
 
 #[derive(Default)]
 pub(super) struct VeilAct {
@@ -19,6 +28,8 @@ pub(super) struct VeilAct {
     why: String,
     scene: bool,
     was_in_world: bool,
+    frozen: bool,
+    controls: Vec<u64>,
 }
 
 impl VeilAct {
@@ -49,10 +60,12 @@ impl VeilAct {
         let [xy, z] = pack(p);
         let mut ready = false;
         if v.holding() {
-            unsafe {
-                call(hook, REQUEST_COLLISION_AT_COORD, &[xy, z]);
-                let [a, b] = ped.cells();
-                call(hook, id::FREEZE_ENTITY_POSITION, &[a, b, 1]);
+            unsafe { call(hook, REQUEST_COLLISION_AT_COORD, &[xy, z]) };
+            if self.controls.is_empty() {
+                self.controls = STILL_CONTROLS.iter().map(|n| u64::from(crate::model::joaat(n))).collect();
+            }
+            for c in &self.controls {
+                unsafe { call(hook, DISABLE_CONTROL_ACTION, &[0, *c, 1]) };
             }
             if !self.scene {
                 self.scene = true;
@@ -62,17 +75,25 @@ impl VeilAct {
             let scene_on = unsafe { cell(hook, IS_LOAD_SCENE_ACTIVE, &[]) } & 0xFF != 0;
             let scene_in = !scene_on || unsafe { cell(hook, IS_LOAD_SCENE_LOADED, &[]) } & 0xFF != 0;
             ready = collision && scene_in;
+            // Held up only while there is nothing under the feet, and only for the first moments.
+            let freeze = !collision && now.duration_since(v.since) < FREEZE_MOST;
+            if freeze != self.frozen {
+                self.frozen = freeze;
+                let [a, b] = ped.cells();
+                unsafe { call(hook, id::FREEZE_ENTITY_POSITION, &[a, b, u64::from(freeze)]) };
+            }
         }
         let was_holding = v.holding();
         let dark = v.step(ready, now);
         if was_holding && !v.holding() {
             let held = now.duration_since(v.since).as_millis();
             let fine = v.ready_since.is_some();
-            unsafe {
+            if self.frozen {
+                self.frozen = false;
                 let [a, b] = ped.cells();
-                call(hook, id::FREEZE_ENTITY_POSITION, &[a, b, 0]);
-                call(hook, NEW_LOAD_SCENE_STOP, &[]);
+                unsafe { call(hook, id::FREEZE_ENTITY_POSITION, &[a, b, 0]) };
             }
+            unsafe { call(hook, NEW_LOAD_SCENE_STOP, &[]) };
             log_line(hook, &format!("veil: lifting after {held} ms ({}; {})", self.why, if fine { "the place is in" } else { "not said to be in: the most" }));
         }
         match dark {

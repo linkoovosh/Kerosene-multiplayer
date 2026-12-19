@@ -1,6 +1,7 @@
 //! LinkoArts: the veil over a fresh place on an RP server (the owner, 19.12: «пол и асфальт под навесом чёрные»
 //! for 17-47 s after the way in at door 4). When the player comes into the world, or the server moves them (the
-//! spawn, a hospital, a jail, a home's door), the screen is kept dark and the player still until the place is in:
+//! spawn, a hospital, a jail, a home's door), the screen is kept dark and the player's moving keys off until the place is in (frozen only for the first moments with
+//! no floor under them: a frozen hero was there at every «Автосохранение не удалось»):
 //! its collision around the player and the load scene asked for there, then [`STEADY`] more; never longer than
 //! [`MOST`]. Then it lifts over [`FADE`]. The fiber draws it (`game::veil_act`); here only when, and why.
 
