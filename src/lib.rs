@@ -46,6 +46,7 @@ pub mod rpranks;
 pub mod places;
 pub mod fire;
 pub mod rppanel;
+pub mod rpstart;
 pub mod rpems;
 pub mod rpbiz;
 pub mod depts;

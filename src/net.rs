@@ -1602,6 +1602,11 @@ fn handle(
             crate::rpcity::homes(&message.payload);
             Ok(false)
         }
+        // LinkoArts: the start (`crate::rpstart`): the guide, the slums' shacks.
+        "guide" | "shack" | "shacks" | "shack_alarm" | "backstories" => {
+            crate::rpstart::message(&message.op, &message.payload, Instant::now());
+            Ok(false)
+        }
         // LinkoArts: the convoy: led by a policeman, put in his car (`crate::rp`).
         "escort" => {
             crate::rp::escort(&message.payload);

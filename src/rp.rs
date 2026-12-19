@@ -272,6 +272,8 @@ pub fn welcome(payload: Option<&Value>) {
     crate::rppanel::welcome(if rp { prices.as_ref() } else { None });
     crate::depts::welcome(if rp { prices.as_ref() } else { None });
     crate::rpbiz::welcome();
+    // The start: slots, the editor, the backstories, the guide, the shacks (`crate::rpstart`).
+    crate::rpstart::welcome(if rp { prices.as_ref() } else { None });
     state(|s| {
         if !rp {
             *s = State::default();
@@ -544,6 +546,13 @@ pub fn status_text(now: Instant) -> String {
             t.push_str(&format!("{k}={}\n", line(&v)));
         }
         t.push_str(&format!("need_char={}\n", u8::from(s.need_char && s.me.is_none())));
+        // The start (`crate::rpstart`): two characters and no choice in time, the first is taken.
+        if let Some(id) = crate::rpstart::due(now).filter(|_| s.me.is_none()) {
+            s.outbox.push_back(("character_select", serde_json::json!({ "id": id })));
+        }
+        for (k, v) in crate::rpstart::status_keys(now) {
+            t.push_str(&format!("{k}={}\n", line(&v)));
+        }
         for (k, v) in [("first_name", &me.first_name), ("last_name", &me.last_name), ("born", &me.born), ("sex", &me.sex), ("passport", &me.passport)] {
             t.push_str(&format!("{k}={}\n", line(v)));
         }
@@ -669,6 +678,7 @@ pub fn status_text(now: Instant) -> String {
                 r.until.saturating_duration_since(now).as_secs()
             ));
         }
+        t.push_str(&crate::rpstart::status_sections());
         t
     })
 }
@@ -723,21 +733,20 @@ pub fn signed_in() {
 /// `characters {list: [{id, …}], slots}`: none — one must be made (`need_char`); else the first
 /// is played (RP-0 has one a player).
 pub fn characters(payload: &Value) {
-    let first = payload.get("list").and_then(Value::as_array).and_then(|l| l.first()).and_then(|c| c.get("id")).cloned();
+    let none = payload.get("list").and_then(Value::as_array).is_none_or(|l| l.is_empty());
     state(|s| {
         if !s.rp {
             return;
         }
-        match first {
-            None => {
-                s.need_char = true;
-                s.me = None;
-            }
-            Some(id) => {
-                s.need_char = false;
-                if s.me.is_none() {
-                    s.outbox.push_back(("character_select", serde_json::json!({ "id": id })));
-                }
+        // The only one is played; of two the player chooses (`crate::rpstart`: `slot_need`).
+        let pick = crate::rpstart::characters(payload, s.me.is_some(), Instant::now());
+        if none {
+            s.need_char = true;
+            s.me = None;
+        } else {
+            s.need_char = false;
+            if let Some(id) = pick.filter(|_| s.me.is_none()) {
+                s.outbox.push_back(("character_select", serde_json::json!({ "id": id })));
             }
         }
     });
@@ -747,6 +756,7 @@ pub fn characters(payload: &Value) {
 /// split when the parts are not given): this player's character now. Its `life`, `jail` and
 /// `cash` in the game are the net thread's (`net::rp_char`).
 pub fn character(c: &Value) {
+    crate::rpstart::character(c);
     if c.is_null() {
         state(|s| {
             s.me = None;
@@ -1025,7 +1035,16 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
             return Err("busy".to_string());
         }
         let me = s.me.clone();
-        let (op, mut payload) = match cmd {
+        let (op, mut payload) = if let Some(r) = crate::rpstart::order(cmd, &get, me.is_some()) {
+            match r? {
+                crate::rpstart::Order::Send(op, p) => (op, p),
+                crate::rpstart::Order::Local => {
+                    s.answer = format!("{id}:{cmd}:ok");
+                    s.answer_text.clear();
+                    return Ok(());
+                }
+            }
+        } else { match cmd {
             "rp_license_buy" => {
                 let kind = get("kind").to_ascii_lowercase();
                 if !s.license_kinds.iter().any(|k| k.0 == kind) && !["car", "air", "weapon"].contains(&kind.as_str()) {
@@ -1172,7 +1191,7 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
                     },
                 },
             },
-        };
+        } };
         payload["rid"] = Value::from(id);
         s.outbox.push_back((op, payload));
         // A list of the businesses is answered by the list itself too, but may be refused
@@ -1183,7 +1202,7 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
             return Ok(());
         }
         // A list asked for (homes, contacts, the faction) is answered by the list itself, no `ok`.
-        if matches!(op, "homes" | "contacts" | "faction") || crate::rppanel::is_list(op) || crate::jobs::is_list(op) {
+        if matches!(op, "homes" | "contacts" | "faction") || crate::rppanel::is_list(op) || crate::jobs::is_list(op) || crate::rpstart::is_list(op) {
             s.answer = format!("{id}:{cmd}:ok");
             s.answer_text.clear();
             return Ok(());
