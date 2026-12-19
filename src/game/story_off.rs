@@ -88,6 +88,10 @@ impl StoryOff {
             if (p[0] - at[0]).hypot(p[1] - at[1]) > crate::story::WAY_IN_REACH || !unsafe { seat_free(hook, car, -1) } {
                 continue;
             }
+            // What the multiplayer draws (other players' cars, their spawns, the host's street) is never ours to take.
+            if OURS.lock().is_ok_and(|ours| ours.contains(&car)) {
+                continue;
+            }
             let pop = unsafe { cell(hook, id::GET_ENTITY_POPULATION_TYPE, &car.cells()) } as u32;
             if RANDOM_POPULATION.contains(&pop) {
                 continue;
