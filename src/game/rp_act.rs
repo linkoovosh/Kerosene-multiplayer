@@ -127,6 +127,8 @@ pub(super) struct RpAct {
     marks: Vec<((&'static str, [f32; 2], String), u32)>,
     /// The areas on the map (`crate::rppanel`), each with its blip.
     areas: Vec<(crate::rppanel::Mark, u32)>,
+    /// Research only (`try_on`): the try icons laid out once in rows east of the player.
+    tried_grid: bool,
     next_marks: Option<Instant>,
     /// LinkoArts: since when this player is in an RP world, and when the marks are next looked for.
     rp_since: Option<Instant>,
@@ -154,11 +156,16 @@ const TRY_ICONS: [(&str, &[&str]); 3] = [
     ("police", &["blip_police", "blip_badge", "blip_shield", "blip_cop", "blip_police_station", "blip_wanted_star"]),
 ];
 
+/// Research only: `LINKOARTS_BLIP_TRY=1` in the game's environment.
+fn try_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LINKOARTS_BLIP_TRY").is_ok_and(|v| v == "1"))
+}
+
 fn try_icon(kind: &str) -> Option<&'static str> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static N: [AtomicUsize; 3] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
-    if !*ON.get_or_init(|| std::env::var("LINKOARTS_BLIP_TRY").is_ok_and(|v| v == "1")) {
+    if !try_on() {
         return None;
     }
     let at = TRY_ICONS.iter().position(|(k, _)| *k == kind)?;
@@ -260,6 +267,26 @@ impl RpAct {
         }
         self.next_blips_check = Some(now + BLIPS_CHECK);
         log_line(hook, &format!("rp: marked on the map: {shown} of {} places", self.marks.len()));
+        // Research only: every try icon once, a row a kind (hospital, hotel, police), 40 m apart
+        // east of the player, in the list's order: one look at the map says which draw.
+        if try_on()
+            && !self.tried_grid
+            && let Some(me) = crate::places::me()
+        {
+            self.tried_grid = true;
+            for (row, (kind, list)) in TRY_ICONS.iter().enumerate() {
+                let style = u64::from(crate::model::joaat(mark_style(kind).0));
+                for (i, name) in list.iter().enumerate() {
+                    let at = [me[0] + 40.0 * (i as f32 + 1.0), me[1] - 40.0 * row as f32, 0.0];
+                    let [xy, z] = pack(at);
+                    let blip = unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) } as u32;
+                    if blip != 0 {
+                        unsafe { call(hook, SET_BLIP_SPRITE, &[u64::from(blip), u64::from(crate::model::joaat(name)), 0]) };
+                    }
+                    log_line(hook, &format!("rp: icon grid row {} ({kind}) #{} {name} at {:.0} {:.0}", row + 1, i + 1, at[0], at[1]));
+                }
+            }
+        }
     }
 
     unsafe fn unarea(&mut self, hook: &Hook) {
