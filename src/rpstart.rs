@@ -204,8 +204,9 @@ pub fn welcome(rp: Option<&Value>) {
                 looks: b.get("looks").and_then(Value::as_u64).map(|n| n.min(32) as u32),
             })
             // A base with a count of its looks but none to choose between (one, or none) has no
-            // clothes to pick: not offered (the coordinator, 19.12).
-            .filter(|b| !b.id.is_empty() && b.looks.is_none_or(|n| n >= 2))
+            // clothes to pick: not offered (the coordinator, 19.12); a preset is (Artem has one
+            // look in the game: his clothes are that one, 20.12).
+            .filter(|b| !b.id.is_empty() && (b.preset || b.looks.is_none_or(|n| n >= 2)))
             .collect();
     });
 }
@@ -830,11 +831,14 @@ mod tests {
         let mut r = rp();
         r["editor"]["bases"][0]["looks"] = json!(3);
         r["editor"]["bases"].as_array_mut().unwrap().push(json!({ "id": "bare", "title": "Голый", "sex": "f", "model": "CC", "looks": 1 }));
+        r["editor"]["bases"][1]["looks"] = json!(1);
         welcome(Some(&r));
         let run = |cmd: &str, f: &[(&str, &str)]| order(cmd, &get(f), false).unwrap();
         characters(&json!({ "list": [], "slots": 2 }), false, now);
         // One look only: nothing to choose, not offered.
         assert!(!status_sections().contains("bare="));
+        // A preset with one look is still offered (Artem).
+        assert!(status_sections().contains("artem="));
         assert_eq!(run("rp_char_step", &[("step", "sex"), ("value", "f")]), Ok(Order::Local));
         assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy")]), Ok(Order::Local));
         assert_eq!(take_model(), Some((0xAA, 0)));
