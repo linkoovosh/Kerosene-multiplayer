@@ -159,6 +159,8 @@ pub(super) struct RpAct {
     areas: Vec<(crate::rppanel::Mark, u32)>,
     /// Research only (`try_on`): the try icons laid out once in rows east of the player.
     tried_grid: bool,
+    /// The research grid's labels, kept while the game may read them (the grid stays all run).
+    grid_names: Vec<CString>,
     next_marks: Option<Instant>,
     /// LinkoArts: since when this player is in an RP world, and when the marks are next looked for.
     rp_since: Option<Instant>,
@@ -190,6 +192,35 @@ const TRY_ICONS: [(&str, &[&str]); 3] = [
 fn try_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LINKOARTS_BLIP_TRY").is_ok_and(|v| v == "1"))
+}
+
+/// Research grid: marks a row, metres apart, east and south of the player.
+const GRID_ROW: usize = 16;
+const GRID_STEP: f32 = 40.0;
+
+/// Research only: what the grid lays, in order. `LINKOARTS_BLIP_GRID` names a text file, one icon a
+/// line: a name (`blip_pill`, hashed by joaat) or the hash itself (`0x1234abcd`, from the game's
+/// icon table); `#` starts a comment. With no file, the try names above.
+fn grid_icons() -> Vec<(String, u32)> {
+    let from_file = std::env::var("LINKOARTS_BLIP_GRID").ok().and_then(|p| std::fs::read_to_string(p).ok());
+    match from_file {
+        Some(text) => grid_parse(&text),
+        None => TRY_ICONS.iter().flat_map(|(_, l)| l.iter()).map(|n| (n.to_string(), crate::model::joaat(n))).collect(),
+    }
+}
+
+fn grid_parse(text: &str) -> Vec<(String, u32)> {
+    text.lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let hex = l.strip_prefix("0x").or_else(|| l.strip_prefix("0X"));
+            match hex.and_then(|h| u32::from_str_radix(h, 16).ok()) {
+                Some(h) => (format!("{h:08x}"), h),
+                None => (l.to_string(), crate::model::joaat(l)),
+            }
+        })
+        .collect()
 }
 
 fn try_icon(kind: &str) -> Option<&'static str> {
@@ -359,17 +390,21 @@ impl RpAct {
             && let Some(me) = crate::places::me()
         {
             self.tried_grid = true;
-            for (row, (kind, list)) in TRY_ICONS.iter().enumerate() {
-                let style = u64::from(crate::model::joaat(mark_style(kind).0));
-                for (i, name) in list.iter().enumerate() {
-                    let at = [me[0] + 40.0 * (i as f32 + 1.0), me[1] - 40.0 * row as f32, 0.0];
-                    let [xy, z] = pack(at);
-                    let blip = unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) } as u32;
-                    if blip != 0 {
-                        unsafe { call(hook, SET_BLIP_SPRITE, &[u64::from(blip), u64::from(crate::model::joaat(name)), 0]) };
+            let style = u64::from(crate::model::joaat("blip_style_friendly"));
+            for (n, (name, hash)) in grid_icons().into_iter().enumerate() {
+                let (row, col) = (n / GRID_ROW, n % GRID_ROW);
+                let at = [me[0] + GRID_STEP * (col as f32 + 1.0), me[1] - GRID_STEP * row as f32, 0.0];
+                let [xy, z] = pack(at);
+                let blip = unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) } as u32;
+                if blip != 0 {
+                    unsafe { call(hook, SET_BLIP_SPRITE, &[u64::from(blip), u64::from(hash), 0]) };
+                    // Its number and name on hover and in the map's list.
+                    if let Ok(text) = CString::new(format!("#{} {name}", n + 1)) {
+                        unsafe { call(hook, BLIP_SET_TEXT, &[u64::from(blip), text.as_ptr() as u64]) };
+                        self.grid_names.push(text);
                     }
-                    log_line(hook, &format!("rp: icon grid row {} ({kind}) #{} {name} at {:.0} {:.0}", row + 1, i + 1, at[0], at[1]));
                 }
+                log_line(hook, &format!("rp: icon grid #{} {name} {hash:08x} row {} col {} at {:.0} {:.0} blip {blip}", n + 1, row + 1, col + 1, at[0], at[1]));
             }
         }
     }
@@ -650,6 +685,16 @@ unsafe fn heal(hook: &Hook, ped: Entity, share: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The research grid's list: names hashed, hashes taken as they are, comments and blanks left out.
+    #[test]
+    fn the_icon_grid_reads_names_and_hashes() {
+        let got = grid_parse("# hospital?\nblip_pill\n\n0x9A7FB0BF  # debug pink\n  blip_house \n");
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], ("blip_pill".to_string(), crate::model::joaat("blip_pill")));
+        assert_eq!(got[1], ("9a7fb0bf".to_string(), 0x9A7F_B0BF));
+        assert_eq!(got[2].0, "blip_house");
+    }
 
     /// The owner, 20.12: every place on the map by its own icon and its own Russian name, never the
     /// style's «Цель» or the waypoint's fallback.
