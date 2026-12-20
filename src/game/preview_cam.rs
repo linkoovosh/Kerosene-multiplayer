@@ -24,6 +24,14 @@ const DESTROY_CAM: u64 = 0x2802_AEBA_B198_1F49;
 const OFFSET_IN_WORLD: u64 = 0x4F1E_D7B7_E766_0CD7;
 /// LinkoArts: where the camera on screen is (`places_act`'s).
 const GET_FINAL_RENDERED_CAM_COORD: u64 = 0x13D4_BE90_ACAD_1FDA;
+/// LinkoArts: the way a ped faces, as the game says it (a unit vector in the world).
+const GET_ENTITY_FORWARD_VECTOR: u64 = 0xA44F_6468_DBED_263F;
+/// The RP editor's camera: this far ahead of the player and this high over its root, looking at
+/// its chest; its field of view.
+const EDITOR_AHEAD: f32 = 2.6;
+const EDITOR_UP: f32 = 0.45;
+const EDITOR_AIM_UP: f32 = 0.3;
+const EDITOR_FOV: f32 = 42.0;
 /// How often the RP editor's player is turned to the camera.
 const FACE_EVERY: Duration = Duration::from_millis(500);
 
@@ -103,10 +111,10 @@ impl PreviewCam {
             unsafe { self.drop_cam(hook) };
             return;
         }
-        // LinkoArts: in the RP editor the game's own camera stays (a script camera did not show
-        // there, 20.12): the player, held still, is turned to face it, and so seen from the front.
-        if editor {
-            unsafe { self.drop_cam(hook) };
+        // LinkoArts: the RP editor's own camera, ahead of the player by the way the game says it
+        // faces (the preview's offsets in the ped's frame showed Jason side on, 20.12). Only when
+        // no camera type renders, the player is turned to the game's camera instead.
+        if editor && self.cam.is_none() && self.left.is_empty() {
             if self.faced.is_none_or(|at| now >= at + FACE_EVERY) {
                 self.faced = Some(now);
                 unsafe { self.face_camera(hook, me) };
@@ -147,7 +155,7 @@ impl PreviewCam {
                 }
                 unsafe {
                     call(hook, SET_CAM_ACTIVE, &[handle as u64, 1]);
-                    self.place(hook, me, handle);
+                    if editor { self.place_editor(hook, me, handle) } else { self.place(hook, me, handle) };
                     call(hook, RENDER_SCRIPT_CAMS, &[1, 0, 0, 1, 0, 0]);
                 }
                 log_line(hook, &format!("preview: camera type 0x{kind:08X} (handle {handle})"));
@@ -161,7 +169,30 @@ impl PreviewCam {
                     unsafe { self.drop_cam(hook) };
                 }
             }
-            Some((handle, _)) => unsafe { self.place(hook, me, handle) },
+            Some((handle, _)) => unsafe { if editor { self.place_editor(hook, me, handle) } else { self.place(hook, me, handle) } },
+        }
+    }
+
+    /// LinkoArts: the RP editor's camera ahead of `me` (its forward vector, flat), at chest height,
+    /// looking back at it.
+    unsafe fn place_editor(&self, hook: &Hook, me: Entity, handle: i32) {
+        let f = unsafe { call(hook, GET_ENTITY_FORWARD_VECTOR, &me.cells()) };
+        if f.is_null() {
+            return;
+        }
+        let f = super::unpack(unsafe { [*f, *f.add(1)] });
+        let n = f[0].hypot(f[1]);
+        if !n.is_finite() || n < 0.1 {
+            return;
+        }
+        let at = unsafe { super::coords(hook, me) };
+        let cam = [at[0] + f[0] / n * EDITOR_AHEAD, at[1] + f[1] / n * EDITOR_AHEAD, at[2] + EDITOR_UP];
+        let aim = [at[0], at[1], at[2] + EDITOR_AIM_UP];
+        let ([cxy, cz], [axy, az]) = (super::pack(cam), super::pack(aim));
+        unsafe {
+            call(hook, SET_CAM_COORD, &[handle as u64, cxy, cz, 0]);
+            call(hook, POINT_CAM_AT_COORD, &[handle as u64, axy, az]);
+            call(hook, SET_CAM_FOV, &[handle as u64, u64::from(EDITOR_FOV.to_bits())]);
         }
     }
 
