@@ -188,7 +188,9 @@ impl PreviewCam {
         if !(dx.is_finite() && dy.is_finite()) || dx.hypot(dy) < 0.3 {
             return;
         }
-        let want = (-dx).atan2(dy);
+        // Turned by the north-counter-clockwise reading the player faced away from the camera, twice
+        // in the game (20.12, 0.49.0 and 0.49.1, heading -2.80 read back 3.48): half a turn more.
+        let want = (-dx).atan2(dy) + std::f32::consts::PI;
         unsafe { super::set_heading(hook, me, want) };
         if !self.face_said {
             self.face_said = true;
