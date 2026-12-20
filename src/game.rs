@@ -5623,6 +5623,15 @@ unsafe fn lead_tick(hook: &Hook, shared: &Shared, ped: Entity, now: Instant) {
         if let Err(why) = crate::addon::wear_item(item, on) {
             crate::rpstart::item_done(false, why);
         }
+    } else if placed
+        && !in_vehicle
+        && let Some((item, on)) = crate::uniform::step_items(crate::lead::now(), crate::addon::items_supported())
+    {
+        // A uniform without Modmee: its wardrobe pieces, one a pass (`crate::uniform`).
+        log_line(hook, &format!("uniform: the piece {item:08X} {} (Kerosene's wardrobe)", if on { "on" } else { "off" }));
+        if let Err(why) = crate::addon::wear_uniform_piece(item, on) {
+            crate::uniform::piece_done(false, why);
+        }
     }
 }
 

@@ -8,6 +8,10 @@
 //! * On: the look worn is read from Modmee (`current_text`) and kept, also in
 //!   `Multi\uniform_back.txt` (a game closed in uniform gets its look back next time), then the
 //!   uniform is put on (`wear_text`). Off, or off an RP server: the look kept is put back.
+//! * Without Modmee (its look entry not there): the uniform is put on piece by piece from
+//!   Kerosene's wardrobe (`wear_item`, addon API 1.4) when the server names the pieces:
+//!   `items: {jason: [id…], lucia: [id…]}` (the Wardrobe's catalog ids, numbers or `"0x…"`; or a
+//!   list with `lead`). Off: the pieces put on are taken off. With Modmee, its text as before.
 //! * The others see it as any look (the clothes go out with outfit sync). It is never saved on the
 //!   server: a save or a saved look put on is refused while it is on (`uniform_on`).
 //!
@@ -29,6 +33,8 @@ const BACK_FILE: &str = "uniform_back.txt";
 const BACK_WAIT: Duration = Duration::from_secs(10);
 /// Modmee's look text is at most this long.
 const TEXT_MOST: usize = 256 * 1024;
+/// At most this many wardrobe pieces a uniform.
+const PIECES_MOST: usize = 32;
 
 /// What the server wants worn.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -40,6 +46,9 @@ pub struct Uniform {
     pub title: String,
     jason: Option<String>,
     lucia: Option<String>,
+    /// LinkoArts: the same uniform as Kerosene's wardrobe pieces, for a game without Modmee.
+    items_jason: Vec<u32>,
+    items_lucia: Vec<u32>,
 }
 
 impl Uniform {
@@ -47,6 +56,13 @@ impl Uniform {
         match lead {
             Lead::Jason => self.jason.as_deref(),
             Lead::Lucia => self.lucia.as_deref(),
+        }
+    }
+
+    fn items(&self, lead: Lead) -> &[u32] {
+        match lead {
+            Lead::Jason => &self.items_jason,
+            Lead::Lucia => &self.items_lucia,
         }
     }
 }
@@ -89,6 +105,15 @@ struct State {
     /// LinkoArts: the uniform going on is put over this one of the same job (the look kept is the
     /// player's own, from before the first).
     over: Option<Uniform>,
+    /// Whether Modmee's look entry is there (`None`: not known yet); without it the wardrobe's
+    /// pieces are the uniform.
+    modmee: Option<bool>,
+    /// The wardrobe pieces this put on, on whom, for which job (and its title).
+    pieces: Vec<u32>,
+    pieces_lead: Option<Lead>,
+    pieces_job: Option<(String, String)>,
+    /// The piece asked of Kerosene and not answered yet (on or off).
+    pending: Option<(u32, bool)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -160,12 +185,33 @@ pub fn received(payload: &Value) {
     let title = payload.get("name").or_else(|| payload.get("title")).and_then(Value::as_str).unwrap_or_default();
     let job: String = payload.get("job").and_then(Value::as_str).unwrap_or_default().chars().take(40).collect();
     let look = payload.get("look").and_then(Value::as_str).map_or_else(|| job.clone(), |l| l.chars().take(80).collect());
+    // `items` the same way: a list for `lead`, or one list a lead.
+    let items = |lead: Lead| -> Vec<u32> {
+        let Some(m) = payload.get("items") else { return Vec::new() };
+        let list = match m.as_array() {
+            Some(l) if one_lead == Some(lead) => l,
+            Some(_) => return Vec::new(),
+            None => match m.get(lead_word(lead)).and_then(Value::as_array) {
+                Some(l) => l,
+                None => return Vec::new(),
+            },
+        };
+        let mut out: Vec<u32> = Vec::new();
+        for id in list.iter().filter_map(piece_id) {
+            if !out.contains(&id) && out.len() < PIECES_MOST {
+                out.push(id);
+            }
+        }
+        out
+    };
     let want = on.then(|| Uniform {
         look,
         job,
         title: title.chars().take(60).collect(),
         jason: text(Lead::Jason),
         lucia: text(Lead::Lucia),
+        items_jason: items(Lead::Jason),
+        items_lucia: items(Lead::Lucia),
     });
     state(|s| {
         if s.want.as_ref().map(|w| &w.job) != want.as_ref().map(|w| &w.job) {
@@ -173,6 +219,22 @@ pub fn received(payload: &Value) {
         }
         s.want = want;
     });
+}
+
+/// A wardrobe piece's id: a number, or a text `"0x…"` or decimal; 0 is none.
+fn piece_id(v: &Value) -> Option<u32> {
+    let n = match v {
+        Value::Number(n) => n.as_u64()?,
+        Value::String(t) => {
+            let t = t.trim();
+            match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                Some(hex) => u64::from_str_radix(hex, 16).ok()?,
+                None => t.parse().ok()?,
+            }
+        }
+        _ => return None,
+    };
+    u32::try_from(n).ok().filter(|&n| n != 0)
 }
 
 /// Off an RP server, or a new connection: nothing is wanted (what is worn comes off at the next
@@ -187,7 +249,82 @@ pub fn reset() {
 
 /// Whether a uniform is on (or going on): saves and saved looks wait.
 pub fn on() -> bool {
-    state(|s| !matches!(s.phase, Phase::Idle) || s.back.is_some())
+    state(|s| !matches!(s.phase, Phase::Idle) || s.back.is_some() || !s.pieces.is_empty() || s.pending.is_some())
+}
+
+/// The fiber's word on Modmee's look entry: there or not.
+pub fn modmee_seen(there: bool) {
+    state(|s| s.modmee = Some(there));
+}
+
+/// The pieces `lead` should wear now: the uniform's, unless it failed.
+fn pieces_wanted(s: &State, lead: Lead) -> Vec<u32> {
+    s.want.as_ref().filter(|w| s.failed.as_ref() != Some(&w.job)).map(|w| w.items(lead).to_vec()).unwrap_or_default()
+}
+
+/// The fiber, a few times a second, without Modmee and with Kerosene's `wear_item` (`supported`):
+/// the next wardrobe piece to put on (`true`) or take off, one at a time. The pieces of another
+/// lead (the player swapped) are forgotten: they are on the other character.
+pub fn step_items(lead: Option<Lead>, supported: bool) -> Option<(u32, bool)> {
+    state(|s| {
+        if s.modmee != Some(false) || !supported || s.pending.is_some() {
+            return None;
+        }
+        let lead = lead?;
+        if s.pieces_lead.is_some_and(|l| l != lead) {
+            s.pieces.clear();
+            s.pieces_lead = None;
+            s.pieces_job = None;
+        }
+        let target = pieces_wanted(s, lead);
+        let next = match s.pieces.iter().find(|p| !target.contains(p)) {
+            Some(&off) => (off, false),
+            None => {
+                let &on = target.iter().find(|p| !s.pieces.contains(p))?;
+                if let Some(w) = &s.want {
+                    s.pieces_job = Some((w.job.clone(), w.title.clone()));
+                }
+                s.pieces_lead = Some(lead);
+                (on, true)
+            }
+        };
+        s.pending = Some(next);
+        Some(next)
+    })
+}
+
+/// Kerosene's answer to [`step_items`]' piece: put on or taken off, or not (`why`).
+pub fn piece_done(ok: bool, why: &str) {
+    state(|s| {
+        let Some((item, on)) = s.pending.take() else { return };
+        let job = s.pieces_job.as_ref().map(|(j, t)| if t.is_empty() { j.clone() } else { t.clone() }).unwrap_or_default();
+        if on {
+            if !ok {
+                // Not tried again until the server says another job; what went on comes off.
+                s.note = Some(format!("uniform: Kerosene did not put the piece {item:08X} of {job} on ({why}): the uniform is not worn"));
+                s.failed = s.want.as_ref().map(|w| w.job.clone());
+                return;
+            }
+            s.pieces.push(item);
+            let lead = s.pieces_lead;
+            if lead.is_some_and(|l| pieces_wanted(s, l).iter().all(|p| s.pieces.contains(p))) {
+                s.note = Some(format!("uniform: {job} on ({} pieces of Kerosene's wardrobe)", s.pieces.len()));
+            }
+        } else {
+            // Off either way: a piece Kerosene will not take off is not asked for again.
+            s.pieces.retain(|&p| p != item);
+            if !ok {
+                s.note = Some(format!("uniform: Kerosene did not take the piece {item:08X} off ({why})"));
+            }
+            if s.pieces.is_empty() {
+                if ok {
+                    s.note = Some("uniform: off, the wardrobe pieces taken off".into());
+                }
+                s.pieces_lead = None;
+                s.pieces_job = None;
+            }
+        }
+    })
 }
 
 /// The fiber, a few times a second, with Modmee's entry there (`api`) and nothing of its asked
@@ -323,12 +460,12 @@ pub fn take_note() -> Option<String> {
 pub fn status_keys() -> Vec<(&'static str, String)> {
     state(|s| {
         let worn = match &s.phase {
-            Phase::Worn(w, _) => Some(w.clone()),
-            _ => None,
+            Phase::Worn(w, _) => Some((w.job.clone(), w.title.clone())),
+            _ => s.pieces_job.clone().filter(|_| !s.pieces.is_empty()),
         };
         vec![
-            ("uniform", worn.as_ref().map(|w| w.job.clone()).unwrap_or_default()),
-            ("uniform_title", worn.map(|w| w.title).unwrap_or_default()),
+            ("uniform", worn.as_ref().map(|w| w.0.clone()).unwrap_or_default()),
+            ("uniform_title", worn.map(|w| w.1).unwrap_or_default()),
         ]
     })
 }
@@ -494,4 +631,61 @@ mod tests {
         assert_eq!(step(Some(Lead::Lucia), true, true, true, at(10)), None, "not asked again for the same job");
         assert!(!on());
     }
+
+    #[test]
+    fn without_modmee_the_uniform_is_the_wardrobes_pieces_put_on_and_taken_off() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        let l = Some(Lead::Lucia);
+        received(&json!({ "on": true, "job": "courier", "name": "Форма курьера",
+            "modmee": { "lucia": "text" }, "items": { "lucia": ["0x1A2B3C4D", 7, "0x1A2B3C4D", "junk", 0], "jason": [9] } }));
+        assert_eq!(step_items(l, true), None, "Modmee not known yet");
+        modmee_seen(true);
+        assert_eq!(step_items(l, true), None, "Modmee there: its text");
+        modmee_seen(false);
+        assert_eq!(step_items(l, false), None, "an old Kerosene: nothing");
+        assert_eq!(step_items(l, true), Some((0x1A2B_3C4D, true)));
+        assert_eq!(step_items(l, true), None, "one at a time");
+        piece_done(true, "");
+        assert_eq!(step_items(l, true), Some((7, true)));
+        piece_done(true, "");
+        assert_eq!(take_note().as_deref(), Some("uniform: Форма курьера on (2 pieces of Kerosene's wardrobe)"));
+        assert!(on());
+        assert_eq!(status_keys()[0].1, "courier");
+        assert_eq!(step_items(l, true), None, "all on");
+        assert_eq!(step(l, false, true, true, at(0)), None, "Modmee's way asks nothing");
+        received(&json!({ "on": false, "job": "courier" }));
+        assert_eq!(step_items(l, true), Some((0x1A2B_3C4D, false)));
+        piece_done(true, "");
+        assert_eq!(step_items(l, true), Some((7, false)));
+        piece_done(true, "");
+        assert_eq!(take_note().as_deref(), Some("uniform: off, the wardrobe pieces taken off"));
+        assert!(!on());
+        assert_eq!(status_keys()[0].1, "");
+    }
+
+    #[test]
+    fn a_piece_refused_ends_the_wardrobe_uniform_and_takes_off_what_went_on() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        let j = Some(Lead::Jason);
+        modmee_seen(false);
+        received(&json!({ "on": true, "job": "taxi", "lead": "jason", "items": [1, 2] }));
+        assert_eq!(step_items(j, true), Some((1, true)));
+        piece_done(true, "");
+        assert_eq!(step_items(j, true), Some((2, true)));
+        piece_done(false, "busy");
+        assert!(take_note().unwrap().contains("did not put the piece 00000002"));
+        assert_eq!(step_items(j, true), Some((1, false)), "what went on comes off");
+        piece_done(true, "");
+        assert_eq!(step_items(j, true), None, "not tried again for this job");
+        // Another lead's list is not this one's; a swap forgets the other's pieces.
+        received(&json!({ "on": true, "job": "bus", "items": { "lucia": [5] } }));
+        assert_eq!(step_items(j, true), None);
+        assert_eq!(step_items(Some(Lead::Lucia), true), Some((5, true)));
+        piece_done(true, "");
+        assert_eq!(step_items(j, true), None, "Lucia's piece is on Lucia");
+        assert!(!on());
+    }
+
 }

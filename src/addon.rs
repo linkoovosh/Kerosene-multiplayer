@@ -225,19 +225,37 @@ pub fn items_supported() -> bool {
     api().is_some_and(|api| api.abi_minor >= 4 && api.size as usize >= field_end(offset_of!(ApiV1, wear_item)))
 }
 
-unsafe extern "C" fn on_item(_user: *mut c_void, ok: i32, why: *const c_char) {
+unsafe extern "C" fn on_item(user: *mut c_void, ok: i32, why: *const c_char) {
     let why = if why.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(why) }.to_string_lossy().into_owned() };
-    crate::rpstart::item_done(ok != 0, &why);
+    // `user`: null for the RP editor's pieces, [`FOR_UNIFORM`] for a uniform's.
+    if user as usize == FOR_UNIFORM {
+        crate::uniform::piece_done(ok != 0, &why);
+    } else {
+        crate::rpstart::item_done(ok != 0, &why);
+    }
 }
+
+/// `wear_item`'s `user` for a uniform's piece (`crate::uniform`), whose answer goes there.
+const FOR_UNIFORM: usize = 1;
 
 /// LinkoArts: asks Kerosene to put the wardrobe piece `item` on the player (`on`) or take it off;
 /// the answer comes to `crate::rpstart::item_done`.
 pub fn wear_item(item: u32, on: bool) -> Result<(), &'static str> {
+    wear_piece(item, on, 0)
+}
+
+/// LinkoArts: a uniform's wardrobe piece on or off (`crate::uniform`); the answer goes to
+/// `crate::uniform::piece_done`.
+pub fn wear_uniform_piece(item: u32, on: bool) -> Result<(), &'static str> {
+    wear_piece(item, on, FOR_UNIFORM)
+}
+
+fn wear_piece(item: u32, on: bool, user: usize) -> Result<(), &'static str> {
     let Some(api) = api() else { return Err("Kerosene не загружен") };
     if !items_supported() {
         return Err("нужен новый Kerosene");
     }
-    match unsafe { (api.wear_item)(ctx(api), item, i32::from(on), on_item, core::ptr::null_mut()) } {
+    match unsafe { (api.wear_item)(ctx(api), item, i32::from(on), on_item, user as *mut c_void) } {
         OK => Ok(()),
         4 => Err("Kerosene занят"),
         _ => Err("Kerosene отказал"),

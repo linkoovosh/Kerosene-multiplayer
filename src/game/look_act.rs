@@ -44,6 +44,7 @@ impl LookAct {
         if self.seen != Some(api.is_some()) {
             self.seen = Some(api.is_some());
             lookbook::api_seen(api.is_some());
+            uniform::modmee_seen(api.is_some());
             log_line(hook, if api.is_some() { "looks: Modmee's look entry is there" } else { "looks: no Modmee look entry (looks are put on the mod's way)" });
         }
         if let Some(note) = uniform::take_note() {
