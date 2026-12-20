@@ -228,6 +228,7 @@ impl RpAct {
         if now < since + MARKS_AFTER {
             return;
         }
+        unsafe { self.try_grid(hook) };
         // LinkoArts: and this officer's department's polygons, dotted along their edges (`crate::depts`).
         let areas: Vec<_> = crate::rppanel::marks().into_iter().filter(|m| m.radius.is_some()).chain(crate::depts::zone_marks()).collect();
         if areas.len() != self.areas.len() || areas.iter().zip(&self.areas).any(|(w, (m, _))| w != m) {
@@ -270,8 +271,12 @@ impl RpAct {
         }
         self.next_blips_check = Some(now + BLIPS_CHECK);
         log_line(hook, &format!("rp: marked on the map: {shown} of {} places", self.marks.len()));
-        // Research only: every try icon once, a row a kind (hospital, hotel, police), 40 m apart
-        // east of the player, in the list's order: one look at the map says which draw.
+    }
+
+    /// Research only (`try_on`): every try icon once, a row a kind (hospital, hotel, police), 40 m
+    /// apart east of the player, in the list's order: one look at the map says which draw. Laid
+    /// again 300 m away (the arrival moves the player). Called before the marks' early return.
+    unsafe fn try_grid(&mut self, hook: &Hook) {
         if try_on()
             && let Some(me) = crate::places::me()
             && (!self.tried_grid || (me[0] - self.grid_at[0]).hypot(me[1] - self.grid_at[1]) > 300.0)
