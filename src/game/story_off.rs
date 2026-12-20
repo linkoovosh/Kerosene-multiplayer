@@ -105,12 +105,12 @@ impl StoryOff {
                 continue;
             }
             // The game puts it back whenever it is deleted (19.12), so it is kept out of sight where it stands, for this
-            // player only: unseen, nothing bumps into it, frozen, locked. Done again every pass: the game may bring a new one.
+            // player only: unseen and locked. Not frozen and its collision left on: with those the game's autosave failed
+            // («Автосохранение не удалось», 20.12, the 0.49.1 candidate; the same run with the vehicle untouched saved).
+            // Done again every pass: the game may bring a new one.
             let [a, b] = car.cells();
             unsafe {
                 call(hook, id::SET_ENTITY_VISIBLE, &[a, b, 0]);
-                call(hook, id::SET_ENTITY_COLLISION, &[a, b, 0, 0, 0]);
-                call(hook, id::FREEZE_ENTITY_POSITION, &[a, b, 1]);
                 call(hook, SET_VEHICLE_DOORS_LOCKED, &[a, b, 2]);
             }
             if !self.hidden.contains(&car) {

@@ -22,6 +22,8 @@ const STILL_CONTROLS: [&str; 9] = [
 /// The load scene waited for at most this long (the F10 session, 19.12: asked at the way in it never said it was
 /// loaded, and the veil stood its whole 30 s; after a move it took 6-8 s).
 const SCENE_MOST: Duration = Duration::from_secs(6);
+/// A second way in this soon after the first is the same one.
+const AGAIN_AFTER: Duration = Duration::from_secs(60);
 /// Frozen at most this long, floor or not.
 const FREEZE_MOST: Duration = Duration::from_secs(8);
 
@@ -33,6 +35,8 @@ pub(super) struct VeilAct {
     was_in_world: bool,
     frozen: bool,
     controls: Vec<u64>,
+    /// When the last way in was veiled: the game says «in the world» more than once in its first seconds.
+    entered_at: Option<Instant>,
     scene_at: Option<Instant>,
     said_late: bool,
 }
@@ -44,8 +48,11 @@ impl VeilAct {
             self.was_in_world = in_world;
             return;
         }
-        // Into the world: veiled (the game's own way in, before the server says anything).
-        if in_world && !self.was_in_world {
+        // Into the world: veiled (the game's own way in, before the server says anything). Once per way in: the game
+        // goes out of the world and back in its first seconds (20.12: the veil came on twice, 10 s apart), so not
+        // again within [`AGAIN_AFTER`].
+        if in_world && !self.was_in_world && self.entered_at.is_none_or(|t| now.duration_since(t) >= AGAIN_AFTER) {
+            self.entered_at = Some(now);
             crate::veil::ask("into the world");
         }
         self.was_in_world = in_world;
