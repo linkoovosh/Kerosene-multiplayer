@@ -690,7 +690,9 @@ fn step(s: &mut State, step: &str, value: &str) -> Result<Order, String> {
         "clothes" if base_looks(s).is_some() => {
             // One of the base's own looks (`look:2`, `|try=1`: only tried on).
             let trying = value.split('|').any(|p| p.replace(' ', "") == "try=1");
-            let n = value.split('|').next().unwrap_or_default().trim().strip_prefix("look:").and_then(|n| n.trim().parse::<u32>().ok());
+            // `look:2`; the build's 0.49.9 window sent its slot before the id (`look:look:2`): both.
+            let first = value.split('|').next().unwrap_or_default().trim();
+            let n = first.strip_prefix("look:").map(|r| r.strip_prefix("look:").unwrap_or(r)).and_then(|n| n.trim().parse::<u32>().ok());
             let most = base_looks(s).unwrap_or(1);
             let Some(n) = n.filter(|n| (1..=most).contains(n)) else {
                 return refuse(s, "bad_clothes", "Одежда — один из образов этой основы.");
@@ -963,7 +965,8 @@ mod tests {
         // Tried on: look 2 (Kerosene's index 1), the step stays.
         assert_eq!(run("rp_char_step", &[("step", "clothes"), ("value", "look:2|try=1")]), Ok(Order::Local));
         assert_eq!((key("char_step", now), take_model()), ("clothes".into(), Some((0xAA, 1))));
-        assert_eq!(run("rp_char_step", &[("step", "clothes"), ("value", "look:2")]), Ok(Order::Local));
+        // The build's 0.49.9 window sent the slot before the look's id (21.12): taken as `look:2`.
+        assert_eq!(run("rp_char_step", &[("step", "clothes"), ("value", "look:look:2")]), Ok(Order::Local));
         assert_eq!(key("char_step", now), "save");
         let made = run("rp_char_save", &[("first_name", "Анна"), ("last_name", "Ли"), ("born", "1999-03-08"), ("slot", "1")]);
         let Ok(Order::Send(_, p)) = made else { panic!("{made:?}") };
