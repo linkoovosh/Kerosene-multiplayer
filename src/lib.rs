@@ -66,6 +66,7 @@ pub mod progress;
 pub mod sync;
 pub mod unload;
 pub mod uniform;
+pub mod savewatch;
 pub mod nitro;
 pub mod police;
 pub mod crime;

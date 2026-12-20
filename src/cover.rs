@@ -9,9 +9,14 @@
 //! The server's greeting is a window of larp's too, opened from this mod's `welcome=1` and
 //! answered only by its «Далее» (`welcome_done`): while it waits the mod draws none of its own
 //! either, whatever the block says yet (the candidate's run of 19.12: the key's plate and the
-//! status strip over the greeting in its first seconds).
+//! status strip over the greeting in its first seconds) — on the loading screen, and in the world
+//! for [`GREETING_HIDES`] at most: a greeting larp shows sets the block's window bit itself, and one
+//! it does not show (0.49.7, 21.12: none on screen, `welcome=1`) no longer hides the places' signs
+//! and keys for good.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// One of larp's windows is open.
 pub const WINDOW: u32 = 1;
@@ -21,12 +26,26 @@ pub const MAP: u32 = 2;
 /// The block's view (`0` until opened; `1`: it could not be).
 static VIEW: AtomicUsize = AtomicUsize::new(0);
 
-/// The server's greeting waits for its «Далее» (the fiber sets it from the account).
-static GREETING: AtomicBool = AtomicBool::new(false);
+/// In the world, an unanswered greeting hides the mod's drawings this long at most (larp's window,
+/// once open, says so in the block).
+pub const GREETING_HIDES: Duration = Duration::from_secs(15);
 
-/// The fiber: whether the server's greeting waits for its answer.
-pub fn set_greeting(waiting: bool) {
-    GREETING.store(waiting, Ordering::Relaxed);
+/// The server's greeting: whether it waits for its «Далее», and since when the player is in the
+/// world while it does (the fiber sets it from the account).
+static GREETING: Mutex<(bool, Option<Instant>)> = Mutex::new((false, None));
+
+/// The fiber: whether the server's greeting waits for its answer, and whether the player is in the
+/// world.
+pub fn set_greeting(waiting: bool, in_world: bool, now: Instant) {
+    let mut g = GREETING.lock().unwrap_or_else(|e| e.into_inner());
+    let since = if waiting && in_world { Some(g.1.unwrap_or(now)) } else { None };
+    *g = (waiting, since);
+}
+
+/// Whether the greeting hides the mod's drawings at `now`: waiting, on the loading screen or in the
+/// world's first [`GREETING_HIDES`].
+fn greeting_hides(waiting: bool, in_world_since: Option<Instant>, now: Instant) -> bool {
+    waiting && in_world_since.is_none_or(|t| now < t + GREETING_HIDES)
 }
 
 /// The block's name: the process's own (larp makes the same).
@@ -82,7 +101,8 @@ pub fn bits() -> u32 {
 
 /// Whether larp's window or the game's map covers the game now: the mod draws none of its own.
 pub fn covered() -> bool {
-    hides(bits(), GREETING.load(Ordering::Relaxed))
+    let (waiting, since) = *GREETING.lock().unwrap_or_else(|e| e.into_inner());
+    hides(bits(), greeting_hides(waiting, since, Instant::now()))
 }
 
 /// Whether what larp wrote (`bits`) or the greeting waiting hides the mod's own drawings.
@@ -110,6 +130,25 @@ mod tests {
         assert!(hides(MAP, false));
         // Answered and nothing of larp's open: drawn again.
         assert!(!hides(0, false));
+    }
+
+    #[test]
+    fn a_greeting_nobody_shows_stops_hiding_the_signs_after_a_while() {
+        let t = Instant::now();
+        // On the loading screen: hidden.
+        assert!(greeting_hides(true, None, t));
+        // In the world: its first seconds, then no more (larp's own window sets the block's bit).
+        assert!(greeting_hides(true, Some(t), t + Duration::from_secs(10)));
+        assert!(!greeting_hides(true, Some(t), t + GREETING_HIDES));
+        assert!(!greeting_hides(false, None, t));
+        // The clock starts once in the world, and again when the greeting comes back.
+        set_greeting(true, false, t);
+        assert_eq!(GREETING.lock().unwrap().1, None);
+        set_greeting(true, true, t);
+        set_greeting(true, true, t + Duration::from_secs(5));
+        assert_eq!(GREETING.lock().unwrap().1, Some(t));
+        set_greeting(false, true, t);
+        assert_eq!(*GREETING.lock().unwrap(), (false, None));
     }
 
     #[cfg(windows)]
