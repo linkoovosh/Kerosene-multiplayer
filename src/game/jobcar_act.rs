@@ -2,9 +2,11 @@
 //! vehicle put where the server says and taken away again, and a vehicle repaired for the
 //! mechanic's call.
 //!
-//! * `job_vehicle`: the model streamed in, the vehicle made at the server's `pos` on the ground
-//!   (found as a place's is, near the player's level; a boat on the water near it), a few metres
-//!   aside when the player stands there, facing the way the player does, unlocked as a bought car
+//! * `job_vehicle`: the model streamed in, the vehicle made on the road node nearest the server's
+//!   `pos` (`GET_CLOSEST_VEHICLE_NODE_WITH_HEADING`), facing the way the road runs, when one is
+//!   within [`ROAD_NEAR`]; else at `pos` on the ground (found as a place's is, near the player's
+//!   level; a boat on the water near it), a few metres aside when the player stands there, facing
+//!   the way the player does, unlocked as a bought car
 //!   is (`perks_act::unlock`). A `trailer` that is a vehicle model of this game is made behind it
 //!   and hitched (`ATTACH_VEHICLE_TO_TRAILER`, natives.h «inferred-high», not watched in game;
 //!   unhitched, the driver backs onto it). The plate is not set: natives.h has no
@@ -37,6 +39,9 @@ mod nid {
     pub const SET_VEHICLE_PETROL_TANK_HEALTH: u64 = 0x1C41_36B3_954D_6E71;
     /// corroborated
     pub const SET_VEHICLE_DIRT_LEVEL: u64 = 0x116E_A2F5_8A73_CB9F;
+    /// natives.h (pos, out pos, out heading, node type, ...); the RP places' audit reads roads with
+    /// it (`audit_act`).
+    pub const GET_CLOSEST_VEHICLE_NODE_WITH_HEADING: u64 = 0x34DB_CCAB_DC30_02B3;
 }
 
 /// A work vehicle not made in this long (the model, the ground) is given up.
@@ -52,6 +57,14 @@ const CROWD: f32 = 4.0;
 const ASIDE: f32 = 6.0;
 /// A trailer is made this far behind the vehicle.
 const TRAILER_BEHIND: f32 = 10.0;
+/// A road node this near the server's place: a car is made on it, facing along the road (not on
+/// the pavement's bollards at a depot's door).
+const ROAD_NEAR: f32 = 40.0;
+
+/// The road node a car is made on: the node near enough to the server's place, else none.
+fn on_road(place: [f32; 2], node: Option<([f32; 3], f32)>) -> Option<([f32; 3], f32)> {
+    node.filter(|(p, h)| flat2(place, *p) <= ROAD_NEAR && h.is_finite())
+}
 
 #[derive(Default)]
 pub(super) struct JobCarAct {
@@ -71,6 +84,25 @@ struct Make {
     asked: Option<Instant>,
     since: Instant,
     tries: u8,
+}
+
+/// The road node nearest `at` and the way the road runs there (degrees), if the game finds one.
+unsafe fn road_node(hook: &Hook, at: [f32; 3]) -> Option<([f32; 3], f32)> {
+    #[repr(C, align(16))]
+    struct Out([f32; 8]);
+    let mut pos = Out([f32::NAN; 8]);
+    let mut hdg = Out([f32::NAN; 8]);
+    let [xy, z] = pack(at);
+    let ok = unsafe {
+        cell(
+            hook,
+            nid::GET_CLOSEST_VEHICLE_NODE_WITH_HEADING,
+            &[xy, z, &mut pos as *mut Out as u64, &mut hdg as *mut Out as u64, 1, u64::from(3.0f32.to_bits()), 0],
+        )
+    } & 0xFF
+        != 0;
+    let p = [pos.0[0], pos.0[1], pos.0[2]];
+    (ok && p.iter().all(|v| v.is_finite()) && (p[0] != 0.0 || p[1] != 0.0)).then_some((p, hdg.0[0]))
 }
 
 /// Whether `key` is a vehicle model of this game.
@@ -195,8 +227,8 @@ impl JobCarAct {
             log_line(hook, "jobs: the trailer did not stream in: none");
             m.trailer = None;
         }
-        let Some(spot) = (unsafe { spot_for(hook, ped, &m.car, m.kind, me) }) else { return false };
-        let heading = unsafe { heading(hook, ped) };
+        let Some((spot, road)) = (unsafe { spot_for(hook, ped, &m.car, m.kind, me) }) else { return false };
+        let heading = road.unwrap_or_else(|| unsafe { heading(hook, ped) });
         let car = match spawner.vehicle(hook, m.key, spot, heading) {
             Ok(car) => car,
             Err(why) => {
@@ -215,12 +247,13 @@ impl JobCarAct {
         log_line(
             hook,
             &format!(
-                "jobs: the work vehicle {} ({}) made at ({:.1}, {:.1}, {:.1}){}; its plate {} not set (no native for it)",
+                "jobs: the work vehicle {} ({}) made at ({:.1}, {:.1}, {:.1}){}{}; its plate {} not set (no native for it)",
                 m.car.model,
                 m.car.job,
                 spot[0],
                 spot[1],
                 spot[2],
+                if road.is_some() { " on the road" } else { "" },
                 if m.car.again { ", again" } else { "" },
                 m.car.plate
             ),
@@ -269,8 +302,9 @@ impl JobCarAct {
 
 /// Where the work vehicle is made: at the server's place on the ground (near the player, the
 /// ground at their level), a few metres aside when the player stands there; a boat on the water
-/// near it. `None` while no ground is found there yet.
-unsafe fn spot_for(hook: &Hook, ped: Entity, car: &Car, kind: Kind, me: [f32; 3]) -> Option<[f32; 3]> {
+/// near it; a car on the road node nearest the place (with the road's heading) when one is within
+/// [`ROAD_NEAR`]. `None` while no ground is found there yet.
+unsafe fn spot_for(hook: &Hook, ped: Entity, car: &Car, kind: Kind, me: [f32; 3]) -> Option<([f32; 3], Option<f32>)> {
     let near = flat2(car.at, me) <= GROUND_NEAR;
     let ground_at = |x: f32, y: f32| -> Option<f32> {
         let mut from = Vec::with_capacity(2);
@@ -291,6 +325,13 @@ unsafe fn spot_for(hook: &Hook, ped: Entity, car: &Car, kind: Kind, me: [f32; 3]
         Kind::Car | Kind::Boat => 0.6,
         Kind::Heli | Kind::Plane => 1.0,
     };
+    // A car: on the road by the depot, along it.
+    if kind == Kind::Car
+        && let Some((p, h)) = on_road(car.at, unsafe { road_node(hook, [car.at[0], car.at[1], ground]) })
+    {
+        let g = unsafe { ground_from(hook, [p[0], p[1], 0.0], p[2] + 2.0) }.unwrap_or(p[2]);
+        return Some(([p[0], p[1], g + lift], Some(h)));
+    }
     let f = unsafe { forward(hook, ped) };
     let (fx, fy) = {
         let n = (f[0] * f[0] + f[1] * f[1]).sqrt();
@@ -304,7 +345,7 @@ unsafe fn spot_for(hook: &Hook, ped: Entity, car: &Car, kind: Kind, me: [f32; 3]
                 let (x, y) = (car.at[0] + dx * reach, car.at[1] + dy * reach);
                 let g = unsafe { ground_from(hook, [x, y, 0.0], SKY) }.unwrap_or(ground);
                 if let Some(w) = unsafe { perks_act::water_at(hook, x, y, g) } {
-                    return Some([x, y, w + lift]);
+                    return Some(([x, y, w + lift], None));
                 }
                 if reach == 0.0 {
                     break;
@@ -321,11 +362,11 @@ unsafe fn spot_for(hook: &Hook, ped: Entity, car: &Car, kind: Kind, me: [f32; 3]
                 && (g - ground).abs() < 2.0
                 && unsafe { probe(hook, eye, [x, y, g + 1.0], ped) }.is_none()
             {
-                return Some([x, y, g + lift]);
+                return Some(([x, y, g + lift], None));
             }
         }
     }
-    Some([car.at[0], car.at[1], ground + lift])
+    Some(([car.at[0], car.at[1], ground + lift], None))
 }
 
 /// A trailer of `key` made behind `car` and hitched to it; `None` when it was not made.
@@ -346,5 +387,23 @@ unsafe fn hitch(hook: &Hook, spawner: &mut create::Spawner, car: Entity, key: u6
             log_line(hook, &format!("jobs: the trailer was not made: {why}"));
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_car_goes_on_the_road_node_near_the_depot_along_the_road() {
+        let depot = [-566.4, -183.0];
+        let node = ([-560.0, -190.0, 3.0], 87.5);
+        assert_eq!(on_road(depot, Some(node)), Some(node));
+        // Too far from the depot: the place itself, the player's heading.
+        assert_eq!(on_road(depot, Some(([-566.4, -230.0, 3.0], 87.5))), None);
+        assert_eq!(on_road(depot, None), None);
+        assert_eq!(on_road(depot, Some(([-560.0, -190.0, 3.0], f32::NAN))), None);
+        // At the edge: still the road.
+        assert!(on_road([0.0, 0.0], Some(([ROAD_NEAR, 0.0, 0.0], 0.0))).is_some());
     }
 }
