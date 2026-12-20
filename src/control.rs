@@ -57,6 +57,9 @@ pub enum Order {
     AdminDo { cmd: String, uid: String, arg: String, text: String },
     /// LinkoArts: the character editor opens: a preview of the new look starts (`crate::preview`).
     EditorOpen,
+    /// LinkoArts, research only (`LINKOARTS_TEST_ORDERS=1`): the place the player stands in used
+    /// once, as its key held would be (a test run without the keyboard).
+    PlaceUse,
     /// LinkoArts: «Отмена»: the saved look goes back on.
     EditorCancel,
     /// LinkoArts: «Готово»: the preview ends, keeping the look where nothing is to be paid.
@@ -233,6 +236,8 @@ pub fn parse(text: &str) -> Option<Request> {
             }
         }
         "editor_open" => Ok(Order::EditorOpen),
+        "place_use" if crate::places::test_orders() => Ok(Order::PlaceUse),
+        "place_use" => Err("test orders are off".to_string()),
         "editor_cancel" => Ok(Order::EditorCancel),
         "editor_close" => Ok(Order::EditorClose),
         "login" => Ok(Order::Login),
@@ -442,6 +447,7 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
             }
             shared.ask_account(AccountAsk::Report { player, text });
         }
+        Order::PlaceUse => crate::places::press(),
         Order::EditorOpen => {
             // The look to go back to when nothing is saved on the server yet: the one on now.
             let current = crate::account::character(
@@ -742,6 +748,10 @@ mod tests {
         );
         assert_eq!(order("id=1\ncommand=admin_do\ncmd=ban\nuid=u1\n"), Err("bad_arg".into()));
         assert_eq!(order("id=1\ncommand=editor_open\n"), Ok(Order::EditorOpen));
+        // Research only: off unless LINKOARTS_TEST_ORDERS=1 is in the game's environment.
+        if !crate::places::test_orders() {
+            assert_eq!(order("id=1\ncommand=place_use\n"), Err("test orders are off".to_string()));
+        }
         assert_eq!(order("id=1\ncommand=report\nplayer=Ann\ntext=cheats\n"), Ok(Order::Report { player: "Ann".into(), text: "cheats".into() }));
         assert_eq!(order("id=1\ncommand=report\n"), Err("bad player".into()));
         assert_eq!(order("id=1\ncommand=editor_cancel\n"), Ok(Order::EditorCancel));

@@ -35,6 +35,9 @@ const BACK_WAIT: Duration = Duration::from_secs(10);
 const TEXT_MOST: usize = 256 * 1024;
 /// At most this many wardrobe pieces a uniform.
 const PIECES_MOST: usize = 32;
+/// A wardrobe piece Kerosene did not put on is asked for this many times in all (the game may take
+/// longer to load a garment the first time than Kerosene waits), then left out of the uniform.
+const PIECE_TRIES: u8 = 3;
 
 /// What the server wants worn.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -114,6 +117,10 @@ struct State {
     pieces_job: Option<(String, String)>,
     /// The piece asked of Kerosene and not answered yet (on or off).
     pending: Option<(u32, bool)>,
+    /// The pieces Kerosene did not put on, and how many times; those left out after
+    /// [`PIECE_TRIES`]. Both for this job's uniform.
+    tries: Vec<(u32, u8)>,
+    skipped: Vec<u32>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -216,6 +223,8 @@ pub fn received(payload: &Value) {
     state(|s| {
         if s.want.as_ref().map(|w| &w.job) != want.as_ref().map(|w| &w.job) {
             s.failed = None;
+            s.tries.clear();
+            s.skipped.clear();
         }
         s.want = want;
     });
@@ -257,9 +266,13 @@ pub fn modmee_seen(there: bool) {
     state(|s| s.modmee = Some(there));
 }
 
-/// The pieces `lead` should wear now: the uniform's, unless it failed.
+/// The pieces `lead` should wear now: the uniform's, unless it failed, without those left out.
 fn pieces_wanted(s: &State, lead: Lead) -> Vec<u32> {
-    s.want.as_ref().filter(|w| s.failed.as_ref() != Some(&w.job)).map(|w| w.items(lead).to_vec()).unwrap_or_default()
+    s.want
+        .as_ref()
+        .filter(|w| s.failed.as_ref() != Some(&w.job))
+        .map(|w| w.items(lead).iter().copied().filter(|p| !s.skipped.contains(p)).collect())
+        .unwrap_or_default()
 }
 
 /// The fiber, a few times a second, without Modmee and with Kerosene's `wear_item` (`supported`):
@@ -300,15 +313,36 @@ pub fn piece_done(ok: bool, why: &str) {
         let job = s.pieces_job.as_ref().map(|(j, t)| if t.is_empty() { j.clone() } else { t.clone() }).unwrap_or_default();
         if on {
             if !ok {
-                // Not tried again until the server says another job; what went on comes off.
-                s.note = Some(format!("uniform: Kerosene did not put the piece {item:08X} of {job} on ({why}): the uniform is not worn"));
-                s.failed = s.want.as_ref().map(|w| w.job.clone());
-                return;
+                // Asked again (the game may still be loading it), then left out: the rest is worn.
+                let n = match s.tries.iter_mut().find(|(p, _)| *p == item) {
+                    Some((_, n)) => {
+                        *n += 1;
+                        *n
+                    }
+                    None => {
+                        s.tries.push((item, 1));
+                        1
+                    }
+                };
+                if n < PIECE_TRIES {
+                    s.note = Some(format!("uniform: Kerosene did not put the piece {item:08X} of {job} on ({why}): asked again ({n} of {PIECE_TRIES})"));
+                    return;
+                }
+                s.skipped.push(item);
+                s.note = Some(format!("uniform: the piece {item:08X} of {job} left out after {PIECE_TRIES} tries ({why})"));
+                // None of it would go on: the uniform is not worn (not tried again for this job).
+                if s.want.as_ref().is_some_and(|w| s.pieces_lead.is_some_and(|l| w.items(l).iter().all(|p| s.skipped.contains(p)))) {
+                    s.failed = s.want.as_ref().map(|w| w.job.clone());
+                    s.note = Some(format!("uniform: no piece of {job} went on: the uniform is not worn"));
+                    return;
+                }
+            } else {
+                s.pieces.push(item);
             }
-            s.pieces.push(item);
             let lead = s.pieces_lead;
-            if lead.is_some_and(|l| pieces_wanted(s, l).iter().all(|p| s.pieces.contains(p))) {
-                s.note = Some(format!("uniform: {job} on ({} pieces of Kerosene's wardrobe)", s.pieces.len()));
+            if !s.pieces.is_empty() && lead.is_some_and(|l| pieces_wanted(s, l).iter().all(|p| s.pieces.contains(p))) {
+                let left = if s.skipped.is_empty() { String::new() } else { format!(", {} left out", s.skipped.len()) };
+                s.note = Some(format!("uniform: {job} on ({} pieces of Kerosene's wardrobe{left})", s.pieces.len()));
             }
         } else {
             // Off either way: a piece Kerosene will not take off is not asked for again.
@@ -665,19 +699,37 @@ mod tests {
     }
 
     #[test]
-    fn a_piece_refused_ends_the_wardrobe_uniform_and_takes_off_what_went_on() {
+    fn a_piece_refused_is_asked_again_then_left_out_and_the_rest_stays_on() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear();
         let j = Some(Lead::Jason);
         modmee_seen(false);
         received(&json!({ "on": true, "job": "taxi", "lead": "jason", "items": [1, 2] }));
         assert_eq!(step_items(j, true), Some((1, true)));
+        // The game slow to load the first piece (Kerosene's 6 s): asked again.
+        piece_done(false, "the game did not put it on");
+        assert!(take_note().unwrap().contains("asked again (1 of 3)"));
+        assert_eq!(step_items(j, true), Some((1, true)));
         piece_done(true, "");
+        for n in 1..PIECE_TRIES {
+            assert_eq!(step_items(j, true), Some((2, true)));
+            piece_done(false, "busy");
+            assert!(take_note().unwrap().contains(&format!("asked again ({n} of 3)")));
+        }
         assert_eq!(step_items(j, true), Some((2, true)));
         piece_done(false, "busy");
-        assert!(take_note().unwrap().contains("did not put the piece 00000002"));
-        assert_eq!(step_items(j, true), Some((1, false)), "what went on comes off");
+        assert_eq!(take_note().as_deref(), Some("uniform: taxi on (1 pieces of Kerosene's wardrobe, 1 left out)"));
+        assert!(on(), "the first piece stays on");
+        assert_eq!(step_items(j, true), None, "the piece left out is not asked for again");
+        // Every piece refused: no uniform, what went on comes off.
+        received(&json!({ "on": true, "job": "garbage", "lead": "jason", "items": [3] }));
+        assert_eq!(step_items(j, true), Some((1, false)));
         piece_done(true, "");
+        for _ in 0..PIECE_TRIES {
+            assert_eq!(step_items(j, true), Some((3, true)));
+            piece_done(false, "busy");
+        }
+        assert!(take_note().unwrap().contains("no piece of garbage went on"));
         assert_eq!(step_items(j, true), None, "not tried again for this job");
         // Another lead's list is not this one's; a swap forgets the other's pieces.
         received(&json!({ "on": true, "job": "bus", "items": { "lucia": [5] } }));

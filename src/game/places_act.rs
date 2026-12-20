@@ -535,6 +535,8 @@ impl PlacesAct {
         let Some(p) = inside else {
             self.hold = None;
             self.let_go = false;
+            // Research only: `place_use` outside any place is dropped, not kept for the next one.
+            crate::places::take_press();
             return None;
         };
         let u = &crate::places::as_now(p.use_.as_ref()?);
@@ -545,6 +547,15 @@ impl PlacesAct {
             if !paused {
                 unsafe { prompt(hook, &u.key, "Выйдите из машины", 0.0, false) };
             }
+            return None;
+        }
+        // Research only (`place_use`): used at once, as the key held to its end would.
+        let forced = crate::places::take_press();
+        if forced {
+            crate::places::used(u, &p.id);
+            log_line(hook, &format!("places: {} used at {} ({}) by the test order place_use", u.key, p.id, u.action));
+            self.hold = None;
+            self.again = Some(now + AGAIN_AFTER);
             return None;
         }
         let down = (unsafe { GetAsyncKeyState(i32::from(u.vk)) } as u16) & 0x8000 != 0;

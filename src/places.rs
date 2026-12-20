@@ -100,6 +100,26 @@ struct State {
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static OPS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
+/// LinkoArts, research only: `place_use` asked (`Multi\command.ini`), the place the player stands
+/// in used as a held key would use it, once (the fiber takes it).
+static PRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Research only: whether test orders are obeyed (`LINKOARTS_TEST_ORDERS=1` in the game's
+/// environment, never set for players).
+pub fn test_orders() -> bool {
+    std::env::var("LINKOARTS_TEST_ORDERS").is_ok_and(|v| v == "1")
+}
+
+/// Research only: the place the player stands in is to be used once, as its key held would.
+pub fn press() {
+    PRESS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The fiber: whether `place_use` was asked (taken: once).
+pub fn take_press() -> bool {
+    PRESS.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     f(guard.get_or_insert_with(State::default))
