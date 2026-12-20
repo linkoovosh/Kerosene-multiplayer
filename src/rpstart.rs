@@ -142,6 +142,9 @@ struct State {
     model_ask: Option<(u64, i32)>,
     /// The look worn now (with `model_now`).
     look_now: i32,
+    /// The id of the character played: another one (made, picked) has its base asked for again,
+    /// the server's move to its arrival having put the game's own lead back (seen 20.12).
+    played_id: Option<i64>,
     /// The model asked for last (0: the save's own).
     model_now: u64,
     /// `going`, `ok`, `error:<why>`.
@@ -257,9 +260,16 @@ pub fn character(c: &Value) {
     state(|s| {
         if c.is_null() {
             s.played = None;
+            s.played_id = None;
             return;
         }
         s.pick_due = None;
+        let id = c.get("id").and_then(Value::as_i64);
+        if id != s.played_id {
+            s.played_id = id;
+            s.model_now = 0;
+            s.look_now = 0;
+        }
         let backstory = c.get("backstory").and_then(Value::as_str).map(line);
         // An older server says neither: no menu then.
         let knows = c.get("spawn_need").is_some();
@@ -845,6 +855,29 @@ mod tests {
         reset();
         want_look(Some(&p["look"]));
         assert_eq!(take_model(), Some((0xAA, 1)));
+        reset();
+    }
+
+    #[test]
+    fn a_character_made_or_picked_has_its_base_put_on_again_and_a_money_update_does_not() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        welcome(Some(&rp()));
+        let kept = json!({ "m": "AA", "start": { "clothes": { "look": "1" } } });
+        want_look(Some(&kept));
+        assert_eq!(take_model(), Some((0xAA, 0)));
+        model_done(true, "");
+        // The same look again: already on, not asked.
+        want_look(Some(&kept));
+        assert_eq!(take_model(), None);
+        // The character made (the server then moves the player, the game's lead back on).
+        character(&json!({ "id": 7, "slot": 1, "role": "" }));
+        want_look(Some(&kept));
+        assert_eq!(take_model(), Some((0xAA, 0)));
+        model_done(true, "");
+        // Its money changing: the same character, nothing asked.
+        character(&json!({ "id": 7, "slot": 1, "role": "", "cash": 50 }));
+        want_look(Some(&kept));
+        assert_eq!(take_model(), None);
         reset();
     }
 

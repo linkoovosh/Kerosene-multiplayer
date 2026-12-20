@@ -56,7 +56,8 @@ fn mark_style(kind: &str) -> (&'static str, Option<&'static str>) {
     match kind {
         "job" => ("blip_style_objective", None),
         "taxi" | "taxi_call" => ("blip_style_activity", Some("blip_taxi")),
-        "police" => ("blip_style_cop_persistent", None),
+        // The police by the game's star (seen drawing, `kBlipIcons`).
+        "police" => ("blip_style_cop_persistent", Some("blip_wanted_star")),
         "jail" => ("blip_style_cop_persistent", Some("blip_lock")),
         "ems" => ("blip_style_friendly", None),
         // A fire, a crash, a call in the park: the objective's own look, seen over the others.
@@ -143,9 +144,35 @@ pub(super) struct RpAct {
 }
 
 /// LinkoArts: one mark put on the map (its style, its icon); the blip, 0 when the game has none.
+/// LinkoArts: research only (`LINKOARTS_BLIP_TRY=1` in the game's environment, never set for
+/// players): the hospitals, hotels and police stations each get one of these names as their icon
+/// in turn, said in the log, so the map shows which of the game's icon names are real (20.12:
+/// no icon of a cross, a bed or a shield is known to draw yet).
+const TRY_ICONS: [(&str, &[&str]); 3] = [
+    ("ems", &["blip_hospital", "blip_health", "blip_medic", "blip_medical", "blip_heart", "blip_cross", "blip_first_aid", "blip_pill"]),
+    ("rent", &["blip_hotel", "blip_motel", "blip_bed", "blip_sleep", "blip_house", "blip_home", "blip_property", "blip_safehouse"]),
+    ("police", &["blip_police", "blip_badge", "blip_shield", "blip_cop", "blip_police_station", "blip_wanted_star"]),
+];
+
+fn try_icon(kind: &str) -> Option<&'static str> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static N: [AtomicUsize; 3] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+    if !*ON.get_or_init(|| std::env::var("LINKOARTS_BLIP_TRY").is_ok_and(|v| v == "1")) {
+        return None;
+    }
+    let at = TRY_ICONS.iter().position(|(k, _)| *k == kind)?;
+    let list = TRY_ICONS[at].1;
+    Some(list[N[at].fetch_add(1, Ordering::Relaxed) % list.len()])
+}
+
 unsafe fn put_mark(hook: &Hook, m: &(&'static str, [f32; 2], String)) -> u32 {
     let [xy, z] = pack([m.1[0], m.1[1], 0.0]);
-    let (style, icon) = mark_style(m.0);
+    let (style, mut icon) = mark_style(m.0);
+    if let Some(t) = try_icon(m.0) {
+        log_line(hook, &format!("rp: icon try {t} at {} ({:.0} {:.0})", m.2, m.1[0], m.1[1]));
+        icon = Some(t);
+    }
     let style = u64::from(crate::model::joaat(style));
     let blip = unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) } as u32;
     let there = blip != 0 && unsafe { cell(hook, DOES_BLIP_EXIST, &[u64::from(blip)]) } & 0xFF != 0;
