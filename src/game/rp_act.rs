@@ -257,10 +257,19 @@ fn labels_text<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     lines.iter().map(|(h, n)| format!("{h:08X}={n}\n")).collect()
 }
 
-/// The build's text label hook is in.
+/// The build's text label hook is in. Read when the marks are named, in the world: the build sets
+/// the flag after the mods are loaded (session 1, 0.49.9), so an early "no" is never kept.
 fn labels_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_TEXT_LABELS").is_ok_and(|v| v.trim() == "1"))
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ON: AtomicBool = AtomicBool::new(false);
+    if ON.load(Ordering::Relaxed) {
+        return true;
+    }
+    let on = std::env::var("LARP_TEXT_LABELS").is_ok_and(|v| v.trim() == "1");
+    if on {
+        ON.store(true, Ordering::Relaxed);
+    }
+    on
 }
 
 /// Writes the names for the build, whole (a temporary file, then put in place).
