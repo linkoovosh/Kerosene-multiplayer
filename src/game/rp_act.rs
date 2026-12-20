@@ -231,6 +231,46 @@ fn name_try_after() -> Option<Duration> {
     std::env::var("LINKOARTS_BLIP_NAME_TRY").ok()?.trim().parse::<u64>().ok().map(Duration::from_secs)
 }
 
+/// LinkoArts, 21.12: the marks' Russian names through the build. The game names a blip by a text
+/// label's hash (`BLIP_SET_TEXT_BY_HASH`, proven on 0.49.7); the build gives the game our words for
+/// our hashes (its text label hook, session 1). The mod writes `Multi\text_labels.txt`, a line a
+/// name: `HHHHHHHH=words` (the hash in hex, UTF-8 words), and names a blip only when the build
+/// says its hook is in (`LARP_TEXT_LABELS=1` in the game's environment): without it the game
+/// would show an empty name.
+const LABELS_FILE: &str = "text_labels.txt";
+
+/// Our own label hash for a mark's words: joaat of `la_mark_` and the words (never a game label).
+fn label_hash(words: &str) -> u32 {
+    crate::model::joaat(&format!("la_mark_{words}"))
+}
+
+/// The file's text: one line a distinct name, sorted by hash; no line breaks inside a name.
+fn labels_text<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let mut lines: Vec<(u32, String)> = names
+        .into_iter()
+        .map(|n| n.replace(['\r', '\n', '\0'], " ").trim().to_string())
+        .filter(|n| !n.is_empty())
+        .map(|n| (label_hash(&n), n))
+        .collect();
+    lines.sort();
+    lines.dedup();
+    lines.iter().map(|(h, n)| format!("{h:08X}={n}\n")).collect()
+}
+
+/// The build's text label hook is in.
+fn labels_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TEXT_LABELS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Writes the names for the build, whole (a temporary file, then put in place).
+fn write_labels(text: &str) -> std::io::Result<()> {
+    let Some(dir) = super::story_debug::DIR.get() else { return Ok(()) };
+    let tmp = dir.join(format!("{LABELS_FILE}.tmp"));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, dir.join(LABELS_FILE))
+}
+
 fn try_icon(kind: &str) -> Option<&'static str> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static N: [AtomicUsize; 3] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
@@ -308,6 +348,10 @@ unsafe fn put_mark(hook: &Hook, m: &(&'static str, [f32; 2], String)) -> u32 {
     }
     if let Some(icon) = icon {
         unsafe { call(hook, SET_BLIP_SPRITE, &[u64::from(blip), u64::from(crate::model::joaat(icon)), 0]) };
+    }
+    // After the icon (an icon may bring its own name).
+    if labels_on() {
+        unsafe { call(hook, BLIP_SET_TEXT_BY_HASH, &[u64::from(blip), u64::from(label_hash(mark_name(m).trim()))]) };
     }
     blip
 }
@@ -394,6 +438,12 @@ impl RpAct {
         }
         self.next_blips_check = Some(now + BLIPS_CHECK);
         log_line(hook, &format!("rp: marked on the map: {shown} of {} places", self.marks.len()));
+        let names: Vec<String> = self.marks.iter().map(|(m, _)| mark_name(m)).collect();
+        let text = labels_text(names.iter().map(String::as_str));
+        match write_labels(&text) {
+            Ok(()) => log_line(hook, &format!("rp: {} mark names written for the build ({})", text.lines().count(), if labels_on() { "named on the map" } else { "the build's text hook is off: not named" })),
+            Err(e) => log_line(hook, &format!("rp: the mark names not written: {e}")),
+        }
         // Research only: every try icon once, a row a kind (hospital, hotel, police), 40 m apart
         // east of the player, in the list's order: one look at the map says which draw.
         if try_on()
@@ -706,6 +756,22 @@ mod tests {
         for faulted in [["F43F", "_5177"].concat(), ["F43F", "5177"].concat(), format!("{named}:"), format!("{named},")] {
             assert!(!code.contains(&faulted), "the faulting naming native is called again ({faulted})");
         }
+    }
+
+    /// The names file the build reads: `HHHHHHHH=words`, a line a distinct name, our own hashes.
+    #[test]
+    fn mark_names_go_to_the_build_as_hash_and_words() {
+        let text = labels_text(["Больница", "Отель", "Больница", "", " Курьерская служба\n"]);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        for l in &lines {
+            let (h, w) = l.split_once('=').unwrap();
+            assert_eq!(h.len(), 8);
+            assert_eq!(u32::from_str_radix(h, 16).unwrap(), label_hash(w));
+        }
+        assert!(text.contains("=Курьерская служба\n"));
+        assert_ne!(label_hash("Больница"), crate::model::joaat("Больница"), "never a game label's own hash");
+        assert!(!labels_on(), "names on the map only when the build says its hook is in");
     }
 
     /// The research grid's list: names hashed, hashes taken as they are, comments and blanks left out.
