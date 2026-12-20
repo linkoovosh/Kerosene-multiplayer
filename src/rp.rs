@@ -1601,7 +1601,7 @@ pub fn marks(now: Instant) -> Vec<(&'static str, [f32; 2], String)> {
     out.extend(crate::rpbiz::marks(now));
     out.extend(crate::places::map_marks());
     // A panel's marks (`crate::rppanel`) that are places; its areas are the fiber's own.
-    out.extend(crate::rppanel::marks().into_iter().filter(|m| m.radius.is_none()).map(|m| (crate::places::map_kind(&m.kind), m.at, m.name)));
+    out.extend(crate::rppanel::marks().into_iter().filter(|m| m.radius.is_none()).map(|m| (crate::places::mark_kind(&m.kind), m.at, m.name)));
     out
 }
 
@@ -1813,7 +1813,7 @@ mod tests {
         assert_eq!(order("rp_mark", &f(&[("what", "place"), ("id", "nope")]), "m2", now), Err("no_place".into()));
         assert!(status_text(now).contains("answer=m2:rp_mark:error:no_place\n"));
         // The map shows the server's place beside the shift's point.
-        assert!(marks(now).iter().any(|m| m.0 == "ems" && m.2 == "Больница"));
+        assert!(marks(now).iter().any(|m| m.0 == "hospital" && m.2 == "Больница"));
         reset();
     }
 
@@ -1967,7 +1967,7 @@ mod tests {
         // A server with businesses: the list and the inventory asked for once, `business=1`, on the map.
         assert_eq!(drain(), vec![("biz_list", json!({})), ("inventory", json!({}))]);
         assert!(status_text(now).contains("business=1\n"));
-        assert!(marks(now).iter().any(|m| m.0 == "shop" && m.2 == "Магазин 24/7"));
+        assert!(marks(now).iter().any(|m| m.0 == "business" && m.2 == "Магазин 24/7"));
         // E held at its sign: the page opens, the card is asked for (a refusal is said in the chat).
         let shop = crate::places::all().into_iter().find(|p| p.id == "shop_ocean").unwrap();
         assert_eq!(shop.use_.as_ref().map(|u| (u.action, u.menu)), Some(("biz", true)));

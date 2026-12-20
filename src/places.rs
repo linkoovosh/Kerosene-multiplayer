@@ -306,6 +306,19 @@ pub fn map_kind(kind: &str) -> &'static str {
     }
 }
 
+/// LinkoArts: a place's kind as its map mark shows it (the owner, 20.12: every place by its own
+/// icon, not «Цель»): the kinds that have a look of their own on the map (`game::rp_act`'s
+/// `mark_style`: each job by its work, the hospital, the hotel, the fire station, …) kept as they
+/// are; every other kind by [`map_kind`].
+pub fn mark_kind(kind: &str) -> &'static str {
+    const OWN: [&str; 30] = [
+        "courier", "trucker", "supply", "bus", "garbage", "builder", "electrician", "fisher", "lumberjack", "farmer", "pilot",
+        "collector", "mechanic", "event", "hospital", "hotel", "atm", "dealer", "license", "exam", "business", "fire_station",
+        "marina", "police_parking", "police_dock", "ranger_station", "park", "lawyer", "court", "apply",
+    ];
+    OWN.into_iter().find(|k| *k == kind).unwrap_or_else(|| map_kind(kind))
+}
+
 /// The places the map shows besides the shift's point and the home rented (marked by `crate::rp` and
 /// `crate::rpcity` themselves): the server's, and the homes to rent.
 pub fn map_marks() -> Vec<(&'static str, [f32; 2], String)> {
@@ -323,7 +336,7 @@ pub fn map_marks() -> Vec<(&'static str, [f32; 2], String)> {
         // A service's cars and boats stand by its station, which is marked; a fire and a 911 call
         // are marked by the fiber's own (`game::fire_act`, the dispatch's mark).
         .filter(|p| !matches!(p.kind.as_str(), "fleet" | "fire" | "call"))
-        .map(|p| (map_kind(&p.kind), p.at, p.name))
+        .map(|p| (mark_kind(&p.kind), p.at, p.name))
         .collect()
 }
 

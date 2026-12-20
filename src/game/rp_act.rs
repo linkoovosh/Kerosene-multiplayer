@@ -54,6 +54,29 @@ const DOES_BLIP_EXIST: u64 = 0xBF7F_4C4E_327D_05E8;
 /// icons Kerosene saw drawing in game (`visuals.cpp`, `kBlipStyles`, `kBlipIcons`).
 fn mark_style(kind: &str) -> (&'static str, Option<&'static str>) {
     match kind {
+        // LinkoArts RP's look (the owner, 20.12: every place by its own icon): the jobs in the
+        // activity's lavender, each by the nearest of the game's icons to its work; the shift's own
+        // point (`job`) stays the objective's pink, seen over the others.
+        "courier" | "trucker" | "supply" | "bus" | "garbage" => ("blip_style_activity", Some("blip_van")),
+        "mechanic" => ("blip_style_activity", Some("blip_car")),
+        "fisher" => ("blip_style_activity", Some("blip_boat")),
+        "pilot" => ("blip_style_activity", Some("blip_plane")),
+        "collector" => ("blip_style_activity", Some("blip_cash")),
+        "builder" | "electrician" | "lumberjack" | "farmer" => ("blip_style_activity", None),
+        "event" => ("blip_style_objective", None),
+        "hospital" => ("blip_style_friendly", None),
+        "hotel" => ("blip_style_safehouse", None),
+        "atm" => ("blip_style_store", Some("blip_cash")),
+        "dealer" => ("blip_style_store", Some("blip_car")),
+        "license" | "exam" | "business" => ("blip_style_store", None),
+        // The fire service in the hostile's dark red that stays (no timed fade), its pier by a boat.
+        "fire_station" => ("blip_style_heat_vehicle", None),
+        "marina" => ("blip_style_heat_vehicle", Some("blip_boat")),
+        "police_parking" => ("blip_style_cop_persistent", Some("blip_car")),
+        "police_dock" => ("blip_style_cop_persistent", Some("blip_boat")),
+        "ranger_station" | "park" => ("blip_style_companion", None),
+        "lawyer" => ("blip_style_friendly", Some("blip_npc")),
+        "court" | "apply" => ("blip_style_activity", Some("blip_npc_large")),
         "job" => ("blip_style_objective", None),
         "taxi" | "taxi_call" => ("blip_style_activity", Some("blip_taxi")),
         // The police by the game's star (seen drawing, `kBlipIcons`).
@@ -83,6 +106,11 @@ fn mark_style(kind: &str) -> (&'static str, Option<&'static str>) {
 }
 /// A blip's icon in place of its style's own (Kerosene's `blips::setIcon`).
 const SET_BLIP_SPRITE: u64 = 0xF812_ADA3_8B08_B2CD;
+/// LinkoArts: a blip's name on the map in place of its style's own («Цель»): `MAP::_BLIP_SET_TEXT`
+/// `(i32 blip, const char* text)` (VISE's `discovered-unnamed-natives-pass2`, HIGH: the vtable and
+/// callee SET_BLIP_NAME_TO_PLAYER_NAME share; to see in game, 20.12). The text is kept alive while
+/// the blip is ([`RpAct::names`]), in case the game keeps the pointer.
+const BLIP_SET_TEXT: u64 = 0x6D50_6409_F43F_5177;
 /// An area on the map (the police's search circle, `crate::rppanel`): (style, packed position,
 /// radius, flag), VISE's notes (`cam-hud-streaming-1.0.2.1.md`).
 const BLIP_ADD_FOR_RADIUS: u64 = 0x15C3_45EF_BC2E_D6F4;
@@ -125,6 +153,8 @@ pub(super) struct RpAct {
     controls: Vec<u64>,
     /// What is marked on the map (`crate::rp::marks`), each with its blip, and when it is next looked at.
     marks: Vec<((&'static str, [f32; 2], String), u32)>,
+    /// LinkoArts: the marks' names given to the game (`BLIP_SET_TEXT`), kept while their blips are.
+    names: Vec<CString>,
     /// The areas on the map (`crate::rppanel`), each with its blip.
     areas: Vec<(crate::rppanel::Mark, u32)>,
     /// Research only (`try_on`): the try icons laid out once in rows east of the player.
@@ -173,7 +203,57 @@ fn try_icon(kind: &str) -> Option<&'static str> {
     Some(list[N[at].fetch_add(1, Ordering::Relaxed) % list.len()])
 }
 
-unsafe fn put_mark(hook: &Hook, m: &(&'static str, [f32; 2], String)) -> u32 {
+/// LinkoArts: a mark's name on the map: the place's own (the server's), or the kind's in Russian
+/// when the place has none.
+fn mark_name(m: &(&'static str, [f32; 2], String)) -> String {
+    let own = m.2.trim();
+    if !own.is_empty() {
+        return own.to_string();
+    }
+    match m.0 {
+        "courier" => "Курьерская служба",
+        "trucker" => "Грузоперевозки",
+        "supply" => "Поставки",
+        "bus" => "Автобусный парк",
+        "garbage" => "Вывоз мусора",
+        "builder" => "Стройка",
+        "electrician" => "Электросети",
+        "fisher" => "Рыбалка",
+        "lumberjack" => "Лесозаготовка",
+        "farmer" => "Ферма",
+        "pilot" => "Аэродром",
+        "collector" => "Инкассация",
+        "mechanic" => "Автосервис",
+        "job" => "Работа",
+        "taxi" | "taxi_call" => "Такси",
+        "police" | "police_parking" | "police_dock" => "Полиция",
+        "jail" => "Тюрьма",
+        "ems" | "hospital" => "Больница",
+        "fire" | "fire_station" | "marina" => "Пожарная часть",
+        "ranger" | "ranger_station" | "park" => "Рейнджеры",
+        "hotel" => "Отель",
+        "home" | "rent" => "Жильё",
+        "property" => "Недвижимость",
+        "garage" => "Гараж",
+        "dealer" => "Автосалон",
+        "bank" => "Банк",
+        "atm" => "Банкомат",
+        "shop" | "business" => "Магазин",
+        "license" | "exam" => "Лицензии",
+        "lawyer" => "Адвокат",
+        "court" => "Суд",
+        "apply" => "Приём заявлений",
+        "guide" => "Гид",
+        "shack" => "Трейлер",
+        "pawn" => "Ломбард",
+        "crime" | "crime_money" | "heist" => "Криминал",
+        "event" => "Событие",
+        _ => "Место",
+    }
+    .to_string()
+}
+
+unsafe fn put_mark(hook: &Hook, m: &(&'static str, [f32; 2], String), names: &mut Vec<CString>) -> u32 {
     let [xy, z] = pack([m.1[0], m.1[1], 0.0]);
     let (style, mut icon) = mark_style(m.0);
     if let Some(t) = try_icon(m.0) {
@@ -189,6 +269,11 @@ unsafe fn put_mark(hook: &Hook, m: &(&'static str, [f32; 2], String)) -> u32 {
     }
     if let Some(icon) = icon {
         unsafe { call(hook, SET_BLIP_SPRITE, &[u64::from(blip), u64::from(crate::model::joaat(icon)), 0]) };
+    }
+    // After the icon (an icon may bring its own label).
+    if let Ok(name) = CString::new(mark_name(m).replace('\0', "")) {
+        unsafe { call(hook, BLIP_SET_TEXT, &[u64::from(blip), name.as_ptr() as u64]) };
+        names.push(name);
     }
     blip
 }
@@ -249,7 +334,7 @@ impl RpAct {
                     if *blip != 0 && unsafe { cell(hook, DOES_BLIP_EXIST, &[u64::from(*blip)]) } & 0xFF != 0 {
                         continue;
                     }
-                    *blip = unsafe { put_mark(hook, m) };
+                    *blip = unsafe { put_mark(hook, m, &mut self.names) };
                     again += 1;
                 }
                 if again > 0 {
@@ -261,7 +346,7 @@ impl RpAct {
         unsafe { self.unmark(hook) };
         let mut shown = 0;
         for m in want {
-            let blip = unsafe { put_mark(hook, &m) };
+            let blip = unsafe { put_mark(hook, &m, &mut self.names) };
             shown += usize::from(blip != 0);
             self.marks.push((m, blip));
         }
@@ -305,6 +390,8 @@ impl RpAct {
                 unsafe { call(hook, REMOVE_BLIP, &[held.as_ptr() as u64]) };
             }
         }
+        // Their blips are gone: the names given to the game with them may go too.
+        self.names.clear();
     }
 
     /// Handcuffs (`crate::rpcity`): put on and taken off with the game's own flag; while on, no car
@@ -558,4 +645,32 @@ unsafe fn heal(hook: &Hook, ped: Entity, share: f32) {
     let max = unsafe { cell(hook, GET_PED_MAX_HEALTH, &[a, b]) } as u32 as i32;
     let max = if max > 0 { max } else { 200 };
     unsafe { set_health(hook, ped, ((max as f32) * share).round() as i32) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The owner, 20.12: every place on the map by its own icon and its own Russian name, never the
+    /// style's «Цель» or the waypoint's fallback.
+    #[test]
+    fn every_place_kind_has_a_look_and_a_russian_name_of_its_own() {
+        let kinds = [
+            "courier", "trucker", "supply", "bus", "garbage", "builder", "electrician", "fisher", "lumberjack", "farmer", "pilot",
+            "collector", "mechanic", "event", "hospital", "ems", "hotel", "home", "atm", "bank", "dealer", "garage", "license",
+            "exam", "business", "shop", "fire_station", "marina", "police", "police_parking", "police_dock", "jail", "ranger_station",
+            "park", "lawyer", "court", "apply", "taxi", "guide", "shack", "trailer", "pawn", "gang", "market", "heist",
+        ];
+        for kind in kinds {
+            let mark = crate::places::mark_kind(kind);
+            assert_ne!(mark_style(mark).0, "blip_style_waypoint", "{kind} has no look of its own");
+            let name = mark_name(&(mark, [0.0, 0.0], String::new()));
+            assert!(name != "Место" && name.chars().any(|c| ('а'..='я').contains(&c.to_lowercase().next().unwrap())), "{kind}: {name}");
+        }
+        // The jobs apart by their work; the place's own name first.
+        assert_eq!(mark_style(crate::places::mark_kind("fisher")).1, Some("blip_boat"));
+        assert_eq!(mark_style(crate::places::mark_kind("pilot")).1, Some("blip_plane"));
+        assert_eq!(mark_style(crate::places::mark_kind("courier")).1, Some("blip_van"));
+        assert_eq!(mark_name(&("hospital", [0.0, 0.0], " Больница Порт-Гелленс ".into())), "Больница Порт-Гелленс");
+    }
 }
