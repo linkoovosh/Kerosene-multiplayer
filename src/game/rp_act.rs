@@ -106,11 +106,9 @@ fn mark_style(kind: &str) -> (&'static str, Option<&'static str>) {
 }
 /// A blip's icon in place of its style's own (Kerosene's `blips::setIcon`).
 const SET_BLIP_SPRITE: u64 = 0xF812_ADA3_8B08_B2CD;
-/// LinkoArts: a blip's name on the map in place of its style's own («Цель»): `MAP::_BLIP_SET_TEXT`
-/// `(i32 blip, const char* text)` (VISE's `discovered-unnamed-natives-pass2`, HIGH: the vtable and
-/// callee SET_BLIP_NAME_TO_PLAYER_NAME share; to see in game, 20.12). The text is kept alive while
-/// the blip is ([`RpAct::names`]), in case the game keeps the pointer.
-const BLIP_SET_TEXT: u64 = 0x6D50_6409_F43F_5177;
+// LinkoArts, 21.12: no name is given to the blips. `MAP::_BLIP_SET_TEXT` 0x6D506409F43F5177
+// (VISE's guess, `(i32, const char*)`) faults in 1.0.2.1 (0xC0000005, every mark) and the faults
+// stop the mod's scripts: the world never loads. Never call it again without proof in game.
 /// An area on the map (the police's search circle, `crate::rppanel`): (style, packed position,
 /// radius, flag), VISE's notes (`cam-hud-streaming-1.0.2.1.md`).
 const BLIP_ADD_FOR_RADIUS: u64 = 0x15C3_45EF_BC2E_D6F4;
@@ -153,14 +151,10 @@ pub(super) struct RpAct {
     controls: Vec<u64>,
     /// What is marked on the map (`crate::rp::marks`), each with its blip, and when it is next looked at.
     marks: Vec<((&'static str, [f32; 2], String), u32)>,
-    /// LinkoArts: the marks' names given to the game (`BLIP_SET_TEXT`), kept while their blips are.
-    names: Vec<CString>,
     /// The areas on the map (`crate::rppanel`), each with its blip.
     areas: Vec<(crate::rppanel::Mark, u32)>,
     /// Research only (`try_on`): the try icons laid out once in rows east of the player.
     tried_grid: bool,
-    /// The research grid's labels, kept while the game may read them (the grid stays all run).
-    grid_names: Vec<CString>,
     next_marks: Option<Instant>,
     /// LinkoArts: since when this player is in an RP world, and when the marks are next looked for.
     rp_since: Option<Instant>,
@@ -284,7 +278,7 @@ fn mark_name(m: &(&'static str, [f32; 2], String)) -> String {
     .to_string()
 }
 
-unsafe fn put_mark(hook: &Hook, m: &(&'static str, [f32; 2], String), names: &mut Vec<CString>) -> u32 {
+unsafe fn put_mark(hook: &Hook, m: &(&'static str, [f32; 2], String)) -> u32 {
     let [xy, z] = pack([m.1[0], m.1[1], 0.0]);
     let (style, mut icon) = mark_style(m.0);
     if let Some(t) = try_icon(m.0) {
@@ -295,16 +289,11 @@ unsafe fn put_mark(hook: &Hook, m: &(&'static str, [f32; 2], String), names: &mu
     let blip = unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) } as u32;
     let there = blip != 0 && unsafe { cell(hook, DOES_BLIP_EXIST, &[u64::from(blip)]) } & 0xFF != 0;
     if !there {
-        log_line(hook, &format!("rp: not marked on the map: {} {} ({:.0} {:.0})", m.0, m.2, m.1[0], m.1[1]));
+        log_line(hook, &format!("rp: not marked on the map: {} {} ({:.0} {:.0})", m.0, mark_name(m), m.1[0], m.1[1]));
         return 0;
     }
     if let Some(icon) = icon {
         unsafe { call(hook, SET_BLIP_SPRITE, &[u64::from(blip), u64::from(crate::model::joaat(icon)), 0]) };
-    }
-    // After the icon (an icon may bring its own label).
-    if let Ok(name) = CString::new(mark_name(m).replace('\0', "")) {
-        unsafe { call(hook, BLIP_SET_TEXT, &[u64::from(blip), name.as_ptr() as u64]) };
-        names.push(name);
     }
     blip
 }
@@ -365,7 +354,7 @@ impl RpAct {
                     if *blip != 0 && unsafe { cell(hook, DOES_BLIP_EXIST, &[u64::from(*blip)]) } & 0xFF != 0 {
                         continue;
                     }
-                    *blip = unsafe { put_mark(hook, m, &mut self.names) };
+                    *blip = unsafe { put_mark(hook, m) };
                     again += 1;
                 }
                 if again > 0 {
@@ -377,7 +366,7 @@ impl RpAct {
         unsafe { self.unmark(hook) };
         let mut shown = 0;
         for m in want {
-            let blip = unsafe { put_mark(hook, &m, &mut self.names) };
+            let blip = unsafe { put_mark(hook, &m) };
             shown += usize::from(blip != 0);
             self.marks.push((m, blip));
         }
@@ -398,11 +387,6 @@ impl RpAct {
                 let blip = unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) } as u32;
                 if blip != 0 {
                     unsafe { call(hook, SET_BLIP_SPRITE, &[u64::from(blip), u64::from(hash), 0]) };
-                    // Its number and name on hover and in the map's list.
-                    if let Ok(text) = CString::new(format!("#{} {name}", n + 1)) {
-                        unsafe { call(hook, BLIP_SET_TEXT, &[u64::from(blip), text.as_ptr() as u64]) };
-                        self.grid_names.push(text);
-                    }
                 }
                 log_line(hook, &format!("rp: icon grid #{} {name} {hash:08x} row {} col {} at {:.0} {:.0} blip {blip}", n + 1, row + 1, col + 1, at[0], at[1]));
             }
@@ -425,8 +409,6 @@ impl RpAct {
                 unsafe { call(hook, REMOVE_BLIP, &[held.as_ptr() as u64]) };
             }
         }
-        // Their blips are gone: the names given to the game with them may go too.
-        self.names.clear();
     }
 
     /// Handcuffs (`crate::rpcity`): put on and taken off with the game's own flag; while on, no car
@@ -685,6 +667,17 @@ unsafe fn heal(hook: &Hook, ped: Entity, share: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 21.12, 0.49.7: `_BLIP_SET_TEXT` faulted on every mark and the world never loaded. No mark
+    /// may call it (nor any guessed naming native) again.
+    #[test]
+    fn no_mark_calls_the_naming_native_that_faulted() {
+        let src = include_str!("rp_act.rs");
+        let code = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<String>().to_uppercase();
+        for faulted in [["F43F", "_5177"].concat(), ["F43F", "5177"].concat(), ["BLIP_SET", "_TEXT"].concat()] {
+            assert!(!code.contains(&faulted), "the faulting naming native is called again ({faulted})");
+        }
+    }
 
     /// The research grid's list: names hashed, hashes taken as they are, comments and blanks left out.
     #[test]
