@@ -401,7 +401,8 @@ impl RpAct {
             && let Some(me) = crate::places::me()
         {
             self.tried_grid = true;
-            let style = u64::from(crate::model::joaat("blip_style_friendly"));
+            // The places' own style: drawn on the pause map far off (friendly is not, 21.12).
+            let style = u64::from(crate::model::joaat(mark_style("business").0));
             for (n, (name, hash)) in grid_icons().into_iter().enumerate() {
                 let (row, col) = (n / GRID_ROW, n % GRID_ROW);
                 let at = [me[0] + GRID_STEP * (col as f32 + 1.0), me[1] - GRID_STEP * row as f32, 0.0];
