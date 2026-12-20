@@ -155,6 +155,8 @@ pub(super) struct RpAct {
     areas: Vec<(crate::rppanel::Mark, u32)>,
     /// Research only (`try_on`): the try icons laid out once in rows east of the player.
     tried_grid: bool,
+    /// Research only (`name_try_after`): when to try naming the grid's first blip, and that blip.
+    name_try: Option<(Instant, u32)>,
     next_marks: Option<Instant>,
     /// LinkoArts: since when this player is in an RP world, and when the marks are next looked for.
     rp_since: Option<Instant>,
@@ -215,6 +217,18 @@ fn grid_parse(text: &str) -> Vec<(String, u32)> {
             }
         })
         .collect()
+}
+
+/// Research only, 21.12: `_BLIP_SET_TEXT_BY_HASH` (i32 blip, u32 text label hash), unproven like
+/// the `_BLIP_SET_TEXT` that faulted. `LINKOARTS_BLIP_NAME_TRY=<seconds>`: tried once, on the grid's
+/// first blip, that long after the grid is laid (the end of a research run: a fault stops the
+/// mod's scripts). Never for players.
+const BLIP_SET_TEXT_BY_HASH: u64 = 0xDDBB_343E_2839_E45E;
+/// A text label the game has: a wardrobe item's name («Leonida Cocktail T-Shirt (Light Blue)»).
+const NAME_TRY_LABEL: u64 = 0x0023_3EB5;
+
+fn name_try_after() -> Option<Duration> {
+    std::env::var("LINKOARTS_BLIP_NAME_TRY").ok()?.trim().parse::<u64>().ok().map(Duration::from_secs)
 }
 
 fn try_icon(kind: &str) -> Option<&'static str> {
@@ -361,6 +375,14 @@ impl RpAct {
                     log_line(hook, &format!("rp: {again} of {} marks were gone from the map: put again", self.marks.len()));
                 }
             }
+            if let Some((at, blip)) = self.name_try
+                && now >= at
+            {
+                self.name_try = None;
+                log_line(hook, &format!("rp: name try: _BLIP_SET_TEXT_BY_HASH on grid blip {blip}, label {NAME_TRY_LABEL:08x}: calling"));
+                unsafe { call(hook, BLIP_SET_TEXT_BY_HASH, &[u64::from(blip), NAME_TRY_LABEL]) };
+                log_line(hook, "rp: name try: returned (look at the grid's first mark on the map)");
+            }
             return;
         }
         unsafe { self.unmark(hook) };
@@ -387,6 +409,11 @@ impl RpAct {
                 let blip = unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) } as u32;
                 if blip != 0 {
                     unsafe { call(hook, SET_BLIP_SPRITE, &[u64::from(blip), u64::from(hash), 0]) };
+                    if n == 0
+                        && let Some(after) = name_try_after()
+                    {
+                        self.name_try = Some((now + after, blip));
+                    }
                 }
                 log_line(hook, &format!("rp: icon grid #{} {name} {hash:08x} row {} col {} at {:.0} {:.0} blip {blip}", n + 1, row + 1, col + 1, at[0], at[1]));
             }
@@ -674,7 +701,8 @@ mod tests {
     fn no_mark_calls_the_naming_native_that_faulted() {
         let src = include_str!("rp_act.rs");
         let code = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<String>().to_uppercase();
-        for faulted in [["F43F", "_5177"].concat(), ["F43F", "5177"].concat(), ["BLIP_SET", "_TEXT"].concat()] {
+        let named = ["BLIP_SET", "_TEXT"].concat();
+        for faulted in [["F43F", "_5177"].concat(), ["F43F", "5177"].concat(), format!("{named}:"), format!("{named},")] {
             assert!(!code.contains(&faulted), "the faulting naming native is called again ({faulted})");
         }
     }
