@@ -127,11 +127,8 @@ pub(super) struct RpAct {
     marks: Vec<((&'static str, [f32; 2], String), u32)>,
     /// The areas on the map (`crate::rppanel`), each with its blip.
     areas: Vec<(crate::rppanel::Mark, u32)>,
-    /// Research only (`try_on`): the try icons laid out in rows east of the player, where (laid
-    /// again when the player is far from it: the arrival moves them), and their blips.
+    /// Research only (`try_on`): the try icons laid out once in rows east of the player.
     tried_grid: bool,
-    grid_at: [f32; 2],
-    grid_blips: Vec<u32>,
     next_marks: Option<Instant>,
     /// LinkoArts: since when this player is in an RP world, and when the marks are next looked for.
     rp_since: Option<Instant>,
@@ -228,7 +225,6 @@ impl RpAct {
         if now < since + MARKS_AFTER {
             return;
         }
-        unsafe { self.try_grid(hook) };
         // LinkoArts: and this officer's department's polygons, dotted along their edges (`crate::depts`).
         let areas: Vec<_> = crate::rppanel::marks().into_iter().filter(|m| m.radius.is_some()).chain(crate::depts::zone_marks()).collect();
         if areas.len() != self.areas.len() || areas.iter().zip(&self.areas).any(|(w, (m, _))| w != m) {
@@ -271,22 +267,13 @@ impl RpAct {
         }
         self.next_blips_check = Some(now + BLIPS_CHECK);
         log_line(hook, &format!("rp: marked on the map: {shown} of {} places", self.marks.len()));
-    }
-
-    /// Research only (`try_on`): every try icon once, a row a kind (hospital, hotel, police), 40 m
-    /// apart east of the player, in the list's order: one look at the map says which draw. Laid
-    /// again 300 m away (the arrival moves the player). Called before the marks' early return.
-    unsafe fn try_grid(&mut self, hook: &Hook) {
+        // Research only: every try icon once, a row a kind (hospital, hotel, police), 40 m apart
+        // east of the player, in the list's order: one look at the map says which draw.
         if try_on()
+            && !self.tried_grid
             && let Some(me) = crate::places::me()
-            && (!self.tried_grid || (me[0] - self.grid_at[0]).hypot(me[1] - self.grid_at[1]) > 300.0)
         {
-            for blip in self.grid_blips.drain(..) {
-                let held = [u64::from(blip)];
-                unsafe { call(hook, REMOVE_BLIP, &[held.as_ptr() as u64]) };
-            }
             self.tried_grid = true;
-            self.grid_at = [me[0], me[1]];
             for (row, (kind, list)) in TRY_ICONS.iter().enumerate() {
                 let style = u64::from(crate::model::joaat(mark_style(kind).0));
                 for (i, name) in list.iter().enumerate() {
@@ -295,7 +282,6 @@ impl RpAct {
                     let blip = unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) } as u32;
                     if blip != 0 {
                         unsafe { call(hook, SET_BLIP_SPRITE, &[u64::from(blip), u64::from(crate::model::joaat(name)), 0]) };
-                        self.grid_blips.push(blip);
                     }
                     log_line(hook, &format!("rp: icon grid row {} ({kind}) #{} {name} at {:.0} {:.0}", row + 1, i + 1, at[0], at[1]));
                 }
