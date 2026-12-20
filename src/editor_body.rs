@@ -79,11 +79,14 @@ pub struct Body {
     pub chest: i8,
     pub hips: i8,
     pub butt: i8,
+    /// «Причёска»: 0 the base's own, else one of the starting hairstyles (`crate::rpstart`); no
+    /// body control of its own.
+    pub hair: i8,
 }
 
 impl Body {
     /// The keys in the order the build shows them.
-    pub const KEYS: [&'static str; 6] = ["fat", "muscle", "height", "chest", "hips", "butt"];
+    pub const KEYS: [&'static str; 7] = ["fat", "muscle", "height", "chest", "hips", "butt", "hair"];
 
     pub fn get(&self, key: &str) -> Option<i8> {
         match key {
@@ -93,6 +96,7 @@ impl Body {
             "chest" => Some(self.chest),
             "hips" => Some(self.hips),
             "butt" => Some(self.butt),
+            "hair" => Some(self.hair),
             _ => None,
         }
     }
@@ -105,6 +109,7 @@ impl Body {
             "chest" => self.chest = v,
             "hips" => self.hips = v,
             "butt" => self.butt = v,
+            "hair" => self.hair = v,
             _ => return false,
         }
         true
@@ -190,7 +195,7 @@ mod tests {
         assert_eq!(Body::parse(["fat=6"]), None);
         assert_eq!(Body::parse(["nose=1"]), None);
         assert_eq!(Body::parse(["fat=a"]), None);
-        assert_eq!(Body { fat: 2, muscle: -5, height: 5, chest: 1, ..Body::default() }.to_line(), "fat=2,muscle=-5,height=5,chest=1,hips=0,butt=0");
+        assert_eq!(Body { fat: 2, muscle: -5, height: 5, chest: 1, ..Body::default() }.to_line(), "fat=2,muscle=-5,height=5,chest=1,hips=0,butt=0,hair=0");
     }
 
     #[test]

@@ -5614,6 +5614,16 @@ unsafe fn lead_tick(hook: &Hook, shared: &Shared, ped: Entity, now: Instant) {
             crate::rpstart::model_done(false, why);
         }
     }
+    // Its tattoos and hairstyle: one wardrobe piece a pass (Kerosene's `wear_item`).
+    if placed
+        && !in_vehicle
+        && let Some((item, on)) = crate::rpstart::take_item()
+    {
+        log_line(hook, &format!("rp: the piece {item:08X} {} (Kerosene)", if on { "on" } else { "off" }));
+        if let Err(why) = crate::addon::wear_item(item, on) {
+            crate::rpstart::item_done(false, why);
+        }
+    }
 }
 
 /// LinkoArts: a single-player start's pass: four times a second the player (its model and car, for

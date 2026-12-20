@@ -59,17 +59,53 @@ pub const WARDROBE: [(&str, &str, &str); 12] = [
     ("hat_cap", "Кепка", "hat"),
 ];
 
-/// The starting tattoos: id, title, zone.
-pub const TATTOOS: [(&str, &str, &str); 8] = [
-    ("arm_anchor", "Якорь", "arm"),
-    ("arm_palm", "Пальма", "arm"),
-    ("arm_band", "Браслет-лента", "arm"),
-    ("chest_wings", "Крылья", "chest"),
-    ("chest_script", "Надпись", "chest"),
-    ("back_sun", "Солнце", "back"),
-    ("neck_star", "Звезда", "neck"),
-    ("leg_gator", "Аллигатор", "leg"),
+/// The starting tattoos: id, title, zone, sex, the wardrobe piece (the game's own tattoos of the
+/// heroes' wardrobe, `Kerosene` `wardrobe_catalog.inc`, sold in the parlours: Jason's for a man,
+/// Lucia's for a woman; the player wearing a base is still one of them to the game). Put on through
+/// Kerosene's `wear_item` (addon API 1.4).
+pub const TATTOOS: [(&str, &str, &str, &str, u32); 16] = [
+    ("m_anchor", "Якорь", "", "m", 0x07D2_9494),
+    ("m_ship", "Корабль и якорь", "", "m", 0xDC6C_D1FC),
+    ("m_heart", "Крылатое сердце", "", "m", 0x245B_35BB),
+    ("m_star", "Морская звезда", "", "m", 0x5632_912E),
+    ("m_sun", "Мандала-солнце", "", "m", 0x5182_5B06),
+    ("m_gator", "Аллигатор", "", "m", 0x964E_87C0),
+    ("m_leonida", "Гатор Леониды", "", "m", 0x4567_FE18),
+    ("m_skull", "Крылатый череп", "", "m", 0xDEBC_90AF),
+    ("f_palm", "Пальма", "", "f", 0x7EF9_C3A4),
+    ("f_wings", "Крылья ангела", "", "f", 0x4096_EF86),
+    ("f_stars", "Звёзды", "", "f", 0x980B_AAFB),
+    ("f_sun", "Солнечный узор", "", "f", 0x6271_2D77),
+    ("f_script", "Надпись", "", "f", 0xFD63_9D5A),
+    ("f_rose", "Колючая роза", "", "f", 0x5731_21BC),
+    ("f_dragon", "Амфиптер", "", "f", 0x5758_1772),
+    ("f_statue", "Древняя статуя", "", "f", 0x63C5_F467),
 ];
+
+/// The starting hairstyles by sex (the heroes' wardrobe, as the tattoos): «Причёска» 1..5 the
+/// first five, -1..-5 the next five, 0 the base's own.
+pub const HAIR: [(&str, [u32; 10]); 2] = [
+    ("m", [0xB54C_9127, 0x8EFB_448A, 0x3CF0_7332, 0x597B_4E72, 0x6D1E_E72F, 0xB5C4_CB2A, 0x1DB8_7671, 0x4337_6406, 0x2EE7_4408, 0x3F0A_22D4]),
+    ("f", [0xFBE0_74E4, 0x935C_3E48, 0xE8CB_50F5, 0x07F3_877B, 0xFA00_B62E, 0x5063_C02A, 0x4C3B_26B0, 0xB82F_E78D, 0xDB36_E947, 0xBD0E_E48C]),
+];
+
+/// The hairstyle piece for «Причёска» `v` of a `sex`; `None`: the base's own.
+pub fn hair_item(sex: &str, v: i8) -> Option<u32> {
+    let list = HAIR.iter().find(|(x, _)| *x == sex)?.1;
+    let at = match v {
+        1..=5 => v - 1,
+        -5..=-1 => 4 - v,
+        _ => return None,
+    };
+    list.get(at as usize).copied()
+}
+
+/// The wardrobe pieces a character's tattoo ids and «Причёска» mean, for its sex.
+fn items_of(sex: &str, tattoos: &[String], hair: i8) -> Vec<u32> {
+    let mut out: Vec<u32> = tattoos.iter().filter_map(|id| TATTOOS.iter().find(|t| t.0 == id && t.3 == sex)).map(|t| t.4).collect();
+    out.extend(hair_item(sex, hair));
+    out
+}
 
 /// The most tattoos a character starts with.
 pub const TATTOO_MOST: usize = 4;
@@ -104,6 +140,8 @@ struct Editor {
     /// A base tried on (and its body) while the step is not passed.
     trying: Option<(String, crate::editor_body::Body)>,
     tattoo: Option<Vec<String>>,
+    /// Tattoos ticked on the tattoo's step, not passed yet (tried on).
+    tattoo_try: Option<Vec<String>>,
     clothes: Option<Vec<(String, String)>>,
     refused: String,
 }
@@ -142,6 +180,13 @@ struct State {
     model_ask: Option<(u64, i32)>,
     /// The look worn now (with `model_now`).
     look_now: i32,
+    /// The wardrobe pieces (tattoos, hairstyle) put on by this mod now, those to put on or take off
+    /// (the fiber hands them to Kerosene one at a time), those of the character played (its kept
+    /// look), and Kerosene's last answer.
+    items_on: Vec<u32>,
+    item_ask: std::collections::VecDeque<(u32, bool)>,
+    kept_items: Vec<u32>,
+    item_answer: String,
     /// The id of the character played: another one (made, picked) has its base asked for again,
     /// the server's move to its arrival having put the game's own lead back (seen 20.12).
     played_id: Option<i64>,
@@ -297,7 +342,54 @@ pub fn want_look(character: Option<&Value>) {
     let Some(c) = character else { return };
     let Some(key) = c.get("m").and_then(Value::as_str).and_then(|m| u64::from_str_radix(m.trim(), 16).ok()) else { return };
     let look = look_index(c.get("start").and_then(|s| s.get("clothes")).and_then(|c| c.get("look")));
-    state(|s| wear(s, key, look));
+    let start = c.get("start");
+    let base = start.and_then(|s| s.get("base")).and_then(Value::as_str).unwrap_or_default().to_string();
+    let tattoos: Vec<String> =
+        start.and_then(|s| s.get("tattoo")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    let hair = start.and_then(|s| s.get("body")).and_then(|b| b.get("hair")).and_then(Value::as_i64).unwrap_or(0).clamp(-5, 5) as i8;
+    state(|s| {
+        wear(s, key, look);
+        let sex = s.bases.iter().find(|b| b.id == base).map(|b| b.sex.clone()).unwrap_or_default();
+        s.kept_items = items_of(&sex, &tattoos, hair);
+        sync_items(s);
+    });
+}
+
+/// The pieces wanted on the player now: the editor's (its tattoos, tried or passed, and its
+/// «Причёска»), else the played character's kept ones.
+fn wanted_items(s: &State) -> Vec<u32> {
+    let e = &s.editor;
+    let Some(sex) = e.sex.as_deref() else { return s.kept_items.clone() };
+    let tattoos = e.tattoo_try.clone().or_else(|| e.tattoo.clone()).unwrap_or_default();
+    let hair = e.trying.as_ref().map(|t| t.1.hair).unwrap_or(e.body.hair);
+    items_of(sex, &tattoos, hair)
+}
+
+/// What is on brought to what is wanted: the pieces off first, then the new ones on.
+fn sync_items(s: &mut State) {
+    let want = wanted_items(s);
+    for item in s.items_on.clone() {
+        if !want.contains(&item) {
+            s.item_ask.push_back((item, false));
+            s.items_on.retain(|x| *x != item);
+        }
+    }
+    for item in want {
+        if !s.items_on.contains(&item) {
+            s.item_ask.push_back((item, true));
+            s.items_on.push(item);
+        }
+    }
+}
+
+/// The fiber's: the next piece to hand Kerosene (on or off), once the base's model is on.
+pub fn take_item() -> Option<(u32, bool)> {
+    state(|s| if s.model_answer == "going" || s.model_ask.is_some() { None } else { s.item_ask.pop_front() })
+}
+
+/// Kerosene's answer to a piece.
+pub fn item_done(ok: bool, why: &str) {
+    state(|s| s.item_answer = if ok { "ok".into() } else { format!("error:{}", line(why)) });
 }
 
 /// A look's number as kept (`"2"` or `2`, 1-based) as Kerosene's index (0-based).
@@ -329,7 +421,15 @@ pub fn take_model() -> Option<(u64, i32)> {
 
 /// Kerosene's answer.
 pub fn model_done(ok: bool, why: &str) {
-    state(|s| s.model_answer = if ok { "ok".into() } else { format!("error:{}", line(why)) });
+    state(|s| {
+        s.model_answer = if ok { "ok".into() } else { format!("error:{}", line(why)) };
+        if ok {
+            // A look put on whole replaced the pieces this mod had put on: they go on again.
+            s.items_on.clear();
+            s.item_ask.clear();
+            sync_items(s);
+        }
+    });
 }
 
 /// The server's `guide`, `shack`, `shacks`, `shack_alarm`, `backstories`: `true` when it is one.
@@ -388,6 +488,7 @@ pub fn status_keys(now: Instant) -> Vec<(&'static str, String)> {
             ("char_body", e.body.to_line()),
             ("char_try", e.trying.as_ref().map(|(id, b)| format!("{id}|{}", b.to_line())).unwrap_or_default()),
             ("char_model", s.model_answer.clone()),
+            ("char_item", s.item_answer.clone()),
             ("guide_seq", s.guide_seq.to_string()),
             ("shack_seq", s.shack_seq.to_string()),
             ("char_tattoo", e.tattoo.clone().unwrap_or_default().join(",")),
@@ -456,7 +557,8 @@ pub fn status_sections() -> String {
                 }
             }
             t.push_str("[rp_tattoo]\n");
-            for (id, title, zone) in TATTOOS {
+            let sex = s.editor.sex.clone().unwrap_or_default();
+            for (id, title, zone, _, _) in TATTOOS.iter().filter(|t| sex.is_empty() || t.3 == sex) {
                 t.push_str(&format!("{id}={title}|{zone}\n"));
             }
         }
@@ -569,12 +671,21 @@ fn step(s: &mut State, step: &str, value: &str) -> Result<Order, String> {
             }
         }
         "tattoo" => {
-            let ids: Vec<String> = value.split(',').map(str::trim).filter(|v| !v.is_empty()).map(str::to_string).collect();
-            if ids.len() > TATTOO_MOST || ids.iter().any(|i| !TATTOOS.iter().any(|t| t.0 == i)) {
+            let mut parts = value.split('|');
+            let list = parts.next().unwrap_or_default();
+            let trying = parts.any(|p| p.replace(' ', "") == "try=1");
+            let sex = s.editor.sex.clone().unwrap_or_default();
+            let ids: Vec<String> = list.split(',').map(str::trim).filter(|v| !v.is_empty()).map(str::to_string).collect();
+            if ids.len() > TATTOO_MOST || ids.iter().any(|i| !TATTOOS.iter().any(|t| t.0 == i && t.3 == sex)) {
                 return refuse(s, "bad_tattoo", "Тату — из списка, не больше четырёх.");
             }
-            s.editor.tattoo = Some(ids);
-            s.editor.clothes = None;
+            if trying {
+                s.editor.tattoo_try = Some(ids);
+            } else {
+                s.editor.tattoo = Some(ids);
+                s.editor.tattoo_try = None;
+                s.editor.clothes = None;
+            }
         }
         "clothes" if base_looks(s).is_some() => {
             // One of the base's own looks (`look:2`, `|try=1`: only tried on).
@@ -615,6 +726,7 @@ fn step(s: &mut State, step: &str, value: &str) -> Result<Order, String> {
         _ => return refuse(s, "bad_step", "Сохраняют командой rp_char_save."),
     }
     s.editor.refused.clear();
+    sync_items(s);
     Ok(Order::Local)
 }
 
@@ -658,6 +770,7 @@ fn back(s: &mut State, step: &str) -> Result<Order, String> {
         _ => {}
     }
     e.refused.clear();
+    sync_items(s);
     Ok(Order::Local)
 }
 
@@ -886,6 +999,43 @@ mod tests {
     }
 
     #[test]
+    fn tattoos_and_a_hairstyle_go_on_as_wardrobe_pieces_tried_kept_and_put_back() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        welcome(Some(&rp()));
+        let run = |cmd: &str, f: &[(&str, &str)]| order(cmd, &get(f), false).unwrap();
+        characters(&json!({ "list": [], "slots": 2 }), false, now);
+        assert_eq!(run("rp_char_step", &[("step", "sex"), ("value", "f")]), Ok(Order::Local));
+        // A hairstyle tried with the base: on once the model is.
+        assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy|hair=2|try=1")]), Ok(Order::Local));
+        assert_eq!(take_item(), None, "not before the model is on");
+        assert_eq!(take_model(), Some((0xAA, 0)));
+        model_done(true, "");
+        let hair = hair_item("f", 2).unwrap();
+        assert_eq!(take_item(), Some((hair, true)));
+        assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy|hair=2")]), Ok(Order::Local));
+        // Tattoos ticked: tried on at once, the step not passed; one taken off again.
+        assert_eq!(run("rp_char_step", &[("step", "tattoo"), ("value", "f_palm,f_rose|try=1")]), Ok(Order::Local));
+        assert_eq!(key("char_step", now), "tattoo");
+        assert_eq!((take_item(), take_item()), (Some((0x7EF9_C3A4, true)), Some((0x5731_21BC, true))));
+        assert_eq!(run("rp_char_step", &[("step", "tattoo"), ("value", "f_rose|try=1")]), Ok(Order::Local));
+        assert_eq!(take_item(), Some((0x7EF9_C3A4, false)));
+        assert_eq!(run("rp_char_step", &[("step", "tattoo"), ("value", "f_rose")]), Ok(Order::Local));
+        assert_eq!((key("char_step", now), take_item()), ("clothes".into(), None));
+        // The base's look put on again (a new character played): the pieces go on again after it.
+        reset();
+        welcome(Some(&rp()));
+        want_look(Some(&json!({ "m": "AA", "start": { "base": "mandy", "tattoo": ["f_rose"], "body": { "hair": 2 } } })));
+        assert_eq!(take_model(), Some((0xAA, 0)));
+        assert_eq!(take_item(), None);
+        model_done(true, "");
+        assert_eq!((take_item(), take_item()), (Some((0x5731_21BC, true)), Some((hair, true))));
+        // «Причёска» 0: the base's own; -1 the sixth.
+        assert_eq!((hair_item("m", 0), hair_item("m", -1)), (None, Some(HAIR[0].1[5])));
+        reset();
+    }
+
+    #[test]
     fn a_base_is_tried_on_with_its_body_confirmed_apart_and_back_shows_a_step_again() {
         let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -896,7 +1046,7 @@ mod tests {
         assert_eq!(run("rp_char_step", &[("step", "sex"), ("value", "f")]), Ok(Order::Local));
         // Tried on: the step stays «base», the try is said, the model is asked for.
         assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy|fat=2|height=-1|try=1")]), Ok(Order::Local));
-        assert_eq!((key("char_step", now), key("char_try", now)), ("base".into(), "mandy|fat=2,muscle=0,height=-1,chest=0,hips=0,butt=0".into()));
+        assert_eq!((key("char_step", now), key("char_try", now)), ("base".into(), "mandy|fat=2,muscle=0,height=-1,chest=0,hips=0,butt=0,hair=0".into()));
         assert_eq!(take_model(), Some((0xAA, 0)));
         // Its body goes on only once Kerosene said the model is on.
         assert_eq!(body_now(), None);
@@ -906,10 +1056,10 @@ mod tests {
         assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy|fat=9|try=1")]), Err("bad_body".into()));
         // «Подтвердить»: the step is passed with its body.
         assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy|fat=2|muscle=1")]), Ok(Order::Local));
-        assert_eq!((key("char_step", now), key("char_body", now), key("char_try", now)), ("tattoo".into(), "fat=2,muscle=1,height=0,chest=0,hips=0,butt=0".into(), String::new()));
+        assert_eq!((key("char_step", now), key("char_body", now), key("char_try", now)), ("tattoo".into(), "fat=2,muscle=1,height=0,chest=0,hips=0,butt=0,hair=0".into(), String::new()));
         // «Назад» from the tattoo: the base's step again, the base kept on as a try.
         assert_eq!(run("rp_char_back", &[("step", "base")]), Ok(Order::Local));
-        assert_eq!((key("char_step", now), key("char_try", now)), ("base".into(), "mandy|fat=2,muscle=1,height=0,chest=0,hips=0,butt=0".into()));
+        assert_eq!((key("char_step", now), key("char_try", now)), ("base".into(), "mandy|fat=2,muscle=1,height=0,chest=0,hips=0,butt=0,hair=0".into()));
         assert_eq!(run("rp_char_back", &[("step", "clothes")]), Err("step_order".into()));
         assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy|fat=2|muscle=1")]), Ok(Order::Local));
         assert_eq!(run("rp_char_step", &[("step", "tattoo"), ("value", "")]), Ok(Order::Local));
@@ -943,7 +1093,9 @@ mod tests {
         // A man's base is not a woman's.
         assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "artem")]), Err("bad_base".into()));
         assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy")]), Ok(Order::Local));
-        assert_eq!(run("rp_char_step", &[("step", "tattoo"), ("value", "arm_anchor,dragon")]), Err("bad_tattoo".into()));
+        assert_eq!(run("rp_char_step", &[("step", "tattoo"), ("value", "f_palm,dragon")]), Err("bad_tattoo".into()));
+        // A man's tattoo is not a woman's.
+        assert_eq!(run("rp_char_step", &[("step", "tattoo"), ("value", "m_anchor")]), Err("bad_tattoo".into()));
         assert_eq!(run("rp_char_step", &[("step", "tattoo"), ("value", "")]), Ok(Order::Local));
         // Only the starting wardrobe, a thing a slot, nobody undressed.
         assert_eq!(run("rp_char_step", &[("step", "clothes"), ("value", "top:fur_coat")]), Err("bad_clothes".into()));
@@ -952,14 +1104,14 @@ mod tests {
         assert_eq!(run("rp_char_step", &[("step", "clothes"), ("value", worn)]), Ok(Order::Local));
         assert_eq!((key("char_step", now), key("char_clothes", now)), ("save".into(), worn.into()));
         // Back to the tattoo: the clothes are chosen again.
-        assert_eq!(run("rp_char_step", &[("step", "tattoo"), ("value", "arm_anchor")]), Ok(Order::Local));
+        assert_eq!(run("rp_char_step", &[("step", "tattoo"), ("value", "f_palm")]), Ok(Order::Local));
         assert_eq!(key("char_step", now), "clothes");
         assert_eq!(run("rp_char_step", &[("step", "clothes"), ("value", worn)]), Ok(Order::Local));
 
         let made = run("rp_char_save", &[("first_name", "Анна"), ("last_name", "Ли"), ("born", "1999-03-08"), ("slot", "2"), ("role", "state")]);
         let Ok(Order::Send(op, p)) = made else { panic!("{made:?}") };
         assert_eq!((op, p["sex"].as_str(), p["slot"].as_i64(), p["role"].as_str()), ("character_create", Some("f"), Some(2), Some("state")));
-        assert_eq!((p["look"]["m"].as_str(), p["look"]["start"]["tattoo"][0].as_str()), (Some("AA"), Some("arm_anchor")));
+        assert_eq!((p["look"]["m"].as_str(), p["look"]["start"]["tattoo"][0].as_str()), (Some("AA"), Some("f_palm")));
         assert_eq!(p["look"]["start"]["clothes"]["shoes"], "shoes_sneakers");
         // No name and nobody played: nothing to save the look to.
         assert_eq!(run("rp_char_save", &[]), Err("no_char".into()));
