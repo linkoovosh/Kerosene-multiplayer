@@ -154,6 +154,7 @@ fn main() {
     // `[rp]` four times a second (the network thread's, holding the RP's locks the fiber waits on);
     // every 5 s a line `probe: load: …` as the game's `load:`.
     let mut load = false;
+    let mut at: Option<[f32; 3]> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -214,6 +215,9 @@ fn main() {
                 let _ = value();
             }
             "--still" => still.store(true, std::sync::atomic::Ordering::Relaxed),
+            // LinkoArts: `--at x,y[,z]`: where the probe stands (`--still`) or circles, instead of
+            // (100, 200) — in the water there (21.12: a mechanic's call from it could not be served).
+            "--at" => at = at_of(&value()).or(at),
             "--rp" => rp_steps.push_back(value()),
             "--admin" => admin = true,
             "--admin-do" => {
@@ -309,6 +313,8 @@ fn main() {
     } else {
         Ride::default()
     };
+    // Where the probe stands or circles (`--at`), else (100, 200, 30).
+    let centre = at.unwrap_or([100.0, 200.0, 30.0]);
     // LinkoArts: where a parked bot stands and how far along its lap it has driven.
     let mut anchor: Option<[f32; 3]> = None;
     let mut ridden = 0.0f32;
@@ -342,9 +348,9 @@ fn main() {
             (true, None) => None,
             // LinkoArts: `--still`: standing at the circle's middle (two probes side by side, for
             // the RP's «within 3 m»).
-            (false, _) if still.load(std::sync::atomic::Ordering::Relaxed) => Some(([100.0, 200.0, 30.0], 0.0)),
+            (false, _) if still.load(std::sync::atomic::Ordering::Relaxed) => Some((centre, 0.0)),
             (false, _) => Some((
-                [100.0 + 5.0 * t.cos(), 200.0 + 5.0 * t.sin(), 30.0],
+                [centre[0] + 5.0 * t.cos(), centre[1] + 5.0 * t.sin(), centre[2]],
                 t % std::f32::consts::TAU,
             )),
         };
@@ -896,5 +902,15 @@ mod tests {
         let (b, _) = orbit_at(centre, step, radius, speed / radius);
         let crossed = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt() / step;
         assert!((crossed - speed).abs() < 0.05, "crossed {crossed}");
+    }
+}
+
+/// `--at`'s value: `x,y` or `x,y,z` (z 30 when not given: the game finds the ground).
+fn at_of(v: &str) -> Option<[f32; 3]> {
+    let n: Vec<f32> = v.split(',').map(|p| p.trim().parse::<f32>()).collect::<Result<_, _>>().ok()?;
+    match n.as_slice() {
+        [x, y] => Some([*x, *y, 30.0]),
+        [x, y, z] => Some([*x, *y, *z]),
+        _ => None,
     }
 }
