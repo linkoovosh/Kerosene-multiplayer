@@ -2221,7 +2221,20 @@ fn send_account_ask(ws: &mut Ws, shared: &Shared, ask: AccountAsk, log: &Log) ->
             ws.send_text(&proto::envelope("report", json!({ "about": about, "text": text })))?;
         }
         AccountAsk::SaveCharacter { id } => {
-            let model = shared.local().map_or(0, |l| l.model);
+            let ped = shared.local().map_or(0, |l| l.model);
+            // LinkoArts: an RP character is saved with its base, not the hero under it (22.12).
+            let model = match account::save_model(ped, crate::rp::is_rp(), crate::rpstart::worn_base()) {
+                Ok(m) => m,
+                Err(why) => {
+                    shared.update(|s| {
+                        s.account.waiting.push((id, "character_save".into()));
+                        s.account.refused(why);
+                    });
+                    crate::chat::local("warn", "Облик", account::STORY_LOOK);
+                    (log)("multi: the look is a hero's (no base worn): not sent to the server");
+                    return Ok(());
+                }
+            };
             // LinkoArts: an animal's or a child's look is not saved (`crate::looks`).
             if crate::looks::forbidden(model) {
                 shared.update(|s| {
