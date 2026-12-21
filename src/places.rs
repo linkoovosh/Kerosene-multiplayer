@@ -311,10 +311,12 @@ pub fn map_kind(kind: &str) -> &'static str {
 /// `mark_style`: each job by its work, the hospital, the hotel, the fire station, …) kept as they
 /// are; every other kind by [`map_kind`].
 pub fn mark_kind(kind: &str) -> &'static str {
-    const OWN: [&str; 30] = [
+    const OWN: [&str; 40] = [
         "courier", "trucker", "supply", "bus", "garbage", "builder", "electrician", "fisher", "lumberjack", "farmer", "pilot",
         "collector", "mechanic", "event", "hospital", "hotel", "atm", "dealer", "license", "exam", "business", "fire_station",
         "marina", "police_parking", "police_dock", "ranger_station", "park", "lawyer", "court", "apply",
+        // 21.12, the owner's sheet: the city's own places by their icons (server-rp-places' kinds).
+        "barber", "bar", "club", "gym", "food", "fuel", "clothes", "station", "studio", "news",
     ];
     OWN.into_iter().find(|k| *k == kind).unwrap_or_else(|| map_kind(kind))
 }

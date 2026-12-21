@@ -59,7 +59,6 @@ const ICON_PILL: &str = "0x1282BBB9"; // #114 a capsule: hospital
 const ICON_HOUSE: &str = "blip_house"; // #911
 const ICON_HOTEL: &str = "0x3BF445DC"; // #363 a building
 const ICON_SHIRT: &str = "0x3B82B0C7"; // #362 a T-shirt
-const ICON_FOOD: &str = "0x10A83069"; // #105 a fork and knife
 const ICON_FUEL: &str = "0x6A226E4E"; // #643 a fuel pump
 const ICON_SERVICE: &str = "0x3FB9206D"; // #391 a car in a gear
 const ICON_BANK: &str = "0x0EEF0C3D"; // #96 a dollar
@@ -76,6 +75,13 @@ const ICON_SCALES_2: &str = "0xBB44DA16"; // #1169 scales, the other
 const ICON_CAR_SHOP: &str = "0x3F9D5AD1"; // #389 a car in a pin
 const ICON_RING: &str = "0x93C19E21"; // #913 a ring
 const ICON_BOOK: &str = "0x057447B2"; // #32 a book
+const ICON_SCISSORS: &str = "0xB1CD1764"; // #1112 scissors
+const ICON_COCKTAIL: &str = "0x41F21DCF"; // #410 a cocktail
+const ICON_DUMBBELL: &str = "0x656468A7"; // #611 a dumbbell
+const ICON_BURGER: &str = "0x68084FDE"; // #629 a burger
+const ICON_HANGER: &str = "0x0985827F"; // #61 a hanger
+const ICON_TRAIN: &str = "0xE0093574"; // #1383 a train
+const ICON_CAMERA: &str = "0x051E9235"; // #29 a camera
 
 fn mark_style(kind: &str) -> (&'static str, Option<&'static str>) {
     match kind {
@@ -100,7 +106,13 @@ fn mark_style(kind: &str) -> (&'static str, Option<&'static str>) {
         "dealer" => ("blip_style_store", Some(ICON_CAR_SHOP)),
         "license" | "exam" => ("blip_style_store", Some(ICON_BOOK)),
         "business" | "shop" => ("blip_style_store", Some(ICON_SHIRT)),
-        "food" => ("blip_style_store", Some(ICON_FOOD)),
+        "food" => ("blip_style_store", Some(ICON_BURGER)),
+        "barber" => ("blip_style_store", Some(ICON_SCISSORS)),
+        "bar" | "club" => ("blip_style_store", Some(ICON_COCKTAIL)),
+        "gym" => ("blip_style_store", Some(ICON_DUMBBELL)),
+        "clothes" => ("blip_style_store", Some(ICON_HANGER)),
+        "station" => ("blip_style_activity", Some(ICON_TRAIN)),
+        "studio" | "news" => ("blip_style_activity", Some(ICON_CAMERA)),
         "fuel" => ("blip_style_store", Some(ICON_FUEL)),
         // The fire service in the mission's red (not the heat's: the wanted level's own style).
         "fire_station" | "fire" => ("blip_style_mission", Some(ICON_FIRE)),
@@ -389,6 +401,16 @@ fn mark_name(m: &(&'static str, [f32; 2], String)) -> String {
         "pawn" => "Ломбард",
         "crime" | "crime_money" | "heist" => "Криминал",
         "event" => "Событие",
+        "barber" => "Парикмахерская",
+        "bar" => "Бар",
+        "club" => "Клуб",
+        "gym" => "Спортзал",
+        "food" => "Еда",
+        "fuel" => "Заправка",
+        "clothes" => "Магазин одежды",
+        "station" => "Вокзал",
+        "studio" => "Студия",
+        "news" => "СМИ",
         _ => "Место",
     }
     .to_string()
@@ -927,6 +949,7 @@ mod tests {
             "collector", "mechanic", "event", "hospital", "ems", "hotel", "home", "atm", "bank", "dealer", "garage", "license",
             "exam", "business", "shop", "fire_station", "marina", "police", "police_parking", "police_dock", "jail", "ranger_station",
             "park", "lawyer", "court", "apply", "taxi", "guide", "shack", "trailer", "pawn", "gang", "market", "heist",
+            "barber", "bar", "club", "gym", "food", "fuel", "clothes", "station", "studio", "news",
         ];
         for kind in kinds {
             let mark = crate::places::mark_kind(kind);
