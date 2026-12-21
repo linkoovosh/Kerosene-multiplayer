@@ -65,16 +65,18 @@ fn mark_style(kind: &str) -> (&'static str, Option<&'static str>) {
         "builder" | "electrician" | "lumberjack" | "farmer" => ("blip_style_activity", None),
         "event" => ("blip_style_objective", None),
         "hospital" => ("blip_style_friendly", None),
-        "hotel" => ("blip_style_safehouse", None),
+        // 21.12: no style of the game's own systems for a place (safehouse, heat, companion): the
+        // autosave failed with the marks of c071218 and not before (Start RP's runs).
+        "hotel" => ("blip_style_store", None),
         "atm" => ("blip_style_store", Some("blip_cash")),
         "dealer" => ("blip_style_store", Some("blip_car")),
         "license" | "exam" | "business" => ("blip_style_store", None),
-        // The fire service in the hostile's dark red that stays (no timed fade), its pier by a boat.
-        "fire_station" => ("blip_style_heat_vehicle", None),
-        "marina" => ("blip_style_heat_vehicle", Some("blip_boat")),
+        // The fire service in the mission's red (not the heat's: the wanted level's own style).
+        "fire_station" => ("blip_style_mission", None),
+        "marina" => ("blip_style_mission", Some("blip_boat")),
         "police_parking" => ("blip_style_cop_persistent", Some("blip_car")),
         "police_dock" => ("blip_style_cop_persistent", Some("blip_boat")),
-        "ranger_station" | "park" => ("blip_style_companion", None),
+        "ranger_station" | "park" => ("blip_style_friendly", None),
         "lawyer" => ("blip_style_friendly", Some("blip_npc")),
         "court" | "apply" => ("blip_style_activity", Some("blip_npc_large")),
         "job" => ("blip_style_objective", None),
@@ -257,6 +259,12 @@ fn labels_text<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     lines.iter().map(|(h, n)| format!("{h:08X}={n}\n")).collect()
 }
 
+/// The places' marks on the map: on unless `LINKOARTS_PLACE_BLIPS=0` (a bisect switch, 21.12).
+fn place_blips_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LINKOARTS_PLACE_BLIPS").map_or(true, |v| v.trim() != "0"))
+}
+
 /// The build's text label hook is in. Read when the marks are named, in the world: the build sets
 /// the flag after the mods are loaded (session 1, 0.49.9), so an early "no" is never kept.
 fn labels_on() -> bool {
@@ -410,6 +418,14 @@ impl RpAct {
                 log_line(hook, &format!("rp: an area on the map: {} {} r {:.0}: {}", a.kind, a.name, a.radius.unwrap_or(0.0), if there { "shown" } else { "not shown" }));
                 self.areas.push((a, if there { blip } else { 0 }));
             }
+        }
+        // LINKOARTS_PLACE_BLIPS=0: no place on the map at all (the autosave's bisect, 21.12).
+        if !place_blips_on() {
+            if !self.marks.is_empty() {
+                unsafe { self.unmark(hook) };
+                log_line(hook, "rp: the places' marks are off (LINKOARTS_PLACE_BLIPS=0)");
+            }
+            return;
         }
         let want = crate::rp::marks(now);
         if want.len() == self.marks.len() && want.iter().zip(&self.marks).all(|(w, (m, _))| w == m) {
@@ -765,6 +781,23 @@ mod tests {
         for faulted in [["F43F", "_5177"].concat(), ["F43F", "5177"].concat(), format!("{named}:"), format!("{named},")] {
             assert!(!code.contains(&faulted), "the faulting naming native is called again ({faulted})");
         }
+    }
+
+    /// 21.12: the autosave failed with c071218's marks: no place takes a style the game's own
+    /// systems watch (the heat's, a companion's, a safehouse other than a home or a trailer).
+    #[test]
+    fn no_place_takes_a_style_of_the_games_own_systems() {
+        let kinds = [
+            "courier", "trucker", "supply", "bus", "garbage", "builder", "electrician", "fisher", "lumberjack", "farmer", "pilot",
+            "collector", "mechanic", "event", "hospital", "hotel", "atm", "dealer", "license", "exam", "business", "fire_station",
+            "marina", "police_parking", "police_dock", "ranger_station", "park", "lawyer", "court", "apply", "job", "taxi", "police",
+            "jail", "ems", "fire", "ranger", "rent", "property", "garage", "bank", "shop", "place", "crime", "guide", "pawn",
+        ];
+        for k in kinds {
+            let style = mark_style(k).0;
+            assert!(!["blip_style_heat_vehicle", "blip_style_companion", "blip_style_safehouse"].contains(&style), "{k}: {style}");
+        }
+        assert!(place_blips_on(), "on unless the switch says 0");
     }
 
     /// The names file the build reads: `HHHHHHHH=words`, a line a distinct name, our own hashes.
