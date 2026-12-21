@@ -10,6 +10,32 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### linkoarts.31: the RP start, the map's places by the game's own icons and Russian names, the autosave kept safe
+
+The RP after .30's branches, tested on the build's 0.49.x with an RP server (14–21.12):
+- **The RP start**: the character editor (sex, base, figure, tattoos and a hairstyle as the heroes'
+  wardrobe pieces, one of the base's looks as the clothes, name and save), the backstory and the
+  arrival guide; a player with no character yet stands still until one is made; the way in hidden
+  and veiled until the place is loaded; nobody left inside the heroes' house; the story kept off.
+- **The map**: every place by its own icon from the game's own table (read from `blip_data.zmt`:
+  a capsule for a hospital, a building for a hotel, a cash machine, a dollar, a T-shirt, a flame,
+  a badge, an anchor, scales, a lorry, a bus, a bin, a bolt, a ring, a book…; a business by its type:
+  a pump, a cocktail, a basket, a workshop, a gun), named in Russian on the map when the build gives
+  the game its words (`Multi\text_labels.txt`, `LARP_TEXT_LABELS=1`); only the 3 nearest ATMs shown;
+  the marks changed one by one, never all again; no place in a style the game's own systems watch.
+- **The autosave kept safe**: a held move (a home's door, the server's own move) lands on the ground
+  found from the sky and is never let go under the map (back where the player stood if none); the
+  player never held frozen while the game saves; the work vehicle and the uniform out of its way.
+  On 0.49.7–0.49.9 three autosaves in a row were written with all 282 places on the map.
+- **Jobs**: the shift's work vehicle on the road nearest the depot, the uniform put on piece by piece
+  from Kerosene's wardrobe (no Modmee), a shift's key from the car within its point; the taxi's
+  passenger waits, rides and pays.
+- **Homes**: the key at one's home goes in, the rooms kept in memory and waited for, those in other
+  homes not drawn.
+- Research switches (never set for players): `LINKOARTS_TEST_ORDERS`, `LINKOARTS_BLIP_*`,
+  `LINKOARTS_PLACE_BLIPS`.
+- Checked: 398 unit tests (+4 +8). In game: the start, the map's icons and names, the autosave.
+
 ### linkoarts.30: RP places seen in the world again; refusals said; one's own house; E is the place's
 
 The owner's test of .29's merged RP (16.12, server e2e4029, build 0.48.33):
