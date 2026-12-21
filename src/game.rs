@@ -5848,7 +5848,10 @@ unsafe fn tick(
     // LinkoArts: the veil over a place still loading after the way in or a move (`crate::veil`).
     if let Ok(mut veil) = VEIL.lock() {
         let in_world = shared.status().in_world;
-        unsafe { veil.get_or_insert_with(Default::default).tick(hook, ped, in_world, now) };
+        let veil = veil.get_or_insert_with(Default::default);
+        unsafe { veil.tick(hook, ped, in_world, now) };
+        // An RP player without a character yet stands still until one is made (larp's editor).
+        unsafe { veil.keep_still(hook, in_world && crate::rp::is_rp() && !crate::rp::has_char()) };
     }
     part_done(19, &mut part_at);
     // The world's peds and vehicles: ours out when we are the host, the host's

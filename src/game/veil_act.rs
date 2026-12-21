@@ -35,6 +35,8 @@ pub(super) struct VeilAct {
     was_in_world: bool,
     frozen: bool,
     controls: Vec<u64>,
+    /// LinkoArts: the «no character yet» hold said in the log.
+    still_told: bool,
     /// When the last way in was veiled: the game says «in the world» more than once in its first seconds.
     entered_at: Option<Instant>,
     scene_at: Option<Instant>,
@@ -43,6 +45,26 @@ pub(super) struct VeilAct {
 
 impl VeilAct {
     /// Every frame, on an RP server (story off).
+    /// LinkoArts, the owner (21.12): «в РП нет Джейсона и Лючии — создание своего персонажа в редакторе
+    /// ОБЯЗАТЕЛЬНО до входа в мир». While an RP player has no character yet (larp's editor opens by
+    /// itself, `need_char`), the player stands still as under the veil: the moving keys are the
+    /// game's no more. The screen stays as it is (the editor shows the look in the world).
+    pub(super) unsafe fn keep_still(&mut self, hook: &Hook, on: bool) {
+        if on != self.still_told {
+            self.still_told = on;
+            log_line(hook, if on { "rp: no character yet: the player stands still until one is made" } else { "rp: a character: the player moves again" });
+        }
+        if !on {
+            return;
+        }
+        if self.controls.is_empty() {
+            self.controls = STILL_CONTROLS.iter().map(|n| u64::from(crate::model::joaat(n))).collect();
+        }
+        for c in &self.controls {
+            unsafe { call(hook, DISABLE_CONTROL_ACTION, &[0, *c, 1]) };
+        }
+    }
+
     pub(super) unsafe fn tick(&mut self, hook: &Hook, ped: Entity, in_world: bool, now: Instant) {
         if !crate::story::is_off() {
             self.was_in_world = in_world;
