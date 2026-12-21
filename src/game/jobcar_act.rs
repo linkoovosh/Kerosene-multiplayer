@@ -170,7 +170,8 @@ impl JobCarAct {
                         unsafe { sit_in(hook, ped, car, -1) };
                     }
                     let z = unsafe { coords(hook, ped) }[2];
-                    unsafe { task_drive(hook, ped, car, [x, y, z], 20.0) };
+                    // 12 m/s: at 20 the game's driving crashed the van and knocked the player out (21.12).
+                    unsafe { task_drive(hook, ped, car, [x, y, z], 12.0) };
                     log_line(hook, &format!("jobs: the test order drive_to: the work vehicle driven to ({x:.1}, {y:.1})"));
                 }
                 None => log_line(hook, "jobs: the test order drive_to: no work vehicle"),
