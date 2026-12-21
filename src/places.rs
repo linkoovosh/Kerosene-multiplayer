@@ -120,6 +120,20 @@ pub fn take_press() -> bool {
     PRESS.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// LinkoArts, research only: `drive_to` asked (`x=`, `y=`): the player put in the shift's work
+/// vehicle and the game's own driving takes it there (a real route the server sees, no keyboard).
+static DRIVE: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+
+/// Research only: drive the work vehicle to `(x, y)`.
+pub fn drive_to(x: f32, y: f32) {
+    *DRIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some([x, y]);
+}
+
+/// The fiber: where `drive_to` asked to go (taken: once).
+pub fn take_drive() -> Option<[f32; 2]> {
+    DRIVE.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     f(guard.get_or_insert_with(State::default))

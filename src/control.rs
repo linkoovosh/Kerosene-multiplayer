@@ -60,6 +60,10 @@ pub enum Order {
     /// LinkoArts, research only (`LINKOARTS_TEST_ORDERS=1`): the place the player stands in used
     /// once, as its key held would be (a test run without the keyboard).
     PlaceUse,
+    /// LinkoArts, research only (`LINKOARTS_TEST_ORDERS=1`): `x=`, `y=`: the shift's work vehicle
+    /// driven there by the game's own driving, the player at the wheel (a real route, no keyboard).
+    /// (Tenths of a metre.)
+    DriveTo { x: i32, y: i32 },
     /// LinkoArts: «Отмена»: the saved look goes back on.
     EditorCancel,
     /// LinkoArts: «Готово»: the preview ends, keeping the look where nothing is to be paid.
@@ -238,6 +242,14 @@ pub fn parse(text: &str) -> Option<Request> {
         "editor_open" => Ok(Order::EditorOpen),
         "place_use" if crate::places::test_orders() => Ok(Order::PlaceUse),
         "place_use" => Err("test orders are off".to_string()),
+        "drive_to" if crate::places::test_orders() => {
+            let num = |k: &str| fields.iter().find(|(f, _)| f == k).and_then(|(_, v)| v.parse::<f32>().ok()).filter(|v| v.is_finite());
+            match (num("x"), num("y")) {
+                (Some(x), Some(y)) => Ok(Order::DriveTo { x: (x * 10.0).round() as i32, y: (y * 10.0).round() as i32 }),
+                _ => Err("bad x or y".to_string()),
+            }
+        }
+        "drive_to" => Err("test orders are off".to_string()),
         "editor_cancel" => Ok(Order::EditorCancel),
         "editor_close" => Ok(Order::EditorClose),
         "login" => Ok(Order::Login),
@@ -448,6 +460,7 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
             shared.ask_account(AccountAsk::Report { player, text });
         }
         Order::PlaceUse => crate::places::press(),
+        Order::DriveTo { x, y } => crate::places::drive_to(x as f32 / 10.0, y as f32 / 10.0),
         Order::EditorOpen => {
             // The look to go back to when nothing is saved on the server yet: the one on now.
             let current = crate::account::character(

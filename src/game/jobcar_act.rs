@@ -160,6 +160,22 @@ impl JobCarAct {
         {
             self.make = Some(m);
         }
+        // Research only (`drive_to`): the player at the wheel of the work vehicle, the game driving.
+        if let Some([x, y]) = crate::places::take_drive()
+            && ped.valid()
+        {
+            match self.car.filter(|c| unsafe { exists(hook, *c) }) {
+                Some(car) => {
+                    if unsafe { vehicle_in(hook, ped) } != Some(car) {
+                        unsafe { sit_in(hook, ped, car, -1) };
+                    }
+                    let z = unsafe { coords(hook, ped) }[2];
+                    unsafe { task_drive(hook, ped, car, [x, y, z], 20.0) };
+                    log_line(hook, &format!("jobs: the test order drive_to: the work vehicle driven to ({x:.1}, {y:.1})"));
+                }
+                None => log_line(hook, "jobs: the test order drive_to: no work vehicle"),
+            }
+        }
         while let Some(r) = crate::jobs::take_repair() {
             if ped.valid() {
                 unsafe { self.repair(hook, ped, r) };
