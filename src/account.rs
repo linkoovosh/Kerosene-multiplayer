@@ -554,6 +554,22 @@ fn host_of(address: &str) -> String {
 /// The character the server keeps: what the mod already sends of this player's look — the
 /// model (`m`, hex), the clothes (`w`, `crate::outfit`), the body (`b`, `crate::shape`) and the
 /// face (`h`, `crate::face`).  `None` when nothing of it is known yet (the game has not read it).
+/// What a character is saved as (22.12, the owner: «Сервер отказал: story_look»): on an RP
+/// server the base worn (the ped itself stays Lucia or Jason, the base put on over it), else the
+/// ped's own model; a hero of the story with no base is not sent (the server refuses it).
+pub fn save_model(ped: u64, rp: bool, base: Option<u64>) -> Result<u64, &'static str> {
+    if rp && let Some(b) = base {
+        return Ok(b);
+    }
+    if crate::lead::Lead::of_model(ped).is_some() {
+        return Err("story_look");
+    }
+    Ok(ped)
+}
+
+/// What the player is told when the look is a hero's.
+pub const STORY_LOOK: &str = "Облик героя сюжета не сохраняется: выберите основу персонажа в редакторе (Home → Персонаж).";
+
 pub fn character(
     model: u64,
     outfit: Option<&[u64]>,
@@ -731,6 +747,18 @@ mod tests {
     }
 
     use super::*;
+
+    /// 22.12: the RP character's look is saved with its base, never with the hero under it.
+    #[test]
+    fn a_look_is_saved_with_its_base_never_as_a_hero() {
+        let lucia = crate::model::key("player_story000_00");
+        let jason = crate::model::key("player_story000_01");
+        let mandy = 0x1234_5678_9ABC_DEF0;
+        assert_eq!(save_model(lucia, true, Some(mandy)), Ok(mandy), "RP: Lucia wearing Mandy's base");
+        assert_eq!(save_model(jason, true, None), Err("story_look"), "a hero with no base");
+        assert_eq!(save_model(lucia, false, Some(mandy)), Err("story_look"), "off RP the base is not this mod's");
+        assert_eq!(save_model(mandy, false, None), Ok(mandy), "an own model as it is");
+    }
 
     #[test]
     fn a_single_player_start_writes_home_its_jason_or_lucia_only() {

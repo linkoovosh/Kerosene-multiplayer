@@ -408,6 +408,12 @@ fn wear(s: &mut State, key: u64, look: i32) {
     }
 }
 
+/// The RP character's base worn now (Kerosene's model changer said `ok`): the model its look is
+/// saved with (the player's own ped stays a hero of the story, which the server refuses).
+pub fn worn_base() -> Option<u64> {
+    state(|s| (s.model_now != 0 && s.model_answer == "ok").then_some(s.model_now))
+}
+
 /// The fiber's: the model to hand Kerosene now, and its look.
 pub fn take_model() -> Option<(u64, i32)> {
     state(|s| {
