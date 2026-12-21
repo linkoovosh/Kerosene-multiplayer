@@ -73,6 +73,11 @@ pub(crate) fn orders_allowed(accounts: Option<crate::account::Accounts>) -> bool
     accounts.is_none_or(|a| a == crate::account::Accounts::Off)
 }
 
+/// Which order may run: every one where orders are allowed; only `hold` under the test switch.
+fn order_allowed_here(order: &str, hold_only: bool) -> bool {
+    !hold_only || order == "hold"
+}
+
 impl StoryDebug {
     unsafe fn thread_ids(hook: &Hook) -> Vec<u64> {
         let mut ids = Vec::new();
@@ -134,7 +139,10 @@ impl StoryDebug {
         let Ok(text) = std::fs::read_to_string(&file) else { return };
         let _ = std::fs::remove_file(&file);
         let accounts = shared.status().account.welcome.as_ref().map(|w| w.accounts);
-        if !orders_allowed(accounts) {
+        // Research only (`LINKOARTS_TEST_ORDERS=1`, never for players): on a server with accounts,
+        // the held teleport alone (a test run moves to the city by it, 21.12); no other order.
+        let hold_only = !orders_allowed(accounts) && crate::places::test_orders();
+        if !orders_allowed(accounts) && !hold_only {
             if !self.said_off {
                 self.said_off = true;
                 log_line(hook, "story_debug: off on a server with accounts");
@@ -145,6 +153,10 @@ impl StoryDebug {
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
             let mut words = line.split_whitespace();
             let order = words.next().unwrap_or_default();
+            if !order_allowed_here(order, hold_only) {
+                log_line(hook, &format!("story_debug: {order}: off on a server with accounts (test orders: hold only)"));
+                continue;
+            }
             let args: Vec<&str> = words.collect();
             let num = |i: usize| args.get(i).and_then(|a| a.parse::<f64>().ok());
             let said = match order {
@@ -374,6 +386,10 @@ mod tests {
     #[test]
     fn the_orders_are_never_obeyed_on_a_server_with_accounts() {
         assert!(orders_allowed(None), "single player, or a server that greets nobody");
+        // On a server with accounts under LINKOARTS_TEST_ORDERS=1: the held teleport only.
+        assert!(order_allowed_here("hold", true));
+        assert!(!order_allowed_here("tp", true) && !order_allowed_here("threads", true));
+        assert!(order_allowed_here("tp", false));
         assert!(orders_allowed(Some(Accounts::Off)), "a host's own server");
         assert!(!orders_allowed(Some(Accounts::Optional)));
         assert!(!orders_allowed(Some(Accounts::Required)));
