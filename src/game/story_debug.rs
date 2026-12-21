@@ -107,12 +107,16 @@ impl StoryDebug {
         ped: Entity,
         now: Instant,
     ) {
-        if !CONFIG.get().is_some_and(|c| c.story_debug) || self.next.is_some_and(|at| now < at) {
+        // Research only: under LINKOARTS_TEST_ORDERS=1 debug.txt is read even with story_debug off
+        // (session 1's city runs, with or without a server, 21.12), for the held teleport alone.
+        let debug_on = CONFIG.get().is_some_and(|c| c.story_debug);
+        let test = crate::places::test_orders();
+        if !(debug_on || test) || self.next.is_some_and(|at| now < at) {
             return;
         }
         self.next = Some(now + Duration::from_millis(500));
         // The threads as they come and go.
-        if self.next_threads.is_none_or(|at| now >= at) {
+        if debug_on && self.next_threads.is_none_or(|at| now >= at) {
             self.next_threads = Some(now + EVERY);
             let ids = unsafe { Self::thread_ids(hook) };
             let new: Vec<u64> = ids.iter().copied().filter(|i| !self.threads.contains(i)).collect();
@@ -141,7 +145,7 @@ impl StoryDebug {
         let accounts = shared.status().account.welcome.as_ref().map(|w| w.accounts);
         // Research only (`LINKOARTS_TEST_ORDERS=1`, never for players): on a server with accounts,
         // the held teleport alone (a test run moves to the city by it, 21.12); no other order.
-        let hold_only = !orders_allowed(accounts) && crate::places::test_orders();
+        let hold_only = test && (!debug_on || !orders_allowed(accounts));
         if !orders_allowed(accounts) && !hold_only {
             if !self.said_off {
                 self.said_off = true;
