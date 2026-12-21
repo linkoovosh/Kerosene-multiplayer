@@ -161,6 +161,13 @@ pub struct Signed {
     pub new: bool,
 }
 
+impl Signed {
+    /// LinkoArts: a moderator or an admin (the server's `staff.rs`): the Home menu's admin panel.
+    pub fn staff(&self) -> bool {
+        self.role == "admin" || self.role == "moderator"
+    }
+}
+
 /// Everything about the server's accounts this game knows, for `status.ini` and F10's orders.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AccountState {
@@ -274,6 +281,19 @@ impl AccountState {
 
     /// `auth_ok`: who this is and their profile.  The character to put on this player's ped,
     /// when it is not the one put on already.
+    /// LinkoArts: `role {role}`: the server changed this account's role (`staff.rs`); it takes at
+    /// once. Whether it is staff now.
+    pub fn role_changed(&mut self, payload: &Value) -> bool {
+        let role = cut(payload.get("role").and_then(Value::as_str).unwrap_or("player"), 20);
+        match self.signed.as_mut() {
+            Some(s) => {
+                s.role = role;
+                s.staff()
+            }
+            None => false,
+        }
+    }
+
     pub fn signed_in(&mut self, payload: &Value) -> Option<Value> {
         self.signed = Some(Signed {
             account: payload.get("account").and_then(Value::as_i64).unwrap_or(0),

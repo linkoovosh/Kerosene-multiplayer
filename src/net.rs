@@ -1426,6 +1426,16 @@ fn handle(
         }
         // LinkoArts: an admin's `tp`.
         // LinkoArts: who of the lobby is in which home (`crate::indoors`).
+        // LinkoArts: the server changed this account's role (`staff.rs`): a moderator's or an
+        // admin's panel at once; no longer staff, the panel's lists are dropped.
+        "role" => {
+            let staff = shared.update_with(|s| s.account.role_changed(&message.payload)).unwrap_or(false);
+            (log)(&format!("multi: role {}", message.payload.get("role").and_then(Value::as_str).unwrap_or("?")));
+            if !staff {
+                crate::admin::clear();
+            }
+            Ok(false)
+        }
         "inside_tags" => {
             crate::indoors::tags(&message.payload, &shared.self_uid());
             Ok(false)
@@ -3070,6 +3080,31 @@ mod tests {
         assert!(text.contains("answer=9:kick:error:admin_failed\nanswer_text=нет такого\n") && text.contains("players_at=5\n"), "{text}");
         handle(&shared, r#"{"v":1,"op":"ok","payload":{"op":"buy","item":"money_m","mur_tokens":50,"daily_left":100}}"#, &mut players, &mut ping, &log).unwrap();
         assert!(account::status_text(&shared.status().account).contains("daily_left=100\n"));
+        crate::admin::clear();
+    }
+
+    #[test]
+    fn a_moderator_named_by_the_server_gets_the_admin_panel_at_once_and_loses_it() {
+        let _one = crate::admin::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::admin::clear();
+        let shared = Shared::new();
+        let log: Log = Arc::new(|_| {});
+        let (mut players, mut ping) = (Vec::new(), 0);
+        shared.update(|s| {
+            s.account.greet(account::Welcome::parse(&json!({ "server": "S", "accounts": "required" })), "k");
+            s.account.signed_in(&json!({ "name": "Linko", "role": "player", "profile": {} }));
+        });
+        let staff = || shared.status().account.signed.as_ref().is_some_and(account::Signed::staff);
+        assert!(!staff());
+        handle(&shared, r#"{"v":1,"op":"role","payload":{"role":"moderator"}}"#, &mut players, &mut ping, &log).unwrap();
+        assert!(staff(), "a moderator: the panel");
+        assert_eq!(shared.status().account.signed.unwrap().role, "moderator");
+        assert!(account::status_text(&shared.status().account).contains("account_role=moderator\n"));
+        handle(&shared, r#"{"v":1,"op":"admin_players","payload":{"at":5,"players":[{"uid":"u1","name":"Оля"}]}}"#, &mut players, &mut ping, &log).unwrap();
+        assert!(crate::admin::status_text(true).contains("players_at=5\n"));
+        handle(&shared, r#"{"v":1,"op":"role","payload":{"role":"player"}}"#, &mut players, &mut ping, &log).unwrap();
+        assert!(!staff());
+        assert!(crate::admin::status_text(true).contains("players_at=\n"), "no longer staff: the lists dropped");
         crate::admin::clear();
     }
 

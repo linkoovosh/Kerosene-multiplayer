@@ -179,8 +179,8 @@ impl Live {
         // LinkoArts: the lobby chat and the notices (`crate::chat`), last.
         text.push_str(&crate::chat::status_text(status.connected));
         text.push_str(&crate::rp::status_text(std::time::Instant::now()));
-        // LinkoArts: an admin's panel (`crate::admin`), for an admin only.
-        let admin = status.connected && status.account.signed.as_ref().is_some_and(|s| s.role == "admin");
+        // LinkoArts: an admin's panel (`crate::admin`), for an admin or a moderator only.
+        let admin = status.connected && status.account.signed.as_ref().is_some_and(crate::account::Signed::staff);
         text.push_str(&crate::admin::status_text(admin));
         let _ = std::fs::write(&self.status, text);
     }
