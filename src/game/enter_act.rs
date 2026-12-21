@@ -23,11 +23,19 @@ const FLOOR_NEAR: f32 = 1.6;
 /// Not let go sooner than this, nor held longer than that.
 const HOLD_LEAST: Duration = Duration::from_millis(600);
 const HOLD_MOST: Duration = Duration::from_secs(9);
+/// No ground at all this long: the player goes back where they stood, never under the map (21.12).
+const HOLD_GIVE_UP: Duration = Duration::from_secs(30);
+/// After letting go: watched this long, and put back on the ground if sunk this far under it.
+const WATCH: Duration = Duration::from_secs(4);
+const SUNK: f32 = 2.0;
+const RESCUES: u8 = 3;
 /// The floor found this long in a row: it is there.
 const STEADY: Duration = Duration::from_millis(250);
 
 struct Held {
     at: crate::indoors::Hold,
+    /// Where the player stood before: where they go back to if no ground is ever found.
+    from: [f32; 3],
     since: Instant,
     floor_since: Option<Instant>,
     /// The rooms at the point, once the game says which.
@@ -37,6 +45,8 @@ struct Held {
 #[derive(Default)]
 pub(super) struct Enter {
     held: Option<Held>,
+    /// Let go on this ground: watched until then, put back on it if sunk (and how many times).
+    watch: Option<([f32; 3], Instant, u8)>,
     /// The rooms kept in memory for the player who is in them.
     pinned: i32,
 }
@@ -61,6 +71,7 @@ impl Enter {
             return;
         }
         if let Some(at) = crate::indoors::take_hold() {
+            let from = unsafe { coords(hook, ped) };
             let over = [at.p[0], at.p[1], at.p[2] + LIFT];
             unsafe {
                 freeze(hook, ped, true);
@@ -72,7 +83,22 @@ impl Enter {
                 unsafe { call(hook, UNPIN_INTERIOR, &[self.pinned as u32 as u64]) };
                 self.pinned = 0;
             }
-            self.held = Some(Held { at, since: now, floor_since: None, rooms: 0 });
+            self.held = Some(Held { at, from, since: now, floor_since: None, rooms: 0 });
+            self.watch = None;
+            return;
+        }
+        // Just let go: never left sunk under the ground it was put on.
+        if self.held.is_none() {
+            if let Some((stand, until, rescues)) = self.watch {
+                let z = unsafe { coords(hook, ped) }[2];
+                if z < stand[2] - LIFT - SUNK && rescues < RESCUES {
+                    unsafe { place(hook, ped, stand) };
+                    log_line(hook, &format!("enter: sank to {z:.1} under the ground at {:.2}: put back on it", stand[2] - LIFT));
+                    self.watch = Some((stand, now + WATCH, rescues + 1));
+                } else if now >= until {
+                    self.watch = None;
+                }
+            }
             return;
         }
         let Some(h) = self.held.as_mut() else { return };
@@ -93,7 +119,11 @@ impl Enter {
         }
         let rooms_ready = h.rooms == 0 || (unsafe { cell(hook, IS_INTERIOR_READY, &[h.rooms as u32 as u64]) }) & 0xFF != 0;
         let loaded = rooms_ready && (unsafe { cell(hook, HAS_COLLISION_LOADED_AROUND_ENTITY, &ped.cells()) }) & 0xFF != 0;
-        let floor = unsafe { ground_from(hook, p, p[2] + LOOK_FROM) }.filter(|g| (g - p[2]).abs() <= FLOOR_NEAR);
+        // The floor at the point (a home's rooms), else the topmost ground from the sky (a street
+        // where the server or a test gave no height: z 0, 21.12).
+        let near = unsafe { ground_from(hook, p, p[2] + LOOK_FROM) };
+        let sky = unsafe { ground_from(hook, p, SKY) };
+        let floor = landing(p[2], near, sky);
         let held = now.duration_since(h.since);
         match (loaded, floor) {
             (true, Some(_)) => {
@@ -102,11 +132,23 @@ impl Enter {
             _ => h.floor_since = None,
         }
         let steady = h.floor_since.is_some_and(|t| now.duration_since(t) >= STEADY);
-        if held < HOLD_LEAST || (!steady && held < HOLD_MOST) {
+        // No ground yet: held on (never let go under the map), and after long enough put back where
+        // the player stood before.
+        if held < HOLD_LEAST || (!steady && held < HOLD_MOST) || (floor.is_none() && held < HOLD_GIVE_UP) {
             unsafe { text(hook, "Загрузка…", 0.5, 0.46, 0.03, ink::TEXT, 1) };
             return;
         }
-        let stand = floor.unwrap_or(p[2]) + LIFT;
+        let Some(ground) = floor else {
+            let back = h.from;
+            unsafe {
+                place(hook, ped, back);
+                freeze(hook, ped, false);
+            }
+            log_line(hook, &format!("enter: no ground at {:.1} {:.1} after {} ms: put back where the player stood ({:.1} {:.1} {:.1})", p[0], p[1], held.as_millis(), back[0], back[1], back[2]));
+            self.held = None;
+            return;
+        };
+        let stand = ground + LIFT;
         unsafe {
             place(hook, ped, [p[0], p[1], stand]);
             if let Some(deg) = h.at.h {
@@ -115,12 +157,36 @@ impl Enter {
             }
             freeze(hook, ped, false);
         }
-        let how = match (steady, floor) {
-            (true, Some(g)) => format!("the floor at {g:.2}"),
-            (false, Some(g)) => format!("the floor at {g:.2}, its collision not said to be in after {} ms", held.as_millis()),
-            (_, None) => format!("no floor found after {} ms: put at the server's height", held.as_millis()),
+        let how = if steady {
+            format!("the ground at {ground:.2}")
+        } else {
+            format!("the ground at {ground:.2}, its collision not said to be in after {} ms", held.as_millis())
         };
         log_line(hook, &format!("enter: let go at {:.1} {:.1} {:.2} ({how})", p[0], p[1], stand));
+        self.watch = Some(([p[0], p[1], stand], now + WATCH, 0));
         self.held = None;
+    }
+}
+
+/// Where to stand for a held move to `z`: the floor near the point (a home's rooms, within
+/// [`FLOOR_NEAR`]), else the topmost ground from the sky when the point is not over it (a street
+/// asked for at z 0); `None`: no ground known there yet, never a height with nothing under it.
+fn landing(z: f32, near: Option<f32>, sky: Option<f32>) -> Option<f32> {
+    near.filter(|g| (g - z).abs() <= FLOOR_NEAR).or(sky.filter(|g| *g > z - FLOOR_NEAR))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 21.12: hold to (x, y, 0) in the city left the player at z 1 under the street and the next
+    /// autosave failed. The street's ground from the sky is taken; a home's floor near the point
+    /// wins over the roof above it; with no ground known the player is not let go there.
+    #[test]
+    fn a_held_move_lands_on_ground_never_under_it() {
+        assert_eq!(landing(0.0, None, Some(2.34)), Some(2.34), "the street, asked for at z 0");
+        assert_eq!(landing(30.0, Some(30.1), Some(55.0)), Some(30.1), "a home's floor under its roof");
+        assert_eq!(landing(0.0, None, None), None, "nothing known: held, then put back");
+        assert_eq!(landing(40.0, None, Some(2.0)), None, "the ground far under a floor not in yet: waited for");
     }
 }

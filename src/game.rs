@@ -6444,7 +6444,11 @@ unsafe fn tick(
     if let Some(p) = shared.take_teleport()
         && ped.valid()
     {
-        unsafe { place(hook, ped, p) };
+        // Held until the ground there is in, never let go under it (`enter_act`, 21.12).
+        let held = crate::indoors::hold(&serde_json::json!({ "p": p, "hold": true, "name": "the server's move" }));
+        if !held {
+            unsafe { place(hook, ped, p) };
+        }
         log_line(hook, "teleport: the server moved this player");
     }
     // LinkoArts: the server put this player on a floor to be waited for (a home's rooms, its door).
