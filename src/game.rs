@@ -5671,6 +5671,7 @@ unsafe fn solo_tick(hook: &Hook, shared: &Shared, cfg: &Config, spawner: &mut cr
     } else {
         shared.set_local(None);
     }
+    unsafe { perks.watch_save(hook, ped) };
     unsafe { perks.tick(hook, cfg, spawner, ped, now) };
     unsafe { lead_tick(hook, shared, ped, now) };
 }
@@ -5805,6 +5806,7 @@ unsafe fn tick(
     made.extend(sync.police_entities());
     part_done(16, &mut part_at);
     // LinkoArts: what the Home menu sold (`crate::perks`): a car, a teleport.
+    unsafe { perks.watch_save(hook, ped) };
     unsafe { perks.tick(hook, cfg, spawner, ped, now) };
     part_done(18, &mut part_at);
     // LinkoArts: the progress kept on the server, and the player put back where they left.

@@ -84,6 +84,17 @@ pub(super) struct PerksAct {
     /// LinkoArts: until when the game's autosave is near (asked for, waiting, being written, and
     /// [`AFTER_SAVE`] after): no putting back starts then, and one under way lets go at once.
     save_near: Option<Instant>,
+    /// LinkoArts: the autosave watch's last pass saw the game saving (a line once per autosave).
+    saving: bool,
+}
+
+/// What the autosave watch does to the player while the game saves (`watch_save`): nothing, or
+/// put on the ground found from the sky when nothing is under the feet (under the world).
+fn under_the_world(z: f32, under_feet: Option<f32>, sky: Option<f32>) -> Option<f32> {
+    match (under_feet, sky) {
+        (None, Some(g)) if g > z + 0.5 => Some(g),
+        _ => None,
+    }
 }
 
 /// After the game's autosave, this long before the player is moved or held (21.12: every failed
@@ -163,7 +174,41 @@ struct Move {
 
 impl PerksAct {
     pub(super) fn new(now: Instant) -> PerksAct {
-        PerksAct { next_world: now, job: None, bought: None, restored: None, service: None, taking: None, save_near: None }
+        PerksAct { next_world: now, job: None, bought: None, restored: None, service: None, taking: None, save_near: None, saving: false }
+    }
+
+    /// LinkoArts, the owner (21.12): «нужно что-то делать с этими автосохранениями». Every pass:
+    /// while the game's autosave is asked for, waiting or being written, the player (and the car
+    /// they sit in) is never frozen, a move under way lets go (`tick`), and a player under the
+    /// world is put on the ground from the sky; nothing else is moved meanwhile. A line once per
+    /// autosave.
+    pub(super) unsafe fn watch_save(&mut self, hook: &Hook, ped: Entity) {
+        let busy = unsafe { autosave_busy(hook) };
+        if !busy || !ped.valid() || !unsafe { exists(hook, ped) } {
+            self.saving = busy && self.saving;
+            if !busy {
+                self.saving = false;
+            }
+            return;
+        }
+        let car = unsafe { vehicle_in(hook, ped) };
+        for e in car.into_iter().chain([ped]) {
+            unsafe { freeze(hook, e, false) };
+        }
+        let at = unsafe { coords(hook, ped) };
+        let mut fixed = String::new();
+        if car.is_none() {
+            let under_feet = unsafe { ground_from(hook, [at[0], at[1], 0.0], at[2] + 2.0) };
+            let sky = unsafe { ground_from(hook, [at[0], at[1], 0.0], SKY) };
+            if let Some(g) = under_the_world(at[2], under_feet, sky) {
+                unsafe { place(hook, ped, [at[0], at[1], g + 0.5]) };
+                fixed = format!("; under the world at z {:.1}: put on the ground at {:.1}", at[2], g);
+            }
+        }
+        if !self.saving || !fixed.is_empty() {
+            log_line(hook, &format!("autosave watch: the game saves; the player not held ({:.0}, {:.0}, {:.0}){fixed}", at[0], at[1], at[2]));
+        }
+        self.saving = true;
     }
 
     /// Whether a purchase or a putting back is under way.
@@ -805,6 +850,17 @@ mod tests {
 #[cfg(test)]
 mod save_near_tests {
     use super::*;
+
+    #[test]
+    fn a_player_under_the_world_is_put_on_the_ground_while_the_game_saves() {
+        // Nothing under the feet, the street above: on the street.
+        assert_eq!(under_the_world(-0.2, None, Some(2.3)), Some(2.3));
+        // A floor under the feet (a home under its roof): left there.
+        assert_eq!(under_the_world(30.0, Some(30.0), Some(55.0)), None);
+        // Nothing known, or already over the ground: left there.
+        assert_eq!(under_the_world(0.0, None, None), None);
+        assert_eq!(under_the_world(5.0, None, Some(4.8)), None);
+    }
 
     #[test]
     fn no_move_while_the_autosave_is_near_and_ten_seconds_after() {
