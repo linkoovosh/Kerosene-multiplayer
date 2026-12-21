@@ -4,7 +4,7 @@
 //! The build's orders (`Multi\command.ini`): `admin_refresh` asks the server for the players and
 //! the reports (`admin_players {}`, `admin_reports { limit: 50 }`); `admin_do cmd= uid= arg=
 //! text=` is one of the panel's actions (`kick`, `ban`, `mute`, `unmute`, `warn`, `goto`,
-//! `resolve`) as `admin { cmd, args }`. What came back is written to `status.ini` for the build:
+//! `resolve`, `revive`) as `admin { cmd, args }`. What came back is written to `status.ini` for the build:
 //!
 //! ```ini
 //! [admin]
@@ -35,6 +35,8 @@ const CMDS: &[(&str, &[&str])] = &[
     ("warn", &[]),
     ("goto", &[]),
     ("resolve", &[]),
+    // The RP server's `revive` (`staff.rs`, 22.12): up at once from a knock-out, healed, no bill.
+    ("revive", &[]),
 ];
 
 /// The most players and reports written.
@@ -219,6 +221,7 @@ mod tests {
         assert_eq!(payload("kick", "u1", "2h", ""), Err("bad_arg".into()));
         assert_eq!(payload("warn", "u1", "", " "), Err("bad_text".into()));
         assert_eq!(payload("money", "u1", "", ""), Err("bad_cmd".into()));
+        assert_eq!(payload("revive", "u1", "", ""), Ok(json!({ "cmd": "revive", "args": ["u1"] })));
         assert_eq!(payload("goto", "", "", ""), Err("bad_uid".into()));
     }
 
