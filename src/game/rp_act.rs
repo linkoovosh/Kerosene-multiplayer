@@ -157,6 +157,11 @@ pub(super) struct RpAct {
     areas: Vec<(crate::rppanel::Mark, u32)>,
     /// Research only (`try_on`): the try icons laid out once in rows east of the player.
     tried_grid: bool,
+    /// Research only: where the grid starts, its blips now, the page on the map, when the next comes.
+    grid_origin: Option<[f32; 2]>,
+    grid_blips: Vec<u32>,
+    grid_page: usize,
+    grid_next: Option<Instant>,
     /// Research only (`name_try_after`): when to try naming the grid's first blip, and that blip.
     name_try: Option<(Instant, u32)>,
     next_marks: Option<Instant>,
@@ -205,6 +210,10 @@ fn grid_icons() -> Vec<(String, u32)> {
         Some(text) => grid_parse(&text),
         None => TRY_ICONS.iter().flat_map(|(_, l)| l.iter()).map(|n| (n.to_string(), crate::model::joaat(n))).collect(),
     }
+}
+
+fn grid_env(key: &str) -> Option<usize> {
+    std::env::var(key).ok()?.trim().parse().ok()
 }
 
 fn grid_parse(text: &str) -> Vec<(String, u32)> {
@@ -405,6 +414,7 @@ impl RpAct {
         if now < since + MARKS_AFTER {
             return;
         }
+        unsafe { self.grid(hook, now) };
         // LinkoArts: and this officer's department's polygons, dotted along their edges (`crate::depts`).
         let areas: Vec<_> = crate::rppanel::marks().into_iter().filter(|m| m.radius.is_some()).chain(crate::depts::zone_marks()).collect();
         if areas.len() != self.areas.len() || areas.iter().zip(&self.areas).any(|(w, (m, _))| w != m) {
@@ -469,31 +479,61 @@ impl RpAct {
             Ok(()) => log_line(hook, &format!("rp: {} mark names written for the build ({})", text.lines().count(), if labels_on() { "named on the map" } else { "the build's text hook is off: not named" })),
             Err(e) => log_line(hook, &format!("rp: the mark names not written: {e}")),
         }
-        // Research only: every try icon once, a row a kind (hospital, hotel, police), 40 m apart
-        // east of the player, in the list's order: one look at the map says which draw.
-        if try_on()
-            && !self.tried_grid
-            && let Some(me) = crate::places::me()
-        {
-            self.tried_grid = true;
-            // The places' own style: drawn on the pause map far off (friendly is not, 21.12).
-            let style = u64::from(crate::model::joaat(mark_style("business").0));
-            for (n, (name, hash)) in grid_icons().into_iter().enumerate() {
-                let (row, col) = (n / GRID_ROW, n % GRID_ROW);
-                let at = [me[0] + GRID_STEP * (col as f32 + 1.0), me[1] - GRID_STEP * row as f32, 0.0];
-                let [xy, z] = pack(at);
-                let blip = unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) } as u32;
-                if blip != 0 {
-                    unsafe { call(hook, SET_BLIP_SPRITE, &[u64::from(blip), u64::from(hash), 0]) };
-                    if n == 0
-                        && let Some(after) = name_try_after()
-                    {
-                        self.name_try = Some((now + after, blip));
-                    }
-                }
-                log_line(hook, &format!("rp: icon grid #{} {name} {hash:08x} row {} col {} at {:.0} {:.0} blip {blip}", n + 1, row + 1, col + 1, at[0], at[1]));
-            }
+    }
+
+    /// Research only (`LINKOARTS_BLIP_TRY=1`): the grid of icons, 16 a row, 40 m apart, east and
+    /// south of where the player first stood; a page at a time (`LINKOARTS_BLIP_GRID_PAGE`, all when
+    /// unset), the next laid every `LINKOARTS_BLIP_GRID_EVERY` seconds in place of the last, so all
+    /// the game's 1608 icons are seen in one run (21.12). Each icon logged with its number.
+    unsafe fn grid(&mut self, hook: &Hook, now: Instant) {
+        if !try_on() {
+            return;
         }
+        let first = !self.tried_grid;
+        if !first && self.grid_next.is_none_or(|t| now < t) {
+            return;
+        }
+        let Some(origin) = self.grid_origin.or_else(|| crate::places::me().map(|m| [m[0], m[1]])) else { return };
+        self.grid_origin = Some(origin);
+        let icons = grid_icons();
+        let per = grid_env("LINKOARTS_BLIP_GRID_PAGE").filter(|&n| n > 0).unwrap_or(icons.len().max(1));
+        let pages = icons.len().div_ceil(per).max(1);
+        if !first {
+            self.grid_page += 1;
+        }
+        if self.grid_page >= pages {
+            self.grid_next = None;
+            log_line(hook, "rp: icon grid: every page shown");
+            return;
+        }
+        self.tried_grid = true;
+        for blip in self.grid_blips.drain(..) {
+            let held: [u64; 2] = [u64::from(blip), 0];
+            unsafe { call(hook, REMOVE_BLIP, &[held.as_ptr() as u64]) };
+        }
+        let from = self.grid_page * per;
+        let to = (from + per).min(icons.len());
+        log_line(hook, &format!("rp: icon grid page {} of {pages}: #{}..#{}", self.grid_page + 1, from + 1, to));
+        // The places' own style: drawn on the pause map far off (friendly is not, 21.12).
+        let style = u64::from(crate::model::joaat(mark_style("business").0));
+        for (k, (name, hash)) in icons[from..to].iter().enumerate() {
+            let n = from + k;
+            let (row, col) = (k / GRID_ROW, k % GRID_ROW);
+            let at = [origin[0] + GRID_STEP * (col as f32 + 1.0), origin[1] - GRID_STEP * row as f32, 0.0];
+            let [xy, z] = pack(at);
+            let blip = unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) } as u32;
+            if blip != 0 {
+                unsafe { call(hook, SET_BLIP_SPRITE, &[u64::from(blip), u64::from(*hash), 0]) };
+                self.grid_blips.push(blip);
+                if n == 0
+                    && let Some(after) = name_try_after()
+                {
+                    self.name_try = Some((now + after, blip));
+                }
+            }
+            log_line(hook, &format!("rp: icon grid #{} {name} {hash:08x} row {} col {} at {:.0} {:.0} blip {blip}", n + 1, row + 1, col + 1, at[0], at[1]));
+        }
+        self.grid_next = grid_env("LINKOARTS_BLIP_GRID_EVERY").filter(|&s| s > 0).map(|s| now + Duration::from_secs(s as u64));
     }
 
     unsafe fn unarea(&mut self, hook: &Hook) {
