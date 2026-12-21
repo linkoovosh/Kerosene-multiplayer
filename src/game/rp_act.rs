@@ -212,6 +212,13 @@ fn grid_icons() -> Vec<(String, u32)> {
     }
 }
 
+/// Where a page's icon goes: column by column east, row by row south, the page centred on `origin`.
+fn grid_at(origin: [f32; 2], cols: usize, rows: usize, row: usize, col: usize) -> [f32; 3] {
+    let x = origin[0] + GRID_STEP * (col as f32 - (cols as f32 - 1.0) / 2.0);
+    let y = origin[1] + GRID_STEP * ((rows as f32 - 1.0) / 2.0 - row as f32);
+    [x, y, 0.0]
+}
+
 fn grid_env(key: &str) -> Option<usize> {
     std::env::var(key).ok()?.trim().parse().ok()
 }
@@ -511,6 +518,10 @@ impl RpAct {
             let held: [u64; 2] = [u64::from(blip), 0];
             unsafe { call(hook, REMOVE_BLIP, &[held.as_ptr() as u64]) };
         }
+        // `LINKOARTS_BLIP_GRID_COLS` a row, the page centred on where the player stood (it falls
+        // between four icons): the whole page in one look at the map as it opens.
+        let cols = grid_env("LINKOARTS_BLIP_GRID_COLS").filter(|&c| c > 0).unwrap_or(GRID_ROW);
+        let rows = per.div_ceil(cols).max(1);
         let from = self.grid_page * per;
         let to = (from + per).min(icons.len());
         log_line(hook, &format!("rp: icon grid page {} of {pages}: #{}..#{}", self.grid_page + 1, from + 1, to));
@@ -518,8 +529,8 @@ impl RpAct {
         let style = u64::from(crate::model::joaat(mark_style("business").0));
         for (k, (name, hash)) in icons[from..to].iter().enumerate() {
             let n = from + k;
-            let (row, col) = (k / GRID_ROW, k % GRID_ROW);
-            let at = [origin[0] + GRID_STEP * (col as f32 + 1.0), origin[1] - GRID_STEP * row as f32, 0.0];
+            let (row, col) = (k / cols, k % cols);
+            let at = grid_at(origin, cols, rows, row, col);
             let [xy, z] = pack(at);
             let blip = unsafe { cell(hook, BLIP_ADD_FOR_COORDS, &[style, xy, z]) } as u32;
             if blip != 0 {
@@ -854,6 +865,18 @@ mod tests {
         assert!(text.contains("=Курьерская служба\n"));
         assert_ne!(label_hash("Больница"), crate::model::joaat("Больница"), "never a game label's own hash");
         assert!(!labels_on(), "names on the map only when the build says its hook is in");
+    }
+
+    /// A page of the grid is centred on the player: 20 columns by 12 rows, first top-left, last
+    /// bottom-right, nobody under the player.
+    #[test]
+    fn the_icon_grid_page_is_centred_on_the_player() {
+        let o = [100.0, 200.0];
+        let first = grid_at(o, 20, 12, 0, 0);
+        let last = grid_at(o, 20, 12, 11, 19);
+        assert_eq!([first[0], first[1]], [100.0 - 9.5 * GRID_STEP, 200.0 + 5.5 * GRID_STEP]);
+        assert_eq!([last[0], last[1]], [100.0 + 9.5 * GRID_STEP, 200.0 - 5.5 * GRID_STEP]);
+        assert_eq!(first[0] + last[0], 2.0 * o[0]);
     }
 
     /// The research grid's list: names hashed, hashes taken as they are, comments and blanks left out.
