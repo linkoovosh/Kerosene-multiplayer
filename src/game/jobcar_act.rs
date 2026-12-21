@@ -191,7 +191,7 @@ impl JobCarAct {
 
     /// Those to go are deleted, each once the player is not in it.
     unsafe fn let_go(&mut self, hook: &Hook, ped: Entity) {
-        if self.leaving.is_empty() {
+        if self.leaving.is_empty() || !crate::savewatch::may_change(Instant::now()) {
             return;
         }
         let own = unsafe { vehicle_in(hook, ped) };
@@ -218,6 +218,12 @@ impl JobCarAct {
         let me = unsafe { coords(hook, ped) };
         // Far from the place (the player left the depot): it waits for them.
         if flat2(m.car.at, me) > WAIT_FAR {
+            m.since = now;
+            return false;
+        }
+        // Not while the game's autosave may come (`crate::savewatch`): made in its quiet, the wait
+        // not counted against MAKE_MOST.
+        if !crate::savewatch::may_change(now) {
             m.since = now;
             return false;
         }

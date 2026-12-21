@@ -61,6 +61,30 @@ fn state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(g.get_or_insert_with(State::default))
 }
 
+/// When anything under `path` was last written: a file's own time, a folder's newest file's
+/// (the save's `SARC0015~…` is a folder of versions, `v2\…`, whose own time does not move when
+/// a file inside is written again; 21.12: a piece put on 43 s after a save for that).
+fn newest(path: &Path) -> Option<SystemTime> {
+    fn walk(p: &Path, depth: usize) -> Option<SystemTime> {
+        let m = std::fs::metadata(p).ok()?;
+        if m.is_file() {
+            return m.modified().ok();
+        }
+        let mut best = m.modified().ok();
+        if depth > 0
+            && let Ok(list) = std::fs::read_dir(p)
+        {
+            for e in list.flatten() {
+                if let Some(t) = walk(&e.path(), depth - 1) {
+                    best = Some(best.map_or(t, |b| b.max(t)));
+                }
+            }
+        }
+        best
+    }
+    walk(path, 4)
+}
+
 /// The newest `SARC0015~…` under `dir` (at most [`DEPTH`] deep), in a `saves-<profile>` folder when
 /// a profile is named.
 fn find(dir: &Path, profile: Option<&str>) -> Option<PathBuf> {
@@ -69,13 +93,12 @@ fn find(dir: &Path, profile: Option<&str>) -> Option<PathBuf> {
         for e in list.flatten() {
             let p = e.path();
             let Ok(t) = e.file_type() else { continue };
-            if t.is_dir() {
-                if depth > 0 {
-                    walk(&p, depth - 1, want, best);
-                }
-            } else if e.file_name().to_string_lossy().starts_with("SARC0015~")
+            if t.is_dir() && !e.file_name().to_string_lossy().starts_with("SARC0015~") && depth > 0 {
+                walk(&p, depth - 1, want, best);
+            }
+            if e.file_name().to_string_lossy().starts_with("SARC0015~")
                 && (want.is_empty() || p.to_string_lossy().to_lowercase().contains(want))
-                && let Ok(m) = e.metadata().and_then(|m| m.modified())
+                && let Some(m) = newest(&p)
                 && best.as_ref().is_none_or(|(b, _)| m > *b)
             {
                 *best = Some((m, p));
@@ -104,10 +127,21 @@ pub fn dress_now(placed: bool, now: Instant) -> bool {
             {
                 s.file = find(Path::new(&dir), crate::saves::profile().as_deref());
             }
-            s.written = s.file.as_ref().and_then(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok());
+            s.written = s.file.as_ref().and_then(|f| newest(f));
         }
         let age = s.written.map(|w| SystemTime::now().duration_since(w).unwrap_or_default());
         may_dress(age, now.duration_since(since), s.piece_at.map(|t| now.duration_since(t)))
+    })
+}
+
+/// The fiber: whether the world may be changed around the player now (the work vehicle made or
+/// taken away): the quiet of the autosave's minute, as for a piece, without the pieces' gap. Not
+/// in the world yet (no [`dress_now`] seen it): yes.
+pub fn may_change(now: Instant) -> bool {
+    state(|s| {
+        let Some(since) = s.world_since else { return true };
+        let age = s.written.map(|w| SystemTime::now().duration_since(w).unwrap_or_default());
+        may_dress(age, now.duration_since(since), None)
     })
 }
 
@@ -138,6 +172,19 @@ mod tests {
         // No file: the first 90 s in the world.
         assert!(!may_dress(None, S(80), None));
         assert!(may_dress(None, S(90), None));
+    }
+
+    #[test]
+    fn a_save_folders_time_is_its_newest_files() {
+        let root = std::env::temp_dir().join(format!("savewatch-newest-{}", std::process::id()));
+        let v = root.join("SARC0015~f3ad35e1a05a7da0").join("v2");
+        std::fs::create_dir_all(&v).unwrap();
+        std::fs::write(v.join("blob"), b"x").unwrap();
+        let t = newest(&root.join("SARC0015~f3ad35e1a05a7da0")).unwrap();
+        let file_t = std::fs::metadata(v.join("blob")).unwrap().modified().unwrap();
+        assert!(t >= file_t);
+        assert!(newest(&root.join("none")).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
