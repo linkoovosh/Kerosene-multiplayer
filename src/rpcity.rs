@@ -233,6 +233,11 @@ pub fn is_cuffed() -> bool {
     state(|s| s.cuffed.is_some())
 }
 
+/// The taxi ride this player is in now (`crate::game`'s city passenger), if any.
+pub fn taxi_ride() -> Option<Taxi> {
+    state(|s| s.taxi.clone())
+}
+
 /// `taxi {state, id, passenger: {uid, name}, driver: {uid, name} | null, pos, fare?, message?,
 /// tariff?, tariff_title?, npc?, to?, place?, rate?}`; `me`: this player's RP name (which side of it
 /// they are). A ride for the city (`npc`) is always this player's to drive; its `riding` and `done`

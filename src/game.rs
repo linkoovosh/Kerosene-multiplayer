@@ -35,6 +35,7 @@ mod nitro_act;
 mod police_act;
 mod crime_act;
 mod jobcar_act;
+mod taxi_act;
 mod places_act;
 mod ranks_act;
 mod convoy_act;
@@ -2914,6 +2915,8 @@ static CRIME: Mutex<Option<crime_act::CrimeAct>> = Mutex::new(None);
 static HOST: Mutex<Option<host_act::HostAct>> = Mutex::new(None);
 /// LinkoArts: a civil job's work vehicle and repairs (`jobcar_act`).
 static JOBCAR: Mutex<Option<jobcar_act::JobCarAct>> = Mutex::new(None);
+/// LinkoArts: the city's taxi passenger (`taxi_act`).
+static TAXI: Mutex<Option<taxi_act::TaxiAct>> = Mutex::new(None);
 
 /// The copies made hurtable, the last hit on us (who, when), whether we were dead.
 #[derive(Default)]
@@ -5835,6 +5838,11 @@ unsafe fn tick(
         let jobcar = jobcar.get_or_insert_with(Default::default);
         unsafe { jobcar.tick(hook, spawner, ped, now) };
         own.extend(jobcar.made());
+    }
+    if let Ok(mut taxi) = TAXI.lock() {
+        let taxi = taxi.get_or_insert_with(Default::default);
+        unsafe { taxi.tick(hook, spawner, ped, now) };
+        own.extend(taxi.made());
     }
     unsafe { lead_tick(hook, shared, ped, now) };
     // LinkoArts: the veil over a place still loading after the way in or a move (`crate::veil`).
