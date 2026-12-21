@@ -509,9 +509,9 @@ impl RpAct {
             self.grid_page += 1;
         }
         if self.grid_page >= pages {
-            self.grid_next = None;
-            log_line(hook, "rp: icon grid: every page shown");
-            return;
+            // Round again from the first: a page missed on the map comes back (21.12).
+            self.grid_page = 0;
+            log_line(hook, "rp: icon grid: every page shown, from the first again");
         }
         self.tried_grid = true;
         for blip in self.grid_blips.drain(..) {
