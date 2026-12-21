@@ -764,7 +764,7 @@ mod tests {
 
     #[test]
     fn driven_up_to_the_shifts_point_its_whole_radius_counts() {
-        let p = Place { id: "job".into(), kind: "job".into(), name: String::new(), sign: String::new(), at: [0.0, 0.0], z: None, radius: 12.0, kind_title: String::new(), use_: None, reach: None };
+        let p = Place { id: "job".into(), kind: "job".into(), name: String::new(), sign: String::new(), at: [0.0, 0.0], z: None, radius: 12.0, kind_title: String::new(), use_: None, reach: None, btype: String::new() };
         // On foot: the key's own reach.
         assert_eq!(reach_here(&p, true, false), ACT_RADIUS);
         // In a car at the shift's point: the point's radius (the server's 12 m).
