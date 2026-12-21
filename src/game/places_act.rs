@@ -221,6 +221,13 @@ fn reach_of(p: &Place) -> f32 {
     p.reach.unwrap_or_else(|| p.radius.min(ACT_RADIUS))
 }
 
+/// LinkoArts: how near the key works here: driven up to the shift's point (a courier's van at
+/// the door, 21.12: stopped 5-8 m off), the whole of the point's radius, as the server takes it;
+/// else [`reach_of`]. A point done on foot still says «Выйдите из машины» (`key`).
+fn reach_here(p: &Place, shift_point: bool, riding: bool) -> f32 {
+    if shift_point && riding { p.radius.max(reach_of(p)) } else { reach_of(p) }
+}
+
 /// How far over or under it: a place with a `reach` is wide (a burning forecourt, a crash on a
 /// slope), so a storey's height is not asked of it.
 fn height_of(p: &Place) -> f32 {
@@ -431,6 +438,7 @@ impl PlacesAct {
         near.sort_by(|a, b| b.0.total_cmp(&a.0));
         self.signs.retain(|id, _| near.iter().any(|(_, p)| p.id == *id));
         let ignore = unsafe { vehicle_in(hook, ped) }.unwrap_or(ped);
+        let riding = ignore != ped;
         let mut probes = 0;
         let mut inside: Option<(f32, Place)> = None;
         for (d, p) in &near {
@@ -503,7 +511,12 @@ impl PlacesAct {
             } else {
                 sight.alpha = 0.0;
             }
-            if p.use_.is_some() && *d <= reach_of(p) && (me[2] - z).abs() < height_of(p) && inside.as_ref().is_none_or(|(dd, q)| nearer(p, *d, q, *dd)) {
+            let shift_point = job.as_ref().is_some_and(|j| j.id == p.id);
+            if p.use_.is_some()
+                && *d <= reach_here(p, shift_point, riding)
+                && (me[2] - z).abs() < height_of(p)
+                && inside.as_ref().is_none_or(|(dd, q)| nearer(p, *d, q, *dd))
+            {
                 inside = Some((*d, p.clone()));
             }
         }
@@ -747,5 +760,16 @@ mod tests {
         assert_eq!(lowest_ground(&[5.0, -40.0], None), Some(5.0));
         assert_eq!(lowest_ground(&[30.0, 2.0], Some(30.2)), Some(30.0), "a rooftop helipad the player stands on");
         assert_eq!(lowest_ground(&[], None), None);
+    }
+
+    #[test]
+    fn driven_up_to_the_shifts_point_its_whole_radius_counts() {
+        let p = Place { id: "job".into(), kind: "job".into(), name: String::new(), sign: String::new(), at: [0.0, 0.0], z: None, radius: 12.0, kind_title: String::new(), use_: None, reach: None };
+        // On foot: the key's own reach.
+        assert_eq!(reach_here(&p, true, false), ACT_RADIUS);
+        // In a car at the shift's point: the point's radius (the server's 12 m).
+        assert_eq!(reach_here(&p, true, true), 12.0);
+        // Any other place: not from a car.
+        assert_eq!(reach_here(&p, false, true), ACT_RADIUS);
     }
 }
