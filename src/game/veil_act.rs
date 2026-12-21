@@ -97,8 +97,9 @@ impl VeilAct {
             }
             let scene_in = self.scene && (!scene_on || scene_loaded || scene_late);
             ready = collision && scene_in;
-            // Held up only while there is nothing under the feet, and only for the first moments.
-            let freeze = !collision && now.duration_since(v.since) < FREEZE_MOST;
+            // Never held up any more (21.12: a frozen player when the game's first autosave came
+            // made it fail); the screen stays dark instead until the ground is in.
+            let freeze = false && !collision && now.duration_since(v.since) < FREEZE_MOST;
             if freeze != self.frozen {
                 self.frozen = freeze;
                 let [a, b] = ped.cells();

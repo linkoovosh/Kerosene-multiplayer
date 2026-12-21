@@ -21,6 +21,10 @@ use super::*;
 use crate::perks::{self, Act, Grant, Kind};
 
 mod nid {
+    /// The game's autosave: asked for, waiting, being written (session 3's S3TRACE, 20.12).
+    pub const AUTOSAVE_QUEUED: u64 = 0x0F62_045B_14D3_B3B1;
+    pub const AUTOSAVE_PENDING: u64 = 0xCAF5_A18E_7A23_4107;
+    pub const AUTOSAVE_IN_PROGRESS: u64 = 0xF5B0_5E48_C919_637E;
     pub const IS_WAYPOINT_ACTIVE: u64 = 0x3954_A11B_DFD4_E440;
     /// `_GET_WAYPOINT_COORDS`: a Vector3 (x, y in one cell, z in the next).
     pub const GET_WAYPOINT_COORDS: u64 = 0x3C08_78C4_D64C_F2F8;
@@ -77,6 +81,26 @@ pub(super) struct PerksAct {
     /// (the player put out of it first) since when.
     service: Option<Entity>,
     taking: Option<(Entity, Instant)>,
+    /// LinkoArts: until when the game's autosave is near (asked for, waiting, being written, and
+    /// [`AFTER_SAVE`] after): no putting back starts then, and one under way lets go at once.
+    save_near: Option<Instant>,
+}
+
+/// After the game's autosave, this long before the player is moved or held (21.12: every failed
+/// autosave was the entry's first, 25–60 s after a spawn with the veil and «putting back»).
+const AFTER_SAVE: Duration = Duration::from_secs(10);
+
+/// Whether the game's autosave is asked for, waiting or being written now.
+unsafe fn autosave_busy(hook: &Hook) -> bool {
+    [nid::AUTOSAVE_QUEUED, nid::AUTOSAVE_PENDING, nid::AUTOSAVE_IN_PROGRESS]
+        .into_iter()
+        .any(|n| unsafe { cell(hook, n, &[]) } & 0xFF != 0)
+}
+
+/// Whether the autosave is near at `now`, given until when it was last seen (`near`).
+fn save_near(busy: bool, near: Option<Instant>, now: Instant) -> (bool, Option<Instant>) {
+    let near = if busy { Some(now + AFTER_SAVE) } else { near.filter(|t| now < *t) };
+    (near.is_some(), near)
 }
 
 struct Job {
@@ -139,7 +163,7 @@ struct Move {
 
 impl PerksAct {
     pub(super) fn new(now: Instant) -> PerksAct {
-        PerksAct { next_world: now, job: None, bought: None, restored: None, service: None, taking: None }
+        PerksAct { next_world: now, job: None, bought: None, restored: None, service: None, taking: None, save_near: None }
     }
 
     /// Whether a purchase or a putting back is under way.
@@ -162,6 +186,12 @@ impl PerksAct {
         now: Instant,
     ) -> bool {
         if self.job.is_some() {
+            return false;
+        }
+        // Not while the game's autosave is near: asked again on a later pass.
+        let (near, until) = save_near(unsafe { autosave_busy(hook) }, self.save_near, now);
+        self.save_near = until;
+        if near {
             return false;
         }
         let work = Work::Move(unsafe { begin_move(hook, ped, p, exact, heading, now) });
@@ -211,6 +241,24 @@ impl PerksAct {
             return;
         }
         let Some(mut job) = self.job.take() else { return };
+        // The game's autosave come while the player is held up: let go where it was to go, at once
+        // (a held, frozen player when the game saves: the autosave failed and the game stopped).
+        let (near, until) = save_near(unsafe { autosave_busy(hook) }, self.save_near, now);
+        self.save_near = until;
+        if near
+            && let Work::Move(go) = &job.work
+            && unsafe { exists(hook, go.mover) }
+        {
+            unsafe {
+                place(hook, go.mover, go.landed);
+                let_go(hook, go.mover);
+            }
+            log_line(hook, "perks: putting back let go at once: the game's autosave is near");
+            if job.grant.is_none() {
+                self.restored = Some(Ok(()));
+            }
+            return;
+        }
         let outcome = if !ped.valid() || unsafe { dead_or_dying(hook, ped) } {
             Some(Err("not_in_world"))
         } else if now.duration_since(job.since) > JOB_MOST {
@@ -751,5 +799,22 @@ mod tests {
         let total: u64 = STEPS.iter().map(|s| s.1).sum();
         assert!(Duration::from_millis(total) < GROUND_BUDGET, "two laps at most");
         assert!(GROUND_BUDGET + SETTLE_MAX + WATCH < JOB_MOST);
+    }
+}
+
+#[cfg(test)]
+mod save_near_tests {
+    use super::*;
+
+    #[test]
+    fn no_move_while_the_autosave_is_near_and_ten_seconds_after() {
+        let t = Instant::now();
+        assert_eq!(save_near(false, None, t), (false, None));
+        let (near, until) = save_near(true, None, t);
+        assert!(near);
+        assert_eq!(until, Some(t + AFTER_SAVE));
+        // Over: still near for its ten seconds, then not.
+        assert!(save_near(false, until, t + Duration::from_secs(9)).0);
+        assert_eq!(save_near(false, until, t + AFTER_SAVE), (false, None));
     }
 }
