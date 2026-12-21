@@ -5614,9 +5614,6 @@ unsafe fn lead_tick(hook: &Hook, shared: &Shared, ped: Entity, now: Instant) {
             crate::rpstart::model_done(false, why);
         }
     }
-    // A uniform's wardrobe pieces wait for the entry's first autosave and the quiet of the minute
-    // (`crate::savewatch`): asked for while the game saved, the save failed (0.49.7, 21.12).
-    let may_dress = crate::savewatch::dress_now(placed && !in_vehicle, Instant::now());
     // Its tattoos and hairstyle: one wardrobe piece a pass (Kerosene's `wear_item`).
     if placed
         && !in_vehicle
@@ -5626,11 +5623,11 @@ unsafe fn lead_tick(hook: &Hook, shared: &Shared, ped: Entity, now: Instant) {
         if let Err(why) = crate::addon::wear_item(item, on) {
             crate::rpstart::item_done(false, why);
         }
-    } else if may_dress
+    } else if placed
+        && !in_vehicle
         && let Some((item, on)) = crate::uniform::step_items(crate::lead::now(), crate::addon::items_supported())
     {
         // A uniform without Modmee: its wardrobe pieces, one a pass (`crate::uniform`).
-        crate::savewatch::dressed(Instant::now());
         log_line(hook, &format!("uniform: the piece {item:08X} {} (Kerosene's wardrobe)", if on { "on" } else { "off" }));
         if let Err(why) = crate::addon::wear_uniform_piece(item, on) {
             crate::uniform::piece_done(false, why);
