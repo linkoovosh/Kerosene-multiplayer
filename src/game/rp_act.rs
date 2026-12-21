@@ -320,6 +320,10 @@ fn labels_text<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     lines.iter().map(|(h, n)| format!("{h:08X}={n}\n")).collect()
 }
 
+/// Words other marks name their blips by (`la_mark_` + words, as the places'): written into
+/// `text_labels.txt` with the places' names so the build has them too.
+const EXTRA_LABELS: [&str; 1] = [super::taxi_act::MARK_NAME];
+
 /// The places' marks on the map: on unless `LINKOARTS_PLACE_BLIPS=0` (a bisect switch, 21.12).
 fn place_blips_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -553,7 +557,8 @@ impl RpAct {
         self.next_blips_check = Some(now + BLIPS_CHECK);
         log_line(hook, &format!("rp: marked on the map: {shown} of {} places ({kept} kept, {put} put, {gone} taken off)", self.marks.len()));
         let names: Vec<String> = self.marks.iter().map(|(m, _)| mark_name(m)).collect();
-        let text = labels_text(names.iter().map(String::as_str));
+        // And the other marks' own words named by hash (the taxi's waiting passenger, 21.12).
+        let text = labels_text(names.iter().map(String::as_str).chain(EXTRA_LABELS.iter().copied()));
         match write_labels(&text) {
             Ok(()) => log_line(hook, &format!("rp: {} mark names written for the build ({})", text.lines().count(), if labels_on() { "named on the map" } else { "the build's text hook is off: not named" })),
             Err(e) => log_line(hook, &format!("rp: the mark names not written: {e}")),
@@ -935,6 +940,9 @@ mod tests {
             assert_eq!(u32::from_str_radix(h, 16).unwrap(), label_hash(w));
         }
         assert!(text.contains("=Курьерская служба\n"));
+        // The taxi's waiting passenger is named the same way (its hash as taxi_act asks for).
+        let with = labels_text(["Больница"].into_iter().chain(EXTRA_LABELS.iter().copied()));
+        assert!(with.contains(&format!("{:08X}=Пассажир\n", label_hash("Пассажир"))), "{with}");
         assert_ne!(label_hash("Больница"), crate::model::joaat("Больница"), "never a game label's own hash");
         assert!(!labels_on(), "names on the map only when the build says its hook is in");
     }
