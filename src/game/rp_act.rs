@@ -52,59 +52,88 @@ const REMOVE_BLIP: u64 = 0xB855_5AB5_0D3C_3625;
 const DOES_BLIP_EXIST: u64 = 0xBF7F_4C4E_327D_05E8;
 /// A mark's style and icon by its kind (`crate::rp::marks`, `crate::places::map_kind`): styles and
 /// icons Kerosene saw drawing in game (`visuals.cpp`, `kBlipStyles`, `kBlipIcons`).
+// LinkoArts, 21.12: the game's own map icons picked from its icon table (blip_data.zmt, 1608 icons,
+// read with vicerpf) by the owner's sheet; unnamed ones by their hash (`0x...`), each seen on the map
+// in the paged grid (session 5's notes: «сессия5-значки-мест-на-карте.md», the number by the hash).
+const ICON_PILL: &str = "0x1282BBB9"; // #114 a capsule: hospital
+const ICON_HOUSE: &str = "blip_house"; // #911
+const ICON_HOTEL: &str = "0x3BF445DC"; // #363 a building
+const ICON_SHIRT: &str = "0x3B82B0C7"; // #362 a T-shirt
+const ICON_FOOD: &str = "0x10A83069"; // #105 a fork and knife
+const ICON_FUEL: &str = "0x6A226E4E"; // #643 a fuel pump
+const ICON_SERVICE: &str = "0x3FB9206D"; // #391 a car in a gear
+const ICON_BANK: &str = "0x0EEF0C3D"; // #96 a dollar
+const ICON_ATM: &str = "0xAA308ADC"; // #1063 a cash machine
+const ICON_ANCHOR: &str = "0xB3C891A9"; // #1129 an anchor
+const ICON_BUS: &str = "0xAE62CE46"; // #1083 a bus
+const ICON_TRUCK: &str = "0x40C7146F"; // #401 a lorry
+const ICON_BIN: &str = "0x48B01986"; // #448 a bin
+const ICON_BOLT: &str = "0x48DB649C"; // #450 a lightning bolt
+const ICON_BADGE: &str = "0x0E11EFFD"; // #91 a badge with a star
+const ICON_FIRE: &str = "0x8EEA1532"; // #882 a flame
+const ICON_SCALES: &str = "0x71C91CF5"; // #694 scales
+const ICON_SCALES_2: &str = "0xBB44DA16"; // #1169 scales, the other
+const ICON_CAR_SHOP: &str = "0x3F9D5AD1"; // #389 a car in a pin
+const ICON_RING: &str = "0x93C19E21"; // #913 a ring
+const ICON_BOOK: &str = "0x057447B2"; // #32 a book
+
 fn mark_style(kind: &str) -> (&'static str, Option<&'static str>) {
     match kind {
-        // LinkoArts RP's look (the owner, 20.12: every place by its own icon): the jobs in the
-        // activity's lavender, each by the nearest of the game's icons to its work; the shift's own
-        // point (`job`) stays the objective's pink, seen over the others.
-        "courier" | "trucker" | "supply" | "bus" | "garbage" => ("blip_style_activity", Some("blip_van")),
-        "mechanic" => ("blip_style_activity", Some("blip_car")),
-        "fisher" => ("blip_style_activity", Some("blip_boat")),
+        // The jobs in the activity's lavender, each by the game's icon nearest to its work.
+        "courier" | "supply" => ("blip_style_activity", Some("blip_van")),
+        "trucker" => ("blip_style_activity", Some(ICON_TRUCK)),
+        "bus" => ("blip_style_activity", Some(ICON_BUS)),
+        "garbage" => ("blip_style_activity", Some(ICON_BIN)),
+        "electrician" => ("blip_style_activity", Some(ICON_BOLT)),
+        "mechanic" => ("blip_style_activity", Some(ICON_SERVICE)),
+        "fisher" => ("blip_style_activity", Some(ICON_ANCHOR)),
         "pilot" => ("blip_style_activity", Some("blip_plane")),
         "collector" => ("blip_style_activity", Some("blip_cash")),
-        "builder" | "electrician" | "lumberjack" | "farmer" => ("blip_style_activity", None),
+        "builder" | "lumberjack" | "farmer" => ("blip_style_activity", None),
         "event" => ("blip_style_objective", None),
-        "hospital" => ("blip_style_friendly", None),
+        "hospital" | "ems" => ("blip_style_friendly", Some(ICON_PILL)),
         // 21.12: no style of the game's own systems for a place (safehouse, heat, companion): the
         // autosave failed with the marks of c071218 and not before (Start RP's runs).
-        "hotel" => ("blip_style_store", None),
-        "atm" => ("blip_style_store", Some("blip_cash")),
-        "dealer" => ("blip_style_store", Some("blip_car")),
-        "license" | "exam" | "business" => ("blip_style_store", None),
+        "hotel" => ("blip_style_store", Some(ICON_HOTEL)),
+        "atm" => ("blip_style_store", Some(ICON_ATM)),
+        "bank" => ("blip_style_store", Some(ICON_BANK)),
+        "dealer" => ("blip_style_store", Some(ICON_CAR_SHOP)),
+        "license" | "exam" => ("blip_style_store", Some(ICON_BOOK)),
+        "business" | "shop" => ("blip_style_store", Some(ICON_SHIRT)),
+        "food" => ("blip_style_store", Some(ICON_FOOD)),
+        "fuel" => ("blip_style_store", Some(ICON_FUEL)),
         // The fire service in the mission's red (not the heat's: the wanted level's own style).
-        "fire_station" => ("blip_style_mission", None),
-        "marina" => ("blip_style_mission", Some("blip_boat")),
-        "police_parking" => ("blip_style_cop_persistent", Some("blip_car")),
-        "police_dock" => ("blip_style_cop_persistent", Some("blip_boat")),
-        "ranger_station" | "park" => ("blip_style_friendly", None),
-        "lawyer" => ("blip_style_friendly", Some("blip_npc")),
-        "court" | "apply" => ("blip_style_activity", Some("blip_npc_large")),
+        "fire_station" | "fire" => ("blip_style_mission", Some(ICON_FIRE)),
+        "marina" => ("blip_style_mission", Some(ICON_ANCHOR)),
+        "police_parking" => ("blip_style_cop_persistent", Some("blip_parking")),
+        "police_dock" => ("blip_style_cop_persistent", Some(ICON_ANCHOR)),
+        "ranger_station" | "park" | "ranger" => ("blip_style_friendly", None),
+        "lawyer" => ("blip_style_friendly", Some(ICON_SCALES_2)),
+        "court" | "apply" => ("blip_style_activity", Some(ICON_SCALES)),
         "job" => ("blip_style_objective", None),
         "taxi" | "taxi_call" => ("blip_style_activity", Some("blip_taxi")),
-        // The police by the game's star (seen drawing, `kBlipIcons`).
-        "police" => ("blip_style_cop_persistent", Some("blip_wanted_star")),
+        "police" => ("blip_style_cop_persistent", Some(ICON_BADGE)),
         "jail" => ("blip_style_cop_persistent", Some("blip_lock")),
-        "ems" => ("blip_style_friendly", None),
-        // A fire, a crash, a call in the park: the objective's own look, seen over the others.
-        "fire" | "call" => ("blip_style_objective", None),
-        "ranger" => ("blip_style_friendly", None),
-        "home" => ("blip_style_safehouse", None),
-        "rent" | "property" => ("blip_style_store", None),
-        "garage" => ("blip_style_personal_vehicle", Some("blip_car")),
-        "bank" => ("blip_style_store", Some("blip_cash")),
-        "shop" => ("blip_style_store", None),
+        "call" => ("blip_style_objective", None),
+        "home" => ("blip_style_safehouse", Some(ICON_HOUSE)),
+        "rent" | "property" => ("blip_style_store", Some(ICON_HOUSE)),
+        "garage" => ("blip_style_personal_vehicle", Some("blip_garage")),
         "place" => ("blip_style_activity", None),
-        // LinkoArts RP's look: the criminal world in the mission's style with the banner's skull,
-        // its money and its raids by their own icons (all seen drawing in game, `kBlipIcons`).
+        // The criminal world in the mission's style with the banner's skull, its money and its raids.
         "crime" => ("blip_style_mission", Some("blip_emoji_skull")),
         "crime_money" => ("blip_style_mission", Some("blip_cash")),
         "heist" => ("blip_style_mission", Some("blip_weapon_pistol")),
-        // The start: the guide as a person, a trailer as a home, a pawn shop by the lock it sells.
+        // The start: the guide as a person, a trailer as a home, a pawn shop by a ring.
         "guide" => ("blip_style_friendly", Some("blip_npc")),
-        "shack" => ("blip_style_safehouse", None),
-        "pawn" => ("blip_style_store", Some("blip_lock")),
+        "shack" => ("blip_style_safehouse", Some(ICON_HOUSE)),
+        "pawn" => ("blip_style_store", Some(ICON_RING)),
         _ => ("blip_style_waypoint", None),
     }
+}
+
+/// An icon by its name (joaat) or, for the many the game's table does not name, by its hash (`0x...`).
+fn icon_hash(icon: &str) -> u32 {
+    icon.strip_prefix("0x").and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or_else(|| crate::model::joaat(icon))
 }
 /// A blip's icon in place of its style's own (Kerosene's `blips::setIcon`).
 const SET_BLIP_SPRITE: u64 = 0xF812_ADA3_8B08_B2CD;
@@ -380,7 +409,7 @@ unsafe fn put_mark(hook: &Hook, m: &(&'static str, [f32; 2], String)) -> u32 {
         return 0;
     }
     if let Some(icon) = icon {
-        unsafe { call(hook, SET_BLIP_SPRITE, &[u64::from(blip), u64::from(crate::model::joaat(icon)), 0]) };
+        unsafe { call(hook, SET_BLIP_SPRITE, &[u64::from(blip), u64::from(icon_hash(icon)), 0]) };
     }
     // After the icon (an icon may bring its own name).
     if labels_on() {
@@ -906,7 +935,13 @@ mod tests {
             assert!(name != "Место" && name.chars().any(|c| ('а'..='я').contains(&c.to_lowercase().next().unwrap())), "{kind}: {name}");
         }
         // The jobs apart by their work; the place's own name first.
-        assert_eq!(mark_style(crate::places::mark_kind("fisher")).1, Some("blip_boat"));
+        assert_eq!(mark_style(crate::places::mark_kind("fisher")).1, Some(ICON_ANCHOR));
+        // The owner's sheet (21.12): a hospital by a capsule, a hotel by a building, an ATM by a cash
+        // machine, a shop by a T-shirt; an unnamed icon by its hash.
+        assert_eq!(mark_style("hospital").1, Some(ICON_PILL));
+        assert_eq!(mark_style("atm").1, Some(ICON_ATM));
+        assert_eq!(icon_hash(ICON_PILL), 0x1282_BBB9);
+        assert_eq!(icon_hash("blip_house"), 0x9386_A142, "blip_data.zmt's own blip_house");
         assert_eq!(mark_style(crate::places::mark_kind("pilot")).1, Some("blip_plane"));
         assert_eq!(mark_style(crate::places::mark_kind("courier")).1, Some("blip_van"));
         assert_eq!(mark_name(&("hospital", [0.0, 0.0], " Больница Порт-Гелленс ".into())), "Больница Порт-Гелленс");
