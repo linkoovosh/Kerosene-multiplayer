@@ -121,6 +121,7 @@ mod tests {
             radius: 3.0,
             reach: None,
             kind_title: String::new(),
+            btype: String::new(),
             use_: None,
         };
         let places = [guide("far", [60.0, 0.0]), guide("near", [5.0, 0.0]), guide("out", [500.0, 0.0])];

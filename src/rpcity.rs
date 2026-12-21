@@ -437,6 +437,7 @@ pub fn home_places() -> Vec<crate::places::Place> {
             radius: 3.0,
             reach: None,
             kind_title: String::new(),
+            btype: String::new(),
             use_: None,
         };
         let mut out = Vec::new();

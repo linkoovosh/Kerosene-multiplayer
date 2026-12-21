@@ -82,6 +82,8 @@ const ICON_BURGER: &str = "0x68084FDE"; // #629 a burger
 const ICON_HANGER: &str = "0x0985827F"; // #61 a hanger
 const ICON_TRAIN: &str = "0xE0093574"; // #1383 a train
 const ICON_CAMERA: &str = "0x051E9235"; // #29 a camera
+const ICON_BASKET: &str = "0x0D8F6F38"; // #87 a shopping basket
+const ICON_GUN: &str = "0x73336D9C"; // #703 a gun
 
 fn mark_style(kind: &str) -> (&'static str, Option<&'static str>) {
     match kind {
@@ -110,6 +112,8 @@ fn mark_style(kind: &str) -> (&'static str, Option<&'static str>) {
         "barber" => ("blip_style_store", Some(ICON_SCISSORS)),
         "bar" | "club" => ("blip_style_store", Some(ICON_COCKTAIL)),
         "gym" => ("blip_style_store", Some(ICON_DUMBBELL)),
+        "store" => ("blip_style_store", Some(ICON_BASKET)),
+        "gunshop" => ("blip_style_store", Some(ICON_GUN)),
         "clothes" => ("blip_style_store", Some(ICON_HANGER)),
         "station" => ("blip_style_activity", Some(ICON_TRAIN)),
         "studio" | "news" => ("blip_style_activity", Some(ICON_CAMERA)),
@@ -402,6 +406,8 @@ fn mark_name(m: &(&'static str, [f32; 2], String)) -> String {
         "crime" | "crime_money" | "heist" => "Криминал",
         "event" => "Событие",
         "barber" => "Парикмахерская",
+        "store" => "Магазин 24/7",
+        "gunshop" => "Оружейный магазин",
         "bar" => "Бар",
         "club" => "Клуб",
         "gym" => "Спортзал",
@@ -949,8 +955,15 @@ mod tests {
             "collector", "mechanic", "event", "hospital", "ems", "hotel", "home", "atm", "bank", "dealer", "garage", "license",
             "exam", "business", "shop", "fire_station", "marina", "police", "police_parking", "police_dock", "jail", "ranger_station",
             "park", "lawyer", "court", "apply", "taxi", "guide", "shack", "trailer", "pawn", "gang", "market", "heist",
-            "barber", "bar", "club", "gym", "food", "fuel", "clothes", "station", "studio", "news",
+            "barber", "bar", "club", "gym", "food", "fuel", "clothes", "station", "studio", "news", "store", "gunshop",
         ];
+        // A business by its type (the server's `btype`).
+        assert_eq!(crate::places::business_kind("business", "fuel"), Some("fuel"));
+        assert_eq!(crate::places::business_kind("business", "bar"), Some("bar"));
+        assert_eq!(crate::places::business_kind("business", "workshop"), Some("mechanic"));
+        assert_eq!(crate::places::business_kind("business", "unknown"), None);
+        assert_eq!(crate::places::business_kind("shop", "fuel"), None);
+        assert_eq!(mark_style("fuel").1, Some(ICON_FUEL));
         for kind in kinds {
             let mark = crate::places::mark_kind(kind);
             assert_ne!(mark_style(mark).0, "blip_style_waypoint", "{kind} has no look of its own");

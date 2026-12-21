@@ -68,6 +68,8 @@ pub struct Place {
     pub reach: Option<f32>,
     pub kind_title: String,
     pub use_: Option<Use>,
+    /// A business's type (`btype`: fuel, bar, shop, workshop, gunshop, taxi, logistics): its icon.
+    pub btype: String,
 }
 
 #[derive(Default)]
@@ -193,6 +195,7 @@ fn parse(v: &Value) -> Option<Place> {
         radius: v.get("radius").and_then(Value::as_f64).map_or(3.0, |r| r as f32).clamp(0.5, 50.0),
         reach: v.get("reach").and_then(Value::as_f64).map(|r| (r as f32).clamp(0.5, 60.0)),
         kind_title: text_of(v, "kind_title", 40),
+        btype: text_of(v, "btype", 24).to_ascii_lowercase(),
         use_: use_of(v, &sign),
         sign,
         at,
@@ -310,14 +313,34 @@ pub fn map_kind(kind: &str) -> &'static str {
 /// icon, not «Цель»): the kinds that have a look of their own on the map (`game::rp_act`'s
 /// `mark_style`: each job by its work, the hospital, the hotel, the fire station, …) kept as they
 /// are; every other kind by [`map_kind`].
+/// A business's map look by its type (the server's `btype`, places-audit 21.12): a filling station,
+/// a bar, a 24/7 shop, a workshop, a gun shop, a taxi firm, a logistics firm. `None`: not a business,
+/// or a type with no look of its own (the business's own).
+pub fn business_kind(kind: &str, btype: &str) -> Option<&'static str> {
+    if kind != "business" {
+        return None;
+    }
+    Some(match btype {
+        "fuel" => "fuel",
+        "bar" => "bar",
+        "shop" => "store",
+        "workshop" => "mechanic",
+        "gunshop" => "gunshop",
+        "taxi" => "taxi",
+        "logistics" => "trucker",
+        _ => return None,
+    })
+}
+
 pub fn mark_kind(kind: &str) -> &'static str {
-    const OWN: [&str; 40] = [
+    const OWN: [&str; 42] = [
         "courier", "trucker", "supply", "bus", "garbage", "builder", "electrician", "fisher", "lumberjack", "farmer", "pilot",
         "collector", "mechanic", "event", "hospital", "hotel", "atm", "dealer", "license", "exam", "business", "fire_station",
         "marina", "police_parking", "police_dock", "ranger_station", "park", "lawyer", "court", "apply",
         // 21.12, the owner's sheet: the city's own places by their icons (server-rp-places' kinds).
-        "barber", "bar", "club", "gym", "food", "fuel", "clothes", "station", "studio", "news",
+        "barber", "bar", "club", "gym", "food", "fuel", "clothes", "station", "studio", "news", "store", "gunshop",
     ];
+    // (Businesses by type: `business_kind`.)
     OWN.into_iter().find(|k| *k == kind).unwrap_or_else(|| map_kind(kind))
 }
 
@@ -338,7 +361,7 @@ pub fn map_marks() -> Vec<(&'static str, [f32; 2], String)> {
         // A service's cars and boats stand by its station, which is marked; a fire and a 911 call
         // are marked by the fiber's own (`game::fire_act`, the dispatch's mark).
         .filter(|p| !matches!(p.kind.as_str(), "fleet" | "fire" | "call"))
-        .map(|p| (mark_kind(&p.kind), p.at, p.name))
+        .map(|p| (business_kind(&p.kind, &p.btype).unwrap_or_else(|| mark_kind(&p.kind)), p.at, p.name))
         .collect()
 }
 
@@ -652,6 +675,7 @@ mod tests {
             z: None,
             radius: 2.0,
             kind_title: String::new(),
+            btype: String::new(),
             use_: use_of(&json!({ "action": "bank", "menu": true, "prompt": "Деньги и счёт" }), ""),
             reach: None,
         };
@@ -685,6 +709,7 @@ mod tests {
             z: None,
             radius: 3.0,
             kind_title: String::new(),
+            btype: String::new(),
             use_: use_of(&json!({ "action": "property_buy", "prompt": "купить" }), ""),
             reach: None,
         };
@@ -772,7 +797,7 @@ mod tests {
         reset();
         assert_eq!(job_keys(None, None), "job_step=\njob_key=\njob_dist_m=\njob_hint=\n");
         let u = use_of(&json!({ "action": "job_deliver", "prompt": "доставить заказ" }), "");
-        let mut p = Place { id: "job".into(), kind: "courier".into(), name: "Пристань".into(), sign: String::new(), at: [0.0, 0.0], z: None, radius: 10.0, reach: None, kind_title: String::new(), use_: u };
+        let mut p = Place { id: "job".into(), kind: "courier".into(), name: "Пристань".into(), sign: String::new(), at: [0.0, 0.0], z: None, radius: 10.0, reach: None, kind_title: String::new(), use_: u, btype: String::new() };
         set_me([100.0, 0.0, 0.0]);
         assert_eq!(job_keys(Some(&p), None), "job_step=go\njob_key=E\njob_dist_m=100\njob_hint=Едьте к метке: Пристань\n");
         set_me([3.0, 4.0, 0.0]);

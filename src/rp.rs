@@ -1572,6 +1572,7 @@ fn place_of(j: &JobNow) -> crate::places::Place {
         radius: j.radius,
         reach: None,
         kind_title: j.title.clone(),
+        btype: String::new(),
         use_: j.use_.clone(),
     }
 }
@@ -1778,6 +1779,7 @@ mod tests {
             z: None,
             radius: 2.0,
             kind_title: String::new(),
+            btype: String::new(),
             use_: crate::places::use_of(&json!({ "action": "job_start", "job": "courier", "label": "Курьер: взять смену — зажмите E" }), ""),
             reach: None,
         };
@@ -1967,7 +1969,8 @@ mod tests {
         // A server with businesses: the list and the inventory asked for once, `business=1`, on the map.
         assert_eq!(drain(), vec![("biz_list", json!({})), ("inventory", json!({}))]);
         assert!(status_text(now).contains("business=1\n"));
-        assert!(marks(now).iter().any(|m| m.0 == "business" && m.2 == "Магазин 24/7"));
+        // A 24/7 shop by its own look (the server's `btype`, 21.12).
+        assert!(marks(now).iter().any(|m| m.0 == "store" && m.2 == "Магазин 24/7"));
         // E held at its sign: the page opens, the card is asked for (a refusal is said in the chat).
         let shop = crate::places::all().into_iter().find(|p| p.id == "shop_ocean").unwrap();
         assert_eq!(shop.use_.as_ref().map(|u| (u.action, u.menu)), Some(("biz", true)));

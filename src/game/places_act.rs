@@ -692,7 +692,7 @@ mod tests {
 
     #[test]
     fn the_shifts_point_at_a_places_spot_stands_for_it() {
-        let place = |id: &str, kind: &str, at: [f32; 2]| Place { id: id.into(), kind: kind.into(), name: String::new(), sign: String::new(), at, z: None, radius: 10.0, kind_title: String::new(), use_: None, reach: None };
+        let place = |id: &str, kind: &str, at: [f32; 2]| Place { id: id.into(), kind: kind.into(), name: String::new(), sign: String::new(), at, z: None, radius: 10.0, kind_title: String::new(), use_: None, reach: None, btype: String::new() };
         // A supply hauled to a business's sign: the shift's point is the one drawn and used.
         let (job, shop, bar) = (place("job", "supply", [10.0, 0.0]), place("shop_ocean", "business", [10.5, 0.5]), place("bar_1", "business", [20.0, 0.0]));
         let depot = place("trucker_depot", "trucker", [10.0, 0.0]);
