@@ -212,7 +212,9 @@ impl AccountState {
 
     /// A new greeting: the page opens unless this server's was answered in this game already.
     pub fn greet(&mut self, welcome: Welcome, key: &str) {
-        self.welcome_pending = self.welcome_done != key;
+        // Research only (`LINKOARTS_TEST_ORDERS=1`): a test run without the keyboard takes the greeting as
+        // answered, so larp's window, shut only by its own «Далее», never opens over the places.
+        self.welcome_pending = self.welcome_done != key && !crate::places::test_orders();
         self.key = key.to_string();
         self.welcome = Some(welcome);
         self.kicked.clear();
