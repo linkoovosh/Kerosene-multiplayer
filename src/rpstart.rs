@@ -408,10 +408,16 @@ fn wear(s: &mut State, key: u64, look: i32) {
     }
 }
 
-/// The RP character's base worn now (Kerosene's model changer said `ok`): the model its look is
-/// saved with (the player's own ped stays a hero of the story, which the server refuses).
+/// The RP character's base: the model its look is saved with (the player's own ped stays a hero of
+/// the story, which the server refuses). The one asked for or put on, whatever Kerosene answered:
+/// the owner's Kerosene had no model changer (22.12, «нужен новый Kerosene») and the save, waiting
+/// for an `ok`, sent nothing. A new character's, a kept one's on a later entry, the same.
 pub fn worn_base() -> Option<u64> {
-    state(|s| (s.model_now != 0 && s.model_answer == "ok").then_some(s.model_now))
+    state(|s| base_of(s.model_ask, s.model_now))
+}
+
+fn base_of(ask: Option<(u64, i32)>, now: u64) -> Option<u64> {
+    ask.map(|a| a.0).filter(|k| *k != 0).or((now != 0).then_some(now))
 }
 
 /// The fiber's: the model to hand Kerosene now, and its look.
@@ -923,6 +929,17 @@ pub fn reset() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 22.12: the base is known to the save whether Kerosene put it on or could not (an old
+    /// Kerosene), asked for and not yet taken (a later entry), or none at all.
+    #[test]
+    fn the_characters_base_is_known_to_the_save_whatever_kerosene_said() {
+        let mandy = 0x9546_0BFD_B390_7738;
+        assert_eq!(base_of(None, mandy), Some(mandy), "put on (ok, or Kerosene said it cannot)");
+        assert_eq!(base_of(Some((mandy, 0)), 0), Some(mandy), "asked on entry, not taken yet");
+        assert_eq!(base_of(Some((0, 0)), 0), None, "a model taken off");
+        assert_eq!(base_of(None, 0), None, "no character");
+    }
 
     fn rp() -> Value {
         json!({
