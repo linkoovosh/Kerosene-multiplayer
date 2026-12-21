@@ -396,7 +396,32 @@ pub fn map_marks() -> Vec<(&'static str, [f32; 2], String)> {
         // are marked by the fiber's own (`game::fire_act`, the dispatch's mark).
         .filter(|p| !matches!(p.kind.as_str(), "fleet" | "fire" | "call"))
         .map(|p| (business_kind(&p.kind, &p.btype).unwrap_or_else(|| mark_kind(&p.kind)), p.at, p.name))
-        .collect()
+        .collect::<Vec<_>>()
+        .pipe_nearest_atms(me())
+}
+
+/// How many of the city's ATMs are on the map at once: the nearest (places-audit, 21.12: the
+/// game's every cash machine becomes a place, tens to hundreds of them); each one's ring, sign and
+/// key work as before.
+pub const ATMS_ON_MAP: usize = 3;
+
+trait NearestAtms {
+    fn pipe_nearest_atms(self, me: Option<[f32; 3]>) -> Self;
+}
+
+impl NearestAtms for Vec<(&'static str, [f32; 2], String)> {
+    fn pipe_nearest_atms(self, me: Option<[f32; 3]>) -> Self {
+        nearest_atms(self, me, ATMS_ON_MAP)
+    }
+}
+
+/// Only the `n` ATMs nearest to `me` stay (all others' order kept); with no player yet, the first `n`.
+pub fn nearest_atms(marks: Vec<(&'static str, [f32; 2], String)>, me: Option<[f32; 3]>, n: usize) -> Vec<(&'static str, [f32; 2], String)> {
+    let d = |at: [f32; 2]| me.map_or(0.0, |m| (at[0] - m[0]).powi(2) + (at[1] - m[1]).powi(2));
+    let mut atms: Vec<(usize, f32)> = marks.iter().enumerate().filter(|(_, m)| m.0 == "atm").map(|(i, m)| (i, d(m.1))).collect();
+    atms.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    let keep: Vec<usize> = atms.into_iter().take(n).map(|(i, _)| i).collect();
+    marks.into_iter().enumerate().filter(|(i, m)| m.0 != "atm" || keep.contains(i)).map(|(_, m)| m).collect()
 }
 
 /// Whether the server's places have one of this kind (`business`: the server has businesses,
@@ -672,6 +697,16 @@ pub fn take_used() -> Option<(&'static str, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// places-audit (21.12): the game's every ATM becomes a place; only the 3 nearest are marked.
+    #[test]
+    fn only_the_nearest_atms_are_on_the_map() {
+        let m = |k: &'static str, x: f32| (k, [x, 0.0], String::new());
+        let all = vec![m("atm", 500.0), m("bank", 1000.0), m("atm", 10.0), m("atm", 300.0), m("atm", 20.0), m("hospital", 5.0)];
+        let got = nearest_atms(all, Some([0.0, 0.0, 0.0]), 3);
+        let xs: Vec<f32> = got.iter().map(|g| g.1[0]).collect();
+        assert_eq!(xs, vec![1000.0, 10.0, 300.0, 20.0, 5.0], "the bank and the hospital stay; the far ATM goes");
+    }
 
     #[test]
     fn the_criminal_worlds_places_are_a_kind_of_their_own_on_the_map() {

@@ -528,15 +528,30 @@ impl RpAct {
             }
             return;
         }
-        unsafe { self.unmark(hook) };
-        let mut shown = 0;
+        // Only what changed (21.12: the nearest ATMs change as the player goes): the marks still
+        // wanted keep their blips, the new ones are put, the gone ones taken off.
+        let mut old = std::mem::take(&mut self.marks);
+        let (mut kept, mut put) = (0, 0);
         for m in want {
-            let blip = unsafe { put_mark(hook, &m) };
-            shown += usize::from(blip != 0);
-            self.marks.push((m, blip));
+            if let Some(i) = old.iter().position(|(o, _)| *o == m) {
+                self.marks.push(old.swap_remove(i));
+                kept += 1;
+            } else {
+                let blip = unsafe { put_mark(hook, &m) };
+                put += usize::from(blip != 0);
+                self.marks.push((m, blip));
+            }
         }
+        let gone = old.len();
+        for (_, blip) in old {
+            if blip != 0 {
+                let held: [u64; 2] = [u64::from(blip), 0];
+                unsafe { call(hook, REMOVE_BLIP, &[held.as_ptr() as u64]) };
+            }
+        }
+        let shown = self.marks.iter().filter(|(_, b)| *b != 0).count();
         self.next_blips_check = Some(now + BLIPS_CHECK);
-        log_line(hook, &format!("rp: marked on the map: {shown} of {} places", self.marks.len()));
+        log_line(hook, &format!("rp: marked on the map: {shown} of {} places ({kept} kept, {put} put, {gone} taken off)", self.marks.len()));
         let names: Vec<String> = self.marks.iter().map(|(m, _)| mark_name(m)).collect();
         let text = labels_text(names.iter().map(String::as_str));
         match write_labels(&text) {
