@@ -169,6 +169,8 @@ pub struct SpawnAt {
     pub x: f32,
     pub y: f32,
     pub z: Option<f32>,
+    /// The way to look, radians (the server's `h`, degrees: at the arrival's guide).
+    pub h: Option<f32>,
 }
 
 #[derive(Default)]
@@ -186,6 +188,17 @@ struct State {
     spawn_to: Option<SpawnAt>,
     /// A first entry with nothing kept: what single player gave (its weapons, its health) goes.
     strip: bool,
+    /// The strip under way in the fiber: nothing of the server's is given until it is done.
+    stripping: bool,
+    /// The fiber is taking the player somewhere (the kept place, the spawn), till [`restored`].
+    moving: bool,
+    /// Since when the putting back waits for the kept hero ([`waits_for_lead`]).
+    lead_since: Option<Instant>,
+    /// The heroes' pockets are to be emptied (an RP server, once a start).
+    pockets: bool,
+    /// The entry whose putting back the fiber has not begun: a session lost before that (the game
+    /// still loading) does not count as put back.
+    pending: Option<String>,
     /// A first sign-in (`fresh`): the whole pause map is revealed, as everyone starts the same.
     reveal: bool,
     /// The fiber's latest snapshot and when it was made.
@@ -209,13 +222,23 @@ fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
 
 /// The sign-in's `profile` (`auth_ok`): what this entry is to get back, once. `entry` names the
 /// server and the account, so a reconnect of the same entry puts nothing back.
+///
+/// LinkoArts, the owner (22.12): an RP server's player has nothing of the finished save the game
+/// is started from. The save brings the heroes' weapons at every start of the game, so there they
+/// are taken off at every first entry of a start, a player kept by the server too (theirs are put
+/// back after it); a reconnect takes nothing.
 pub fn received(entry: &str, profile: &Value) {
+    received_on(entry, profile, crate::rp::is_rp());
+}
+
+fn received_on(entry: &str, profile: &Value, rp: bool) {
     state(|s| {
         if s.restored.contains(entry) {
             s.settled = true;
             return;
         }
         s.restored.insert(entry.to_string());
+        s.pending = Some(entry.to_string());
         let fresh = is_fresh(profile);
         s.restore = Progress::from_profile(profile);
         // LinkoArts: the lead kept (none: Jason, the base save's): swapped into again once in the world.
@@ -225,7 +248,8 @@ pub fn received(entry: &str, profile: &Value) {
         // The server says «Вы там, где вышли» for a place it kept.
         s.server_says = profile.get("progress").is_some_and(Value::is_object) && !fresh;
         // Nothing kept on this server: single player's arsenal does not come online.
-        s.strip = fresh || profile.get("progress").is_none_or(Value::is_null);
+        s.pockets |= rp;
+        s.strip = rp || fresh || profile.get("progress").is_none_or(Value::is_null);
         s.reveal = fresh;
         // No place kept: to the spawn, when the server has one; snapshots after it.
         let place = s.restore.as_ref().is_some_and(|p| p.pos.is_some());
@@ -259,7 +283,29 @@ pub fn guest(entry: &str) {
 
 /// The fiber: a first entry with nothing kept: take away single player's weapons, once.
 pub fn take_strip() -> bool {
-    state(|s| std::mem::take(&mut s.strip))
+    state(|s| {
+        let strip = std::mem::take(&mut s.strip);
+        if strip {
+            s.stripping = true;
+        }
+        strip
+    })
+}
+
+/// The fiber: the heroes' pockets are to be emptied now, once.
+pub fn take_pockets() -> bool {
+    state(|s| std::mem::take(&mut s.pockets))
+}
+
+/// The fiber: the save's weapons are off.
+pub fn stripped() {
+    state(|s| s.stripping = false);
+}
+
+/// Whether the save's weapons are still to be taken off: what the server gives (a kit, the black
+/// market's) waits, or it would go with them.
+pub fn cleaning() -> bool {
+    state(|s| s.strip || s.stripping)
 }
 
 /// The fiber: a first sign-in: reveal the whole map (once).
@@ -269,7 +315,34 @@ pub fn take_reveal() -> bool {
 
 /// The fiber: this entry is to go to the spawn now (once).
 pub fn take_want_spawn() -> bool {
-    state(|s| std::mem::take(&mut s.want_spawn))
+    state(|s| {
+        let want = std::mem::take(&mut s.want_spawn);
+        s.moving |= want;
+        want
+    })
+}
+
+/// How long the putting back waits for the swap into the kept hero.
+pub const LEAD_WAIT: Duration = Duration::from_secs(10);
+
+/// The fiber: whether what is to be done to the player waits for the hero kept with it. The swap
+/// is another body where the player stands: begun with the move (23.12), it was the old body that
+/// went to the kept place, and the player stayed at the way in. So the swap is first, then the
+/// strip, the place and the weapons; without an answer in [`LEAD_WAIT`], as they are.
+pub fn waits_for_lead(now: Instant) -> bool {
+    let to_come = crate::lead::to_come();
+    state(|s| {
+        if !to_come || !(s.strip || s.restore.is_some() || s.want_spawn || s.spawn_to.is_some()) {
+            s.lead_since = None;
+            return false;
+        }
+        now.saturating_duration_since(*s.lead_since.get_or_insert(now)) < LEAD_WAIT
+    })
+}
+
+/// Whether the player is being stripped or taken somewhere: no swap into another body meanwhile.
+pub fn moving() -> bool {
+    state(|s| s.moving || s.stripping)
 }
 
 /// How often the server lets a player go to the spawn point.
@@ -308,8 +381,8 @@ pub fn take_spawn_ask() -> bool {
     state(|s| std::mem::take(&mut s.ask_spawn))
 }
 
-/// The net thread: the server's `teleport {p: [x, y, z|null], spawn: true}`.
-pub fn spawn_teleport(p: &Value) -> bool {
+/// The net thread: the server's `teleport {p: [x, y, z|null], spawn: true, h?}`.
+pub fn spawn_teleport(p: &Value, h: Option<&Value>) -> bool {
     let Some(a) = p.as_array() else { return false };
     let (Some(x), Some(y)) = (a.first().and_then(Value::as_f64), a.get(1).and_then(Value::as_f64)) else { return false };
     let (x, y) = (x as f32, y as f32);
@@ -317,18 +390,30 @@ pub fn spawn_teleport(p: &Value) -> bool {
         return false;
     }
     let z = a.get(2).and_then(Value::as_f64).map(|z| z as f32).filter(|z| z.is_finite() && *z > LOWEST);
-    state(|s| s.spawn_to = Some(SpawnAt { x, y, z }));
+    let h = h.and_then(Value::as_f64).map(|h| (h as f32).to_radians()).filter(|h| h.is_finite());
+    state(|s| s.spawn_to = Some(SpawnAt { x, y, z, h }));
     true
 }
 
 /// The fiber: where the server sends the player, once.
 pub fn take_spawn_to() -> Option<SpawnAt> {
-    state(|s| s.spawn_to.take())
+    state(|s| {
+        let to = s.spawn_to.take();
+        s.moving |= to.is_some();
+        to
+    })
 }
 
 /// The fiber: what to put back now, once.
 pub fn take_restore() -> Option<Progress> {
-    state(|s| s.restore.take())
+    state(|s| {
+        let p = s.restore.take();
+        if p.is_some() {
+            s.pending = None;
+            s.moving = true;
+        }
+        p
+    })
 }
 
 /// Whether the server says «Вы там, где вышли» itself (it kept a `progress`); an older server
@@ -344,7 +429,11 @@ pub fn restore_waiting() -> bool {
 
 /// The fiber: it is put back (or could not be); snapshots may go out from now.
 pub fn restored() {
-    state(|s| s.settled = true);
+    state(|s| {
+        s.settled = true;
+        s.moving = false;
+        s.pending = None;
+    });
 }
 
 /// The fiber: this player now. Ignored until what the server kept was put back.
@@ -372,12 +461,18 @@ pub fn payload(now: Instant) -> Option<Value> {
 /// The session ended without a sign-in: nothing kept waits.
 pub fn signed_out() {
     state(|s| {
+        // Lost before the fiber began: the next sign-in of this entry puts it back after all.
+        if let Some(entry) = s.pending.take().filter(|_| s.strip || s.restore.is_some()) {
+            s.restored.remove(&entry);
+        }
         s.restore = None;
         s.snapshot = None;
         s.settled = false;
         s.want_spawn = false;
         s.spawn_to = None;
         s.strip = false;
+        s.moving = false;
+        s.lead_since = None;
     });
 }
 
@@ -404,6 +499,91 @@ mod tests {
             current: 0x1B06_D571,
             lead: Some(crate::lead::Lead::Lucia),
         }
+    }
+
+    /// 23.12: out as Lucia in Ocean Beach, in again at the airport: the save's Jason was taken there.
+    #[test]
+    fn the_kept_hero_is_there_before_they_are_put_back_and_no_swap_comes_during_the_move() {
+        use crate::lead::{self, Lead};
+        let _perks = crate::perks::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _rp = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lead = lead::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = json!({ "progress": kept().value() });
+        let t = Instant::now();
+        let after = |s| t + Duration::from_secs(s);
+        let clean = || {
+            reset();
+            lead::reset();
+            let _ = lead::done(false, "");
+        };
+        clean();
+        received_on("rp|1", &old, true);
+        lead::seen(Some(Lead::Jason), false, true);
+        assert!(waits_for_lead(t) && !moving(), "Jason is not put back in her place");
+        assert_eq!(lead::take_ask(), Some(Lead::Lucia));
+        assert!(waits_for_lead(after(1)), "the swap is going");
+        let _ = lead::done(true, "");
+        lead::seen(Some(Lead::Lucia), false, true);
+        assert!(!waits_for_lead(after(2)));
+        assert!(take_strip() && moving());
+        stripped();
+        assert!(take_restore().is_some() && moving(), "no swap till they are there");
+        restored();
+        assert!(!moving());
+        // No answer: put back as they are, and the swap keeps off till they are there.
+        clean();
+        received_on("rp|1", &old, true);
+        lead::seen(Some(Lead::Jason), false, true);
+        assert!(waits_for_lead(t) && waits_for_lead(after(9)) && !waits_for_lead(after(11)));
+        // The same hero, or a Kerosene with no swap: at once.
+        for (now, can) in [(Lead::Lucia, true), (Lead::Jason, false)] {
+            clean();
+            received_on("rp|1", &old, true);
+            lead::seen(Some(now), false, can);
+            assert!(!waits_for_lead(t));
+        }
+        clean();
+    }
+
+    #[test]
+    fn an_rp_servers_player_enters_without_the_saves_weapons_and_keeps_their_own() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let old = json!({ "progress": kept().value() });
+        // One kept by the server, on RP: the save's go first, then theirs come back.
+        received_on("rp|1", &old, true);
+        assert!(cleaning(), "a kit waits before the fiber has begun");
+        assert!(take_strip() && cleaning() && !take_strip());
+        assert!(take_pockets() && !take_pockets());
+        stripped();
+        assert!(!cleaning());
+        assert_eq!(take_restore().unwrap().weapons.len(), 2);
+        restored();
+        // The line dropped and back: nothing is taken, what was given stays.
+        signed_out();
+        received_on("rp|1", &old, true);
+        assert!(!take_strip() && !cleaning() && !take_pockets() && take_restore().is_none());
+        // Any other server is as it was: one kept there is not stripped, a new one is.
+        reset();
+        received_on("other|1", &old, false);
+        assert!(!take_strip() && !take_pockets() && take_restore().is_some());
+        received_on("other|2", &json!({}), false);
+        assert!(take_strip());
+        reset();
+    }
+
+    #[test]
+    fn a_line_lost_while_the_game_loads_loses_neither_the_clean_start_nor_what_was_kept() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let old = json!({ "progress": kept().value() });
+        received_on("rp|1", &old, true);
+        signed_out();
+        assert!(!cleaning());
+        received_on("rp|1", &old, true);
+        assert!(take_strip() && take_restore().is_some());
+        reset();
     }
 
     #[test]
@@ -468,8 +648,8 @@ mod tests {
         assert_eq!(ask_spawn_home(Instant::now()), Err("rate_limited"), "asked a moment ago");
         assert_eq!(ask_spawn_home(Instant::now() + SPAWN_EVERY), Ok(()));
         assert!(take_spawn_ask());
-        assert!(spawn_teleport(&json!([-2350.0, -5531.0, null])));
-        assert_eq!(take_spawn_to(), Some(SpawnAt { x: -2350.0, y: -5531.0, z: None }));
+        assert!(spawn_teleport(&json!([-2350.0, -5531.0, null]), None));
+        assert_eq!(take_spawn_to(), Some(SpawnAt { x: -2350.0, y: -5531.0, z: None, h: None }));
         restored();
         // server-core's first sign-in: fresh, the start weapons, no place.
         received("S|5", &json!({ "position": [1.0, 2.0, 3.0], "progress": { "fresh": true, "pos": null, "heading": null,

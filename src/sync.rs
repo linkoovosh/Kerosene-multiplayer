@@ -164,6 +164,40 @@ pub fn stars(n: u8) -> String {
     "*".repeat(usize::from(n.min(5)))
 }
 
+/// LinkoArts: whether the game's rotations are read as they are taken: radians, yaw third and the
+/// same as the heading. Judged on headings away from north (near it degrees and radians look
+/// alike); until it is sure, and if it ever turns out otherwise, cars are turned by heading only.
+#[derive(Debug, Clone, Copy)]
+pub struct Turns {
+    agree: u32,
+    differ: u32,
+}
+
+impl Turns {
+    pub const fn new() -> Turns {
+        Turns { agree: 0, differ: 0 }
+    }
+
+    /// A car's rotation `r` (pitch, roll, yaw) and its heading `h`: its pitch and roll, when they
+    /// can be believed.
+    pub fn seen(&mut self, r: [f32; 3], h: f32) -> Option<[f32; 2]> {
+        if !r.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let same = crate::glide::shortest_angle(r[2] - h).abs() < 0.03;
+        // (Pitched steeply the heading may be read otherwise: nothing learnt there.)
+        if crate::glide::shortest_angle(h).abs() > 0.3 && r[0].abs() < 0.5 {
+            if same {
+                self.agree = self.agree.saturating_add(1);
+            } else {
+                self.differ = self.differ.saturating_add(1);
+            }
+        }
+        let sure = self.agree >= 30 && self.differ < self.agree / 20;
+        (sure && r[0].abs() <= 1.6 && r[1].abs() <= 3.2).then_some([r[0], r[1]])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,5 +274,25 @@ mod tests {
         assert_eq!(stars(0), "");
         assert_eq!(stars(3), "***");
         assert_eq!(stars(9), "*****");
+    }
+
+    #[test]
+    fn a_cars_rotation_is_believed_once_it_agrees_with_its_heading() {
+        let mut t = Turns::new();
+        for i in 0..30 {
+            let h = 1.0 + i as f32 * 0.01;
+            let got = t.seen([0.1, -0.05, h], h);
+            assert_eq!(got.is_some(), i == 29);
+        }
+        // Radians for degrees: never.
+        let mut t = Turns::new();
+        for _ in 0..200 {
+            assert!(t.seen([5.0, 1.0, 57.3], 1.0).is_none());
+        }
+        // Near north they look alike: nothing is learnt.
+        let mut t = Turns::new();
+        for _ in 0..200 {
+            assert!(t.seen([0.0, 0.0, 0.0], 0.0).is_none());
+        }
     }
 }

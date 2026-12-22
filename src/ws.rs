@@ -32,6 +32,9 @@ pub struct Ws {
     fragments: Vec<u8>,
     fragment_opcode: u8,
     closed: bool,
+    /// LinkoArts: binary messages (the RP voice's frames, `crate::voice_net`), kept only once
+    /// [`Ws::keep_binary`] asked for them; a game connection drops them as before.
+    binary: Option<std::collections::VecDeque<Vec<u8>>>,
 }
 
 impl Ws {
@@ -64,7 +67,7 @@ impl Ws {
                 let head = String::from_utf8_lossy(&buf[..end]).into_owned();
                 let rest = buf.split_off(end + 4);
                 check_handshake(&head, &key)?;
-                return Ok(Ws { stream, buf: rest, fragments: Vec::new(), fragment_opcode: 0, closed: false });
+                return Ok(Ws { stream, buf: rest, fragments: Vec::new(), fragment_opcode: 0, closed: false, binary: None });
             }
             match stream.read_within(&mut chunk, Duration::from_millis(200)) {
                 Ok(Some(0)) => return Err("the node closed during the handshake".into()),
@@ -80,6 +83,24 @@ impl Ws {
                 Err(e) => return Err(format!("the WebSocket handshake: {e}")),
             }
         }
+    }
+
+    /// LinkoArts: keep the binary messages that come, for [`Ws::take_binary`].
+    pub fn keep_binary(&mut self) {
+        self.binary.get_or_insert_default();
+    }
+
+    /// LinkoArts: the oldest binary message kept.
+    pub fn take_binary(&mut self) -> Option<Vec<u8>> {
+        self.binary.as_mut()?.pop_front()
+    }
+
+    /// LinkoArts: one binary message.
+    pub fn send_binary(&mut self, data: &[u8]) -> Result<(), String> {
+        if self.closed {
+            return Err("the connection is closed".into());
+        }
+        write_frame(&mut self.stream, 0x2, data)
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
@@ -146,6 +167,7 @@ impl Ws {
                         if self.fragment_opcode == 0x1 {
                             return Ok(Some(Event::Text(String::from_utf8_lossy(&text).into_owned())));
                         }
+                        self.keep(text);
                     }
                 }
                 0x0 => {
@@ -155,11 +177,27 @@ impl Ws {
                         if self.fragment_opcode == 0x1 {
                             return Ok(Some(Event::Text(String::from_utf8_lossy(&text).into_owned())));
                         }
+                        if self.fragment_opcode == 0x2 {
+                            self.keep(text);
+                        }
                         self.fragment_opcode = 0;
                     }
                 }
                 _ => return Err(format!("unknown WebSocket opcode {opcode}")),
             }
+        }
+    }
+}
+
+impl Ws {
+    /// A binary message, kept if asked for (at most 256 waiting: a reader that stopped loses the
+    /// oldest).
+    fn keep(&mut self, data: Vec<u8>) {
+        if let Some(q) = self.binary.as_mut() {
+            if q.len() >= 256 {
+                q.pop_front();
+            }
+            q.push_back(data);
         }
     }
 }

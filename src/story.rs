@@ -68,6 +68,46 @@ pub const LEFTOVERS: [u64; 1] = [
 /// `places_act` does): what its prompts there are answered with.
 pub const HOUSE_CONTROLS: [&str; 4] = ["INPUT_CONTEXT", "INPUT_CONTEXT_SECONDARY", "INPUT_TALK", "INPUT_PICKUP"];
 
+/// How far from the player the heroes' own vehicles are taken out of sight, m (22.12: anywhere,
+/// not only at the way in).
+pub const HEROES_CAR_REACH: f32 = 60.0;
+
+/// The game's own phone (the heroes' contacts, their calls and their cars) kept from the player
+/// while the story is off: the RP phone is F10's.
+pub const PHONE_CONTROL: &str = "INPUT_PHONE";
+
+/// The decorator the game sets on a car registered to the heroes (found by Real Garages VI, MIT).
+pub const REGISTERED: u32 = 0x05C8_8851;
+
+/// A vehicle near the player, as `game::story_off` sees it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Car {
+    /// Drawn by the multiplayer (others' cars, the garages', the street's).
+    pub ours: bool,
+    pub empty: bool,
+    /// This player has sat in it: theirs now, whatever the game takes it for.
+    pub used: bool,
+    pub population: u32,
+    /// The game's own mark of a car registered to the heroes ([`REGISTERED`]).
+    pub registered: bool,
+    pub model: u64,
+    pub from_player: f32,
+    pub from_way_in: f32,
+}
+
+/// Whether the heroes' cars are hidden wherever they stand. Off (23.12): what this mod makes has
+/// their population type, 8, and the courier's own van was hidden and locked. A car too many in the
+/// street is better than a player's lost. The motorbike by the airport's door is let be too: a player's
+/// own of that model, made there, could not be told from it before they sat on it.
+pub const HEROES_CARS_HIDDEN: bool = false;
+
+/// Whether it is the save's own, to be out of sight.
+pub fn heroes_car(c: &Car) -> bool {
+    let near = c.from_player <= HEROES_CAR_REACH || c.from_way_in <= WAY_IN_REACH;
+    let theirs = c.registered || c.population == HEROES_OWN || (c.from_way_in <= WAY_IN_REACH && LEFTOVERS.contains(&c.model));
+    HEROES_CARS_HIDDEN && near && theirs && c.empty && !c.ours && !c.used
+}
+
 static AT_HOUSE: AtomicBool = AtomicBool::new(false);
 
 /// The fiber says whether the player is at a house with the story off (`status.ini`).
@@ -96,6 +136,15 @@ pub fn welcome(payload: Option<&Value>) {
     AT_HOUSE.store(false, Ordering::Relaxed);
     END_THREADS.store(false, Ordering::Relaxed);
     ENDED.store(0, Ordering::Relaxed);
+}
+
+/// Out of the server by the player's own choice: the game is its own again (its phone, its cars).
+/// A research order's stays.
+pub fn left() {
+    if !END_THREADS.load(Ordering::Relaxed) {
+        OFF.store(false, Ordering::Relaxed);
+        AT_HOUSE.store(false, Ordering::Relaxed);
+    }
 }
 
 /// Research only (`story_debug`'s `storyoff`): off or on with no server.
@@ -143,6 +192,34 @@ mod tests {
     }
 
     #[test]
+    fn the_heroes_cars_are_taken_wherever_they_stand_and_nobody_elses() {
+        let hero = Car { empty: true, population: HEROES_OWN, from_player: 20.0, from_way_in: 4000.0, ..Car::default() };
+        assert_eq!(heroes_car(&hero), HEROES_CARS_HIDDEN);
+        assert_eq!(heroes_car(&Car { from_player: 90.0, from_way_in: 5.0, ..hero }), HEROES_CARS_HIDDEN, "by the airport's door");
+        assert!(!heroes_car(&Car { from_player: 90.0, ..hero }), "not looked at yet");
+        for population in 0..=7 {
+            assert!(!heroes_car(&Car { population, ..hero }), "the street's, or the server's: {population}");
+        }
+        assert_eq!(heroes_car(&Car { population: 7, registered: true, ..hero }), HEROES_CARS_HIDDEN, "called up by phone, or out of a garage");
+        assert!(!heroes_car(&Car { ours: true, ..hero }));
+        assert!(!heroes_car(&Car { empty: false, ..hero }));
+        assert!(!heroes_car(&Car { used: true, ..hero }), "one the player drives and stepped out of");
+        let bike = Car { model: LEFTOVERS[0], population: 6, ..hero };
+        assert!(!heroes_car(&bike), "the same model of the street's");
+        assert_eq!(heroes_car(&Car { from_way_in: 3.0, ..bike }), HEROES_CARS_HIDDEN);
+    }
+
+    /// 23.12: the courier's van, population 8 as all this mod makes, was hidden and locked in 3 s.
+    #[test]
+    fn a_work_vehicle_is_left_alone_whatever_its_population() {
+        for population in [0, 5, 7, 8, 9, 15] {
+            assert!(!heroes_car(&Car { empty: true, population, from_player: 4.0, from_way_in: 4000.0, ..Car::default() }), "{population}");
+            let bike = Car { empty: true, population, model: LEFTOVERS[0], from_player: 4.0, from_way_in: 3.0, ..Car::default() };
+            assert!(!heroes_car(&bike), "a player's motorbike by the airport's door: {population}");
+        }
+    }
+
+    #[test]
     fn the_house_is_the_burnt_one_and_not_the_street_or_the_airport() {
         assert!(at_house([-2352.0, -5530.0, 7.3]) && at_house([-2340.0, -5545.0, 4.0]));
         assert!(!at_house([-2269.0, -5700.0, 5.0]), "where the 100 % save starts");
@@ -165,6 +242,9 @@ mod tests {
         let _lead = crate::lead::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         welcome(Some(&json!({ "mode": "rp" })));
         assert_eq!(crate::lead::order("7"), Err("story_off".to_string()));
+        // Out by the player's own choice: the game's own again. A line lost is not that: it stays off.
+        left();
+        assert!(!is_off() && crate::lead::order("9") != Err("story_off".to_string()));
         welcome(None);
         assert_ne!(crate::lead::order("8"), Err("story_off".to_string()));
         crate::lead::reset();

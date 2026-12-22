@@ -171,11 +171,20 @@ impl Live {
             text.push_str(&format!("max_players={}\n", status.max_players));
             for (name, state) in members(&status.name, &status.players, ages, left) {
                 text.push_str(&format!("[player]\nname={}\nstate={state}\n", one_line(&name)));
+                // LinkoArts: the uid the RP voice names a player by (`talkers`, `muted`).
+                if let Some(uid) = crate::voice_net::uid_of(&name) {
+                    text.push_str(&format!("uid={}\n", one_line(&uid)));
+                }
             }
         }
         // LinkoArts: a LinkoArts server's greeting, the sign-in and the shop, last, in sections
         // of their own (an F10 that does not know them reads past them).
         text.push_str(&crate::account::status_text(&status.account));
+        // LinkoArts: the RP voice (`crate::voice_net`): its settings, devices and a call.
+        if let Some(dir) = self.status.parent() {
+            crate::voice_net::set_dir(dir);
+        }
+        text.push_str(&crate::voice_net::status_text(std::time::Instant::now()));
         // LinkoArts: the lobby chat and the notices (`crate::chat`), last.
         text.push_str(&crate::chat::status_text(status.connected));
         text.push_str(&crate::rp::status_text(std::time::Instant::now()));

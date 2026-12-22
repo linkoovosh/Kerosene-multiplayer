@@ -94,8 +94,8 @@ impl BizAct {
             self.ammo = None;
             return;
         }
-        // A dead player's purchase waits for them.
-        if !ped.valid() || unsafe { dead_or_dying(hook, ped) } {
+        // A dead player's purchase waits for them, an admin's heal for the raise it came with.
+        if !ped.valid() || unsafe { dead_or_dying(hook, ped) } || crate::rp::raise_waits() {
             return;
         }
         if let Some((n, until)) = self.ammo {

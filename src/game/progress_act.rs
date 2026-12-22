@@ -14,6 +14,8 @@
 //! checked in game 2026-12-10). Nothing here has been watched in game yet.
 
 use super::*;
+
+const GET_INTERIOR_FROM_ENTITY: u64 = 0xA89B_909E_4BE8_9767;
 use crate::progress::{self, Progress, SpawnAt, Weapon};
 
 mod nid {
@@ -36,6 +38,9 @@ mod nid {
     /// `_REMOVE_PED_WEAPONS_OF_TYPE` (ped, carry class, 0): the game's own removal of the first
     /// weapon of that class on the body (Kerosene's loadouts, checked in game).
     pub const REMOVE_PED_WEAPONS_OF_TYPE: u64 = 0xEA2B_B989_24C1_1E6C;
+    /// `_REMOVE_ALL_PED_WEAPONS_OF_CATEGORY` (ped, carry class, 0): every weapon of the class, the
+    /// stored ones too (Kerosene's notes, read in the game's code; not watched in game).
+    pub const REMOVE_ALL_PED_WEAPONS_OF_CATEGORY: u64 = 0xB6BD_7F77_6A5B_4AEC;
     /// `_REMOVE_ALL_PED_AMMO` (ped).
     pub const REMOVE_ALL_PED_AMMO: u64 = 0x1434_4DEB_E47C_3F21;
 }
@@ -55,6 +60,8 @@ const FOW_BUDGET: Duration = Duration::from_millis(2);
 const CARRY_CLASSES: [u64; 3] = [1, 2, 3];
 /// Removal rounds on a first entry (each takes one weapon of each class), a quarter second apart.
 const STRIP_ROUNDS: u8 = 8;
+/// The last rounds on an RP server, which take the stored weapons too.
+const STORED_ROUNDS: u8 = 3;
 /// How often the game's money is read against the server's.
 const MONEY_EVERY: Duration = Duration::from_secs(1);
 
@@ -63,6 +70,8 @@ const ARMOUR_VITAL: u64 = 1;
 const WEAPON_LIST: &str = include_str!("weapons.txt");
 /// How long the server's answer to `spawn_point` is waited for.
 const SPAWN_WAIT: Duration = Duration::from_secs(10);
+/// How long the kept place waits for the game's autosave to be over.
+const PLACE_WAIT: Duration = Duration::from_secs(30);
 /// Random spots tried around the spawn before its centre.
 const SPAWN_TRIES: usize = 8;
 /// How often a snapshot is made.
@@ -77,11 +86,17 @@ pub(super) fn weapon_hashes() -> Vec<u32> {
         .collect()
 }
 
+fn names(list: &[u32]) -> String {
+    list.iter().map(|w| format!("0x{w:08X}")).collect::<Vec<_>>().join(" ")
+}
+
 enum Restore {
-    /// A first entry with nothing kept: single player's weapons taken off, one round a step.
+    /// A first entry with nothing kept: the save's weapons taken off, one round a step.
     Strip { round: u8, next: Instant },
     /// Waiting for the place (`perks_act`).
     Place(Progress),
+    /// The place not begun (the game's autosave is near): asked again, since when.
+    Later { p: Progress, since: Instant },
     /// `spawn_point {}` asked; the server's `teleport` is waited for this long at most.
     AskedSpawn { since: Instant },
     /// On the way to the spawn (`perks_act`, the ground found there).
@@ -108,13 +123,21 @@ pub(super) struct ProgressAct {
     /// least reached, and a failure said once.
     bank_floor: i64,
     stash_floor: i64,
-    bank_said: bool,
+    /// LinkoArts: the game's own money is in its file; looked for once off a server; the pocket is
+    /// held at the shops' limit (in a building).
+    before_kept: bool,
+    back_checked: bool,
+    pocket_cut: bool,
+    /// The sums the interface did not take yet.
+    untold: bool,
     /// The map being revealed: the next point, and when it started.
     reveal: Option<([f32; 2], Instant)>,
     /// Research only (`story_debug=1`).
     debug: story_debug::StoryDebug,
     /// The story kept off on an RP server (`crate::story`).
     story_off: story_off::StoryOff,
+    /// The heroes' small things taken away there (`crate::pockets`).
+    pockets: pockets_act::PocketsAct,
 }
 
 impl ProgressAct {
@@ -133,10 +156,14 @@ impl ProgressAct {
             wallet_said: false,
             bank_floor: 0,
             stash_floor: 0,
-            bank_said: false,
+            before_kept: false,
+            back_checked: false,
+            pocket_cut: false,
+            untold: false,
             reveal: None,
             debug: story_debug::StoryDebug::default(),
             story_off: story_off::StoryOff::default(),
+            pockets: pockets_act::PocketsAct::default(),
         }
     }
 
@@ -157,6 +184,7 @@ impl ProgressAct {
         unsafe { self.reveal_step(hook, shared, now) };
         unsafe { self.debug.tick(hook, shared, perks, &mut self.wallet, ped, now) };
         unsafe { self.story_off.tick(hook, ped, shared.in_world(), now) };
+        unsafe { self.pockets.tick(hook, ped, shared.in_world(), now) };
         unsafe { self.scan(hook, ped) };
         if now < self.next_snapshot {
             return;
@@ -229,6 +257,13 @@ impl ProgressAct {
         }
     }
 
+    /// Every weapon of the list this ped has now (one look at the whole list, at an entry only).
+    unsafe fn held(&self, hook: &Hook, ped: Entity) -> Vec<u32> {
+        let [a, b] = ped.cells();
+        let list = self.valid.as_ref().unwrap_or(&self.list);
+        list.iter().copied().filter(|w| unsafe { cell(hook, nid::HAS_PED_GOT_WEAPON, &[a, b, u64::from(*w), 0, 0]) } & 0xFF != 0).collect()
+    }
+
     unsafe fn restore_step(
         &mut self,
         hook: &Hook,
@@ -244,6 +279,10 @@ impl ProgressAct {
                 if !status.in_world || status.account.preview.active || perks.busy() || unsafe { dead_or_dying(hook, ped) } {
                     return;
                 }
+                // The kept hero first: the swap is another body, and this one would be left.
+                if progress::waits_for_lead(now) {
+                    return;
+                }
                 // The server sends the player to its spawn (an answer to `spawn_point`).
                 if let Some(at) = progress::take_spawn_to() {
                     unsafe { self.go_to_spawn(hook, perks, ped, at, now) };
@@ -251,13 +290,13 @@ impl ProgressAct {
                 }
                 // A first entry with nothing kept: single player's weapons go first.
                 if progress::take_strip() {
-                    log_line(hook, "progress: nothing kept here: single player's weapons taken off");
+                    log_line(hook, "progress: the save's own weapons are taken off");
                     self.restore = Some(Restore::Strip { round: 0, next: now });
                     return;
                 }
                 // What was kept (or the start weapons) next; then, with no place kept, the spawn.
                 if let Some(p) = progress::take_restore() {
-                    unsafe { self.start_restore(hook, perks, ped, p, now) };
+                    unsafe { self.start_restore(hook, perks, ped, p, now, now) };
                     return;
                 }
                 // Nothing kept, or no account: to the spawn, asked of the server (it allows the jump).
@@ -270,6 +309,7 @@ impl ProgressAct {
                     }
                 }
             }
+            Some(Restore::Later { p, since }) => unsafe { self.start_restore(hook, perks, ped, p, since, now) },
             Some(Restore::Place(p)) => match perks.take_restored() {
                 None => self.restore = Some(Restore::Place(p)),
                 Some(outcome) => {
@@ -296,12 +336,30 @@ impl ProgressAct {
                     }
                     unsafe { set_armour_value(hook, ped, 0.0) };
                 }
-                for class in CARRY_CLASSES {
-                    unsafe { call(hook, nid::REMOVE_PED_WEAPONS_OF_TYPE, &[a, b, class, 0]) };
+                // On an RP server: until none is found (a couple of rounds), the stored ones too.
+                let rp = crate::rp::is_rp();
+                let left = if rp { unsafe { self.held(hook, ped) } } else { Vec::new() };
+                if rp && round == 0 {
+                    log_line(hook, &format!("progress: the save gave {} weapons: {}", left.len(), names(&left)));
                 }
-                if round + 1 < STRIP_ROUNDS {
+                let clean = rp && left.is_empty();
+                if !clean {
+                    let native = if rp && round + STORED_ROUNDS >= STRIP_ROUNDS { nid::REMOVE_ALL_PED_WEAPONS_OF_CATEGORY } else { nid::REMOVE_PED_WEAPONS_OF_TYPE };
+                    for class in CARRY_CLASSES {
+                        unsafe { call(hook, native, &[a, b, class, 0]) };
+                    }
+                }
+                if !clean && round + 1 < STRIP_ROUNDS {
                     self.restore = Some(Restore::Strip { round: round + 1, next: now + Duration::from_millis(250) });
                 } else {
+                    if rp {
+                        log_line(hook, &if clean {
+                            format!("progress: none of the save's weapons left after {round} rounds")
+                        } else {
+                            format!("progress: the save's weapons that could not be taken, now without ammo: {}", names(&left))
+                        });
+                    }
+                    progress::stripped();
                     // What is carried is looked for again from the start.
                     self.found.clear();
                     self.carried.clear();
@@ -323,6 +381,7 @@ impl ProgressAct {
                         log_line(hook, &format!("progress: no ground found at the spawn point ({why})"));
                     } else {
                         let (spot, h, how) = unsafe { spawn_spot(hook, ped, at, progress::spawn()) };
+                        let h = at.h.unwrap_or(h);
                         unsafe {
                             place(hook, ped, spot);
                             let [a, b] = ped.cells();
@@ -374,13 +433,25 @@ impl ProgressAct {
 impl ProgressAct {
     /// What was kept put back: the place first (`perks_act`'s exact teleport), then the rest; a
     /// first sign-in's start weapons have no place.
-    unsafe fn start_restore(&mut self, hook: &Hook, perks: &mut perks_act::PerksAct, ped: Entity, p: Progress, now: Instant) {
+    unsafe fn start_restore(&mut self, hook: &Hook, perks: &mut perks_act::PerksAct, ped: Entity, p: Progress, since: Instant, now: Instant) {
         match p.pos {
             Some(at) if unsafe { perks.restore_place(hook, ped, at, true, p.heading, now) } => {
                 log_line(hook, "progress: putting the player back where they left");
                 self.restore = Some(Restore::Place(p));
             }
-            _ => self.restore = Some(Restore::Rest { p, next: 0 }),
+            // The autosave is near: the place is not given up for it.
+            Some(_) if now.duration_since(since) < PLACE_WAIT => {
+                if now == since {
+                    log_line(hook, "progress: the place waits: the game's autosave is near");
+                }
+                self.restore = Some(Restore::Later { p, since });
+            }
+            Some(_) => {
+                log_line(hook, "progress: the place was not put back (the autosave did not end): to the spawn point");
+                progress::ask_spawn();
+                self.restore = Some(Restore::Rest { p, next: 0 });
+            }
+            None => self.restore = Some(Restore::Rest { p, next: 0 }),
         }
     }
 
@@ -540,12 +611,16 @@ impl ProgressAct {
             if self.money_on {
                 self.money_on = false;
                 crate::money::reset();
-                (self.bank_floor, self.stash_floor, self.bank_said) = (0, 0, false);
+                (self.bank_floor, self.stash_floor) = (0, 0);
+            }
+            if crate::money::has_left() && status.in_world && !unsafe { dead_or_dying(hook, ped) } {
+                unsafe { self.give_back(hook) };
             }
             return;
         }
         self.money_on = true;
         if !status.in_world || !crate::money::following() || unsafe { dead_or_dying(hook, ped) } {
+            crate::money::unsettle(now);
             return;
         }
         if !unsafe { self.wallet.usable() } {
@@ -555,67 +630,181 @@ impl ProgressAct {
             }
             return;
         }
+        if !unsafe { self.keep_before(hook) } {
+            return;
+        }
+        if crate::rp::is_rp() {
+            unsafe { self.rp_money(hook, ped, now) };
+            return;
+        }
         if let Some(target) = crate::money::take_apply(now) {
             unsafe { self.set_money(hook, target, "the server's") };
             return;
         }
         let Some(b) = (unsafe { self.wallet.balances() }) else { return };
-        // LinkoArts: money of the game's the server does not see, held at its least: the stash on
-        // our servers, the bank too on an RP server (the server's is the account there).
-        if let Some(zero) = crate::money::held_cut(true, b.stash, self.stash_floor) {
-            match unsafe { self.wallet.set_stash(zero) } {
-                Ok(left) => {
-                    self.stash_floor = left;
-                    log_line(hook, &format!("money: the game's stash (${}) emptied (${left} left): on our servers money is the server's", b.stash));
+        if unsafe { self.empty_stash(hook, b.stash) } {
+            return;
+        }
+        match unsafe { self.reading(hook, b.cash + b.bank, 0, now) } {
+            Some((crate::money::Seen::Over(back), _)) => unsafe { self.set_money(hook, back, "more than the server's, put back to") },
+            _ => {}
+        }
+    }
+
+    /// LinkoArts: an RP server's character: the pocket is its cash, the game's bank its account, on
+    /// the HUD, the map and the game's own menus (the owner, 22.12). The server's sums count.
+    unsafe fn rp_money(&mut self, hook: &Hook, ped: Entity, now: Instant) {
+        use crate::money::{self, Acct, Seen};
+        let Some(b) = (unsafe { self.wallet.balances() }) else { return };
+        // Read first: what was spent since the last pass is not lost under a new sum.
+        let Some((cash, bank)) = (unsafe { self.reading(hook, b.cash, b.bank, now) }) else { return };
+        for (acct, seen) in [(Acct::Cash, cash), (Acct::Bank, bank)] {
+            match seen {
+                Seen::Same => {}
+                Seen::Spent(n) => log_line(hook, &format!("money: ${n} spent in the game ({acct:?}): to the server")),
+                Seen::Over(back) => {
+                    log_line(hook, &format!("money: the game's {acct:?} is more than the server's: back to ${back}"));
+                    money::again(acct);
+                }
+            }
+        }
+        // Rich in the pocket: a shop still sells at its limit, so in a building no more is held.
+        let indoors = b.cash > wallet::WALLET_CAP || self.pocket_cut;
+        let indoors = indoors && (unsafe { cell(hook, GET_INTERIOR_FROM_ENTITY, &ped.cells()) }) as u32 != 0;
+        if (indoors && b.cash > wallet::WALLET_CAP) || (self.pocket_cut && !indoors) {
+            self.pocket_cut = indoors;
+            money::again(Acct::Cash);
+        }
+        let mut told = self.untold;
+        if let Some(target) = money::take_apply(now) {
+            let want = money::rp_pocket(target, self.pocket_cut, wallet::WALLET_CAP);
+            match unsafe { self.wallet.set_pocket(want) } {
+                Ok(have) => {
+                    money::applied(have);
+                    log_line(hook, &format!("money: the pocket ${} -> ${have} (the server's cash ${target})", b.cash));
                 }
                 Err(e) => {
-                    self.stash_floor = b.stash;
-                    log_line(hook, &format!("money: the game's stash (${}) not emptied ({e})", b.stash));
+                    money::applied(b.cash);
+                    log_line(hook, &format!("money: the pocket stays ${} ({e}; the server's cash ${target})", b.cash));
                 }
             }
-            return;
+            told = true;
         }
-        if let Some(zero) = crate::money::held_cut(crate::rp::is_rp(), b.bank, self.bank_floor) {
-            match unsafe { self.wallet.set_bank(zero) } {
-                Ok(left) => {
-                    self.bank_floor = left;
-                    log_line(hook, &format!("money: the game's bank (${}) emptied (${left} left): on an RP server the bank is the server's", b.bank));
+        if let Some(target) = money::take_apply_in(Acct::Bank, now) {
+            match unsafe { self.wallet.set_account(target) } {
+                Ok((bank, map)) => {
+                    money::applied_in(Acct::Bank, bank);
+                    log_line(hook, &format!("money: the bank ${} -> ${bank}, on the map ${map} (the server's ${target})", b.bank));
                 }
-                Err(e) if !self.bank_said => {
-                    self.bank_said = true;
-                    log_line(hook, &format!("money: the game's bank (${}) not emptied ({e})", b.bank));
+                Err(e) => {
+                    money::applied_in(Acct::Bank, b.bank);
+                    log_line(hook, &format!("money: the bank stays ${} ({e}; the server's ${target})", b.bank));
                 }
-                Err(_) => {}
             }
+            told = true;
+        } else if !money::known(Acct::Bank) && self.bank_floor == 0 {
+            // The character is not here yet: not the save's own millions meanwhile.
+            self.bank_floor = 1;
+            let done = unsafe { self.wallet.set_account(0) };
+            log_line(hook, &format!("money: the bank ${} hidden until the character comes: {done:?}", b.bank));
+            told = true;
+        }
+        told |= unsafe { self.empty_stash(hook, b.stash) };
+        // The HUD hears the sums alone: no change event of the game's, so no «+$».
+        // While it takes none they are kept, and told as soon as it does.
+        if told {
+            let heard = unsafe { self.wallet.tell() };
+            if !heard && !self.untold {
+                log_line(hook, &format!("money: the interface takes no message now ({:?}): told again until it does", unsafe { self.wallet.ui() }));
+            } else if heard && self.untold {
+                log_line(hook, "money: the interface was told the sums");
+            }
+            self.untold = !heard;
+        }
+    }
+
+    /// LinkoArts: what the wallet read now says against the last reading (`crate::money::reading`);
+    /// a line for what would have been counted and was not.
+    unsafe fn reading(&mut self, hook: &Hook, cash: i64, bank: i64, now: Instant) -> Option<(crate::money::Seen, crate::money::Seen)> {
+        use crate::money::Seen;
+        let (who, there) = (unsafe { self.wallet.holder() })?;
+        let was = crate::money::in_game().unwrap_or(cash);
+        let seen = crate::money::reading(who, there, cash, bank, now);
+        if was != cash && matches!(seen, None | Some((Seen::Same, _))) {
+            log_line(hook, &format!("money: another wallet, or the player only just back ({who:X}): ${cash} in it, ${was} before; nothing counted as spent, the server's sums set again"));
+        }
+        seen
+    }
+
+    /// LinkoArts: the game's stash held at its least on our servers: the server does not see it.
+    unsafe fn empty_stash(&mut self, hook: &Hook, stash: i64) -> bool {
+        let Some(zero) = crate::money::held_cut(true, stash, self.stash_floor) else { return false };
+        match unsafe { self.wallet.set_stash(zero) } {
+            Ok(left) => {
+                self.stash_floor = left;
+                log_line(hook, &format!("money: the game's stash (${stash}) emptied (${left} left): on our servers money is the server's"));
+            }
+            Err(e) => {
+                self.stash_floor = stash;
+                log_line(hook, &format!("money: the game's stash (${stash}) not emptied ({e})"));
+            }
+        }
+        true
+    }
+
+    /// LinkoArts: the game's own money kept in a file before the first of the server's comes in. A
+    /// file still there is of a game that went down: what it says is the truth, not what is held.
+    unsafe fn keep_before(&mut self, hook: &Hook) -> bool {
+        if self.before_kept {
+            return true;
+        }
+        let Some(file) = before_file() else { return false };
+        if std::fs::read_to_string(&file).ok().and_then(|t| crate::money::Before::read(&t)).is_some() {
+            log_line(hook, "money: the game's own money is kept already (the last game went down with the server's)");
+            self.before_kept = true;
+            return true;
+        }
+        let Ok(before) = (unsafe { self.wallet.all() }) else { return false };
+        if let Err(e) = std::fs::write(&file, before.text()) {
+            if !self.wallet_said {
+                self.wallet_said = true;
+                log_line(hook, &format!("money: the game's own money could not be kept ({e}): it is not touched"));
+            }
+            return false;
+        }
+        log_line(hook, "money: the game's own money kept, to be given back on leaving");
+        self.before_kept = true;
+        true
+    }
+
+    /// LinkoArts: out of the server (or a start off it after a crash): the game's own money again.
+    unsafe fn give_back(&mut self, hook: &Hook) {
+        if self.back_checked && !self.before_kept {
             return;
         }
-        // LinkoArts: an RP server's bank is its own account: the game's is not counted there.
-        let bank = if crate::rp::is_rp() { 0 } else { b.bank };
-        match crate::money::observe(b.cash + bank) {
-            crate::money::Seen::Same | crate::money::Seen::Spent(_) => {}
-            crate::money::Seen::Over(back) => unsafe { self.set_money(hook, back, "more than the server's, put back to") },
+        if !unsafe { self.wallet.usable() } {
+            return;
+        }
+        let Some(file) = before_file() else { return };
+        let Some(before) = std::fs::read_to_string(&file).ok().and_then(|t| crate::money::Before::read(&t)) else {
+            (self.back_checked, self.before_kept) = (true, false);
+            return;
+        };
+        match unsafe { self.wallet.put_back(&before) } {
+            Ok(b) => {
+                let _ = std::fs::remove_file(&file);
+                (self.back_checked, self.before_kept, self.pocket_cut) = (true, false, false);
+                unsafe { self.wallet.post_hud() };
+                log_line(hook, &format!("money: out of the server: the game's own money again (cash ${}, bank ${}, stash ${})", b.cash, b.bank, b.stash));
+            }
+            // Not ready yet: again in a second.
+            Err(_) => {}
         }
     }
 
     /// The game's money made `target`: pocket cash up to [`crate::money::POCKET`], the rest in the
     /// bank (no amount is cut).
     unsafe fn set_money(&mut self, hook: &Hook, target: i64, why: &str) {
-        // LinkoArts: on an RP server the server's `cash` is the pocket (up to its limit, topped up
-        // after each spend); its bank is the server's own, the game's is left alone.
-        if crate::rp::is_rp() {
-            let cash = match unsafe { self.wallet.set_cash(target.clamp(1, wallet::WALLET_CAP)) } {
-                Ok(cash) => cash,
-                Err(e) => {
-                    log_line(hook, &format!("money: pocket cash not set ({e})"));
-                    unsafe { self.wallet.balances() }.map_or(0, |b| b.cash)
-                }
-            };
-            crate::money::applied(cash);
-            let kept = (target - cash).max(0);
-            let hud = unsafe { self.wallet.post_hud() };
-            log_line(hook, &format!("money: {why} ${target} (RP cash): pocket ${cash}{}; HUD told {hud}", if kept > 0 { format!(", ${kept} tops the pocket up") } else { String::new() }));
-            return;
-        }
         let (pocket, _) = crate::money::split(target);
         let cash = match unsafe { self.wallet.set_cash(pocket) } {
             Ok(cash) => cash,
@@ -649,6 +838,11 @@ impl ProgressAct {
             ),
         );
     }
+}
+
+/// The file of the game's own money, for this start's saves.
+fn before_file() -> Option<std::path::PathBuf> {
+    Some(story_debug::DIR.get()?.join(crate::money::Before::file(crate::saves::profile().as_deref())))
 }
 
 /// The armour: vital 1, while the ped has a max for it.

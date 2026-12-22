@@ -37,11 +37,13 @@ pub struct Jail {
     pub until: Instant,
     /// Where a player let out goes (the pack's exit point), when given.
     pub exit: Option<[f32; 3]>,
+    /// The police's (`jail.walk`): kept by the walls; the server moves them, not the mod.
+    pub walk: bool,
 }
 
 /// The admin jail when the server names no place: Leonida State Prison, the yard inside the
 /// walls (L527; the owner's choice, 14.12). The ground is found there.
-pub const PRISON_YARD: [f32; 3] = [-5045.4, 1822.2, 0.0];
+pub const PRISON_YARD: [f32; 3] = [-5066.0, 1780.0, 29.2];
 
 /// This player's RP character, as the server last said.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -151,6 +153,9 @@ struct State {
     reviving: Option<Reviving>,
     jail_kind: String,
     jail_reason: String,
+    /// `jail.status` of the police's: `prisoner`, `escaped`, or none; the term left of one on the run.
+    prisoner: String,
+    run_left_s: u64,
     /// The last order answered, and the server's words for it.
     answer: String,
     answer_text: String,
@@ -167,6 +172,8 @@ struct State {
     outbox: VecDeque<(&'static str, Value)>,
     /// uid -> the text over their head.
     tags: HashMap<String, String>,
+    /// Who serves a sentence (false) or is on the run from one (true), as the server lets this player see.
+    prisoners: HashMap<String, bool>,
     /// This player is down, until (the server's clock), and may go to a hospital.
     down_until: Option<Instant>,
     can_hospital: bool,
@@ -229,7 +236,7 @@ pub struct JobNow {
 
 /// `[rp]`'s keys from the last `job` (rp-civil-jobs), in the order written; `job_urgent_left_s`
 /// follows them.
-const JOB_KEYS: [&str; 17] = [
+const JOB_KEYS: [&str; 18] = [
     "job_level",
     "job_xp",
     "job_next_xp",
@@ -247,6 +254,7 @@ const JOB_KEYS: [&str; 17] = [
     "job_route_stop",
     "job_route_stops",
     "job_vehicle",
+    "job_vehicle_name",
 ];
 
 /// A number that grows with each change of the job's point, a reset too (the fiber's mark on the
@@ -277,12 +285,29 @@ pub fn welcome(payload: Option<&Value>) {
     let rp = payload.and_then(|w| w.get("mode")).and_then(Value::as_str) == Some("rp");
     let prices = payload.and_then(|w| w.get("rp")).cloned();
     // The places (`crate::places`): the server's list, or none off an RP server.
-    crate::places::set_list(if rp { prices.as_ref().and_then(|p| p.get("places")) } else { None });
+    let places = if rp { prices.as_ref().and_then(|p| p.get("places")) } else { None };
+    crate::places::set_list(places);
+    // Who stands at them (`crate::npcs`).
+    crate::npcs::set_list(places);
     crate::rppanel::welcome(if rp { prices.as_ref() } else { None });
     crate::depts::welcome(if rp { prices.as_ref() } else { None });
     crate::rpbiz::welcome();
+    crate::police::welcome(if rp { prices.as_ref() } else { None });
     // The start: slots, the editor, the backstories, the guide, the shacks (`crate::rpstart`).
     crate::rpstart::welcome(if rp { prices.as_ref() } else { None });
+    // What the others look like (`crate::peer_looks`).
+    crate::peer_looks::welcome(if rp { prices.as_ref() } else { None });
+    // The parts the server turned off (`[parts]`, `welcome.rp.parts_off`: only when some are).
+    let off: Vec<String> = prices
+        .as_ref()
+        .filter(|_| rp)
+        .and_then(|p| p.get("parts_off"))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    if let Ok(mut o) = PARTS_OFF.lock() {
+        *o = off;
+    }
     state(|s| {
         if !rp {
             *s = State::default();
@@ -312,9 +337,27 @@ pub fn is_rp() -> bool {
     state(|s| s.rp)
 }
 
-/// `char_tags {tags: [{uid, name, passport}]}`: the whole lobby's.
+/// The parts of the RP the server turned off (`welcome.rp.parts_off`: `garage`, `halls`, …).
+static PARTS_OFF: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The tests: the parts off as a server would say them.
+#[cfg(test)]
+pub fn set_parts_off(off: &[&str]) {
+    if let Ok(mut o) = PARTS_OFF.lock() {
+        *o = off.iter().map(|s| s.to_string()).collect();
+    }
+}
+
+/// Whether the part `name` of the RP is on (on unless the server said it is off).
+pub fn part_on(name: &str) -> bool {
+    PARTS_OFF.lock().map(|o| !o.iter().any(|x| x == name)).unwrap_or(true)
+}
+
+/// `char_tags {tags: [{uid, name, passport, prisoner?}]}`: the whole lobby's. `prisoner`: "inside" or
+/// "escaped", sent only to those who may see it.
 pub fn tags(payload: &Value) {
     let mut tags = HashMap::new();
+    let mut prisoners = HashMap::new();
     for t in payload.get("tags").and_then(Value::as_array).into_iter().flatten() {
         let uid = t.get("uid").and_then(Value::as_str).unwrap_or_default();
         let name: String = t.get("name").and_then(Value::as_str).unwrap_or_default().chars().filter(|c| !c.is_control()).take(40).collect();
@@ -324,12 +367,23 @@ pub fn tags(payload: &Value) {
         }
         let text = if passport.is_empty() { name.trim().to_string() } else { format!("{} · №{passport}", name.trim()) };
         tags.insert(uid.to_string(), text);
+        match t.get("prisoner").and_then(Value::as_str) {
+            Some("inside") => prisoners.insert(uid.to_string(), false),
+            Some("escaped") => prisoners.insert(uid.to_string(), true),
+            _ => None,
+        };
     }
     state(|s| {
         if s.rp {
             s.tags = tags;
+            s.prisoners = prisoners;
         }
     });
+}
+
+/// Whether `uid` serves a sentence (`Some(false)`) or escaped (`Some(true)`), when this player may see it.
+pub fn prisoner_of(uid: &str) -> Option<bool> {
+    state(|s| s.rp.then(|| s.prisoners.get(uid).copied()).flatten())
 }
 
 /// The text over `uid`'s head on an RP server, when the server named them.
@@ -390,14 +444,23 @@ pub fn jail(payload: &Value, now: Instant) {
     let at = pos(payload.get("p")).or(Some(PRISON_YARD));
     let exit = pos(payload.get("exit")).or_else(|| pos(payload.get("exit_p")));
     let r = payload.get("r").and_then(Value::as_f64).unwrap_or(15.0).clamp(3.0, 500.0) as f32;
-    let (kind, reason) = (text_of(payload, "kind"), text_of(payload, "reason"));
+    let (kind, mut reason) = (text_of(payload, "kind"), text_of(payload, "reason"));
+    let walk = payload.get("walk").and_then(Value::as_bool) == Some(true);
+    let status = text_of(payload, "status");
+    let prisoner = if matches!(status.as_str(), "prisoner" | "escaped") { status } else { String::new() };
+    if prisoner == "prisoner" {
+        // Under the interface's own clock of the term.
+        reason = format!("Заключённый · {}", reason.trim_start_matches("КПЗ: "));
+    }
     state(|s| {
         s.jail = match at {
-            Some(p) if s.rp && left > 0 => Some(Jail { p, r, until: now + Duration::from_secs(left), exit }),
+            Some(p) if s.rp && left > 0 => Some(Jail { p, r, until: now + Duration::from_secs(left), exit, walk }),
             _ => None,
         };
         s.jail_kind = if kind.is_empty() { "admin".into() } else { kind };
         s.jail_reason = reason;
+        s.prisoner = if s.rp { prisoner } else { String::new() };
+        s.run_left_s = payload.get("term_left_s").and_then(Value::as_u64).unwrap_or(0);
     });
 }
 
@@ -433,6 +496,12 @@ pub fn needs_char() -> bool {
     state(|s| s.need_char && s.me.is_none())
 }
 
+/// The character's sex as the server said it (`m`, `f`; empty before one is taken up): the emote
+/// wheel's moves the game has for it (`crate::emotes`).
+pub fn my_sex() -> String {
+    state(|s| s.me.as_ref().map(|m| m.sex.clone()).unwrap_or_default())
+}
+
 pub fn is_down() -> bool {
     state(|s| s.down_until.is_some())
 }
@@ -453,10 +522,20 @@ fn who_of(v: Option<&Value>) -> Option<(String, String)> {
     (!uid.is_empty()).then(|| (uid, text_of(v, "name")))
 }
 
+/// Who leads this player away, in the chat: a medic's stretcher is no arrest.
+fn led_line(payload: &Value, name: &str) -> (&'static str, String) {
+    if payload.get("stretcher").and_then(Value::as_bool) == Some(true) {
+        ("Скорая", format!("{name} везёт вас на носилках"))
+    } else {
+        ("Полиция", format!("{name} ведёт вас за собой"))
+    }
+}
+
 pub fn escort(payload: &Value) {
     let by = who_of(payload.get("by"));
     if let Some((_, name)) = &by {
-        crate::chat::local("warn", "Полиция", &format!("{name} ведёт вас за собой"));
+        let (from, text) = led_line(payload, name);
+        crate::chat::local("warn", from, &text);
     }
     CONVOY.lock().unwrap_or_else(|e| e.into_inner()).0 = by;
 }
@@ -473,6 +552,13 @@ pub fn convoy() -> (Option<String>, Option<(String, i32)>) {
     }
     let c = CONVOY.lock().unwrap_or_else(|e| e.into_inner());
     (c.0.as_ref().map(|(u, _)| u.clone()), c.1.clone())
+}
+
+/// Lying and taken along: `1` behind a medic (or a policeman), `2` in their car, `0` neither. No
+/// lock of [`STATE`]: the status is written under it.
+fn carried() -> u8 {
+    let c = CONVOY.lock().unwrap_or_else(|e| e.into_inner());
+    if c.1.is_some() { 2 } else { u8::from(c.0.is_some()) }
 }
 
 /// Seated by the police: the cuffs leave this player in the car.
@@ -500,6 +586,12 @@ pub fn heal_now() {
 
 pub fn take_heal() -> bool {
     HEAL.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Raised, not stood up yet: what heals waits, or standing up would take it back
+/// (`REVIVED_SHARE`; an admin's «поднят и вылечен» left 60 % of the health).
+pub fn raise_waits() -> bool {
+    state(|s| s.raise)
 }
 
 pub fn take_raise() -> bool {
@@ -551,11 +643,12 @@ pub fn status_text(now: Instant) -> String {
         // LinkoArts: the profession's uniform worn (`crate::uniform`).
         for (k, v) in crate::uniform::status_keys().into_iter().chain(crate::nitro::status_keys())
             .chain(crate::police::status_keys())
+            .chain(crate::cuffs::status_keys())
             .chain(crate::crime::status_keys())
         {
             t.push_str(&format!("{k}={}\n", line(&v)));
         }
-        t.push_str(&format!("need_char={}\n", u8::from(s.need_char && s.me.is_none())));
+        t.push_str(&format!("need_char={}\n", u8::from(s.need_char && s.me.is_none() && crate::entry::entered())));
         // The start (`crate::rpstart`): two characters and no choice in time, the first is taken.
         if let Some(id) = crate::rpstart::due(now).filter(|_| s.me.is_none()) {
             s.outbox.push_back(("character_select", serde_json::json!({ "id": id })));
@@ -611,6 +704,8 @@ pub fn status_text(now: Instant) -> String {
         t.push_str(&crate::jobs::rp_keys());
         // LinkoArts: this player's rank line and board (`crate::rpranks`).
         t.push_str(&crate::rpranks::rp_keys());
+        // LinkoArts: the street's traffic as the server said it (`crate::traffic`).
+        t.push_str(&crate::traffic::rp_keys());
 
         t.push_str(&format!(
             "life={}\nlife_left_s={}\ncan_hospital={}\nmedic_called={}\nmedic_price={}\nhospital_price={}\n",
@@ -621,6 +716,10 @@ pub fn status_text(now: Instant) -> String {
             num(s.medic_price),
             num(s.hospital_price),
         ));
+        // For larp's window: carried off, it is a strip (one sees the road).
+        if s.down_until.is_some() {
+            t.push_str(&format!("life_carried={}\n", carried()));
+        }
         t.push_str(&format!("life_end={}\n", s.life_end.as_ref().map_or(String::new(), |(n, how, paid)| format!("{n}:{how}:{paid}"))));
         t.push_str(&format!(
             "jail_left_s={}\njail_kind={}\njail_reason={}\n",
@@ -628,6 +727,10 @@ pub fn status_text(now: Instant) -> String {
             if jail.is_some() { line(&s.jail_kind) } else { String::new() },
             if jail.is_some() { line(&s.jail_reason) } else { String::new() },
         ));
+        // `prisoner`: `prisoner`, `escaped` or empty; on the run the term stands still.
+        let run = s.prisoner == "escaped";
+        let term = if run { s.run_left_s } else if s.prisoner.is_empty() { 0 } else { left(jail) };
+        t.push_str(&format!("prisoner={}\nprisoner_left_s={term}\n", s.prisoner));
         t.push_str(&format!("answer={}\nanswer_text={}\n", line(&s.answer), line(&s.answer_text)));
         for l in &s.log {
             t.push_str(&format!(
@@ -753,7 +856,7 @@ pub fn characters(payload: &Value) {
             return;
         }
         // The only one is played; of two the player chooses (`crate::rpstart`: `slot_need`).
-        let pick = crate::rpstart::characters(payload, s.me.is_some(), Instant::now());
+        let pick = crate::rpstart::characters(payload, s.me.is_some());
         if none {
             s.need_char = true;
             s.me = None;
@@ -1214,6 +1317,10 @@ pub fn order(cmd: &str, fields: &[(String, String)], id: &str, now: Instant) -> 
             },
         } };
         payload["rid"] = Value::from(id);
+        // Where the car stands, put away (`crate::garage`): its place.
+        if op == "vehicle_store" {
+            crate::garage::store_where(&mut payload);
+        }
         s.outbox.push_back((op, payload));
         // A list of the businesses is answered by the list itself too, but may be refused
         // (`not_owner`, `too_far`): waited for, the last one asked.
@@ -1269,6 +1376,18 @@ fn take_outgoing_at(now: Instant) -> Option<(&'static str, Value)> {
         {
             return Some(next);
         }
+        // A garage's car's look (`crate::garage`).
+        if s.rp
+            && let Some(next) = crate::garage::take_out()
+        {
+            return Some(next);
+        }
+        // The work vehicle a wreck (`crate::jobs`).
+        if s.rp
+            && let Some(next) = crate::jobs::take_out()
+        {
+            return Some(next);
+        }
         // Water on a fire, a fire seen (`crate::fire`).
         if s.rp
             && let Some(next) = crate::fire::take_out()
@@ -1300,6 +1419,8 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
     {
         // Its nitro, if the server fitted one (`crate::nitro`): the car made next carries it.
         crate::nitro::spawned(payload);
+        // Its look and its place (`crate::garage`): the car made for this grant gets them.
+        crate::garage::spawned(&format!("garage-{rid}"), payload);
         // An aircraft (server-core: `item: "spawn_air"`, `air: true`) is made as a bought one is.
         let air = payload.get("air").and_then(Value::as_bool) == Some(true) || text_of(payload, "item") == "spawn_air";
         let item = if air { "spawn_air" } else { "spawn_car" };
@@ -1316,6 +1437,10 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
         crate::perks::set_dress(&format!("garage-{rid}"), crate::perks::Dress { preset: hash("preset").or(dept_preset), n: hash("preset_n") });
         crate::perks::granted(&serde_json::json!({ "item": item, "arg": model, "grant": format!("garage-{rid}") }));
     }
+    // Put away (`crate::garage`): the car leaves the world, its parked copy is shown.
+    if error.is_none() && op == "vehicle_store" {
+        crate::garage::stored(payload);
+    }
     // A refusal `too_far` with the place to go (server-core's places): its waypoint.
     if error == Some("too_far")
         && let Some(place) = payload.get("place")
@@ -1325,6 +1450,20 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
     // The fiber's own water and fires seen (`crate::fire`): not waited for, a refusal not said.
     if rid.starts_with("fire-") {
         crate::fire::answered(payload, error);
+        return true;
+    }
+    // The medics' one key (`crate::rpems`): not waited for; a refusal is said.
+    if rid.starts_with(crate::rpems::RID) {
+        if let Some(code) = error {
+            refused("Помощь", code, &text_of(payload, "message"));
+        }
+        return true;
+    }
+    // The cuffs' key (`crate::cuffs`): not waited for; a refusal is said.
+    if let Some(text) = crate::cuffs::answered(payload, error) {
+        refused("Наручники", error.unwrap_or_default(), &text);
+    }
+    if rid.starts_with(crate::cuffs::RID) {
         return true;
     }
     // A place's key (`crate::places`): not waited for; a refusal is said (Home's notice and the
@@ -1376,6 +1515,15 @@ pub fn answered(payload: &Value, error: Option<&str>) -> bool {
     })
 }
 
+/// The fiber: an op to the server, not waited for.
+pub fn send_soon(op: &'static str, payload: Value) {
+    state(|s| {
+        if s.rp && s.outbox.len() < 64 {
+            s.outbox.push_back((op, payload));
+        }
+    });
+}
+
 /// A refusal said: Home's notice (`crate::chat::local`) and the game's own (the fiber takes it,
 /// [`take_said`]): the server's text, else its code.
 fn refused(title: &str, code: &str, text: &str) {
@@ -1415,12 +1563,16 @@ pub fn reviving(payload: Option<&Value>, now: Instant) {
 /// The session is over.
 pub fn reset() {
     state(|s| *s = State::default());
+    crate::entry::reset();
     crate::rpcity::reset();
     crate::places::reset();
+    crate::npcs::reset();
     crate::indoors::reset();
     crate::fire::reset();
     crate::rppanel::reset();
     crate::police::reset();
+    crate::cuffs::reset();
+    crate::lawpass::reset();
     crate::rpems::reset();
     crate::crime::reset();
     crate::rpbiz::reset();
@@ -1522,6 +1674,7 @@ fn job_keys_of(payload: &Value) -> (Vec<(&'static str, String)>, Option<Instant>
         ("job_route_stop", v(route.get("stop"))),
         ("job_route_stops", v(route.get("stops"))),
         ("job_vehicle", v(vehicle.get("model"))),
+        ("job_vehicle_name", v(vehicle.get("name"))),
     ];
     let until = order.get("left_s").and_then(Value::as_u64).map(|s| Instant::now() + Duration::from_secs(s.min(86_400)));
     (keys, until)
@@ -1663,7 +1816,10 @@ mod tests {
         let now = Instant::now();
         welcome(Some(&json!({ "server": "S", "mode": "rp" })));
         assert!(is_rp());
+        tags(&json!({ "tags": [{ "uid": "u1", "name": "Ann", "prisoner": "inside" }, { "uid": "u2", "name": "Bob", "prisoner": "escaped" }, { "uid": "u3", "name": "C", "prisoner": "x" }] }));
+        assert_eq!((prisoner_of("u1"), prisoner_of("u2"), prisoner_of("u3")), (Some(false), Some(true), None));
         tags(&json!({ "tags": [{ "uid": "u1", "name": "Ann Lee", "passport": "123-456" }, { "uid": "u2", "name": "Bob" }, { "uid": "", "name": "x" }] }));
+        assert_eq!(prisoner_of("u1"), None, "let out");
         assert_eq!(tag_of("u1").as_deref(), Some("Ann Lee · №123-456"));
         assert_eq!(tag_of("u2").as_deref(), Some("Bob"));
         assert_eq!(tag_of("u3"), None);
@@ -1677,7 +1833,9 @@ mod tests {
         assert_eq!(crate::perks::check("x", "").unwrap_err(), "downed");
         // Revived.
         life("alive", None, false, now);
+        assert!(raise_waits(), "a heal sent with it waits");
         assert!(!is_down() && take_raise() && !take_raise());
+        assert!(!raise_waits());
         // A hospital.
         assert!(fell(now));
         assert!(!hospital(&json!({ "p": [1, 2, 3] })), "a teleport that is not a hospital");
@@ -1696,6 +1854,17 @@ mod tests {
         jail(&json!({ "left_s": 60, "exit": [1, 2, 3] }), now);
         assert_eq!(jail_now(now).map(|j| (j.p, j.exit)), Some((PRISON_YARD, Some([1.0, 2.0, 3.0]))));
         jail(&json!({ "left_s": 0 }), now);
+        // The police's prisoner: walks, has the status; on the run no jail, the term stands.
+        jail(&json!({ "p": [1, 2, 3], "left_s": 60, "walk": true, "status": "prisoner", "kind": "police", "reason": "КПЗ: Кража" }), now);
+        assert!(jail_now(now).unwrap().walk);
+        let t = status_text(now);
+        assert!(t.contains("prisoner=prisoner\nprisoner_left_s=60\n") && t.contains("jail_reason=Заключённый · Кража\n"), "{t}");
+        jail(&json!({ "active": false, "status": "escaped", "term_left_s": 45 }), now);
+        assert!(jail_now(now).is_none());
+        let t = status_text(now + Duration::from_secs(30));
+        assert!(t.contains("prisoner=escaped\nprisoner_left_s=45\n") && t.contains("jail_left_s=0\n"), "{t}");
+        jail(&json!({ "active": false }), now);
+        assert!(status_text(now).contains("prisoner=\nprisoner_left_s=0\n"));
         assert_eq!(jail_now(now), None);
         // Others lying down.
         peer_down("u2", true);
@@ -2176,7 +2345,16 @@ mod tests {
         assert_eq!(order("rp_hospital", &[], "16", now), Err("too_soon".into()));
         assert_eq!(order("rp_medic", &[], "15", now), Ok(()));
         assert!(answered(&json!({ "op": "medic_call", "rid": "15" }), None));
-        assert!(status_text(now).contains("life=downed\nlife_left_s=100\ncan_hospital=0\nmedic_called=1\nmedic_price=300\nhospital_price=600\nlife_end=\n"));
+        assert!(status_text(now).contains("life=downed\nlife_left_s=100\ncan_hospital=0\nmedic_called=1\nmedic_price=300\nhospital_price=600\nlife_carried=0\nlife_end=\n"));
+        escort(&json!({ "by": { "uid": "m", "name": "Анна Смирнова" } }));
+        assert!(status_text(now).contains("\nlife_carried=1\n"));
+        assert_eq!(led_line(&json!({ "stretcher": true }), "Анна").0, "Скорая");
+        assert_eq!(led_line(&json!({}), "Анна").0, "Полиция");
+        seat(&json!({ "in": { "uid": "m", "name": "Анна Смирнова" }, "seat": 2 }));
+        assert!(status_text(now).contains("\nlife_carried=2\n"));
+        seat(&json!({ "in": null }));
+        escort(&json!({ "by": null }));
+        assert!(status_text(now).contains("\nlife_carried=0\n"));
         life_payload(&json!({ "state": "alive", "end": "revive" }));
         life("alive", None, false, now);
         character(&json!({ "cash": 600 }));
@@ -2210,14 +2388,14 @@ mod tests {
             "order": { "kind": "passengers", "title": "Пассажиры", "mult_pct": 100, "fragile": false, "crashes": 0, "breaks": 3,
                 "urgent": false, "left_s": null, "limit_kmh": null, "over_s": 0, "contract": null, "trailer": null, "xp": 3 },
             "carried": 0, "batch": null, "pending": 0, "route": { "id": "city", "title": "№ 1 «Вайс-Сити»", "stop": 1, "stops": 9 },
-            "catch": [], "vehicle": { "model": "bus2" } }));
+            "catch": [], "vehicle": { "model": "bus2", "name": "Городской автобус" } }));
         let p = job_place().unwrap();
         assert!(p.use_.is_none(), "an auto point offers no key");
         assert_eq!(p.sign, "Водитель автобуса: Остановитесь на остановке — $63");
         let st = status_text(now);
         assert!(st.contains("job=bus\njob_title=Водитель автобуса\njob_active=1\n"), "{st}");
         assert!(
-            st.contains("job_level=1\njob_xp=0\njob_next_xp=250\njob_bonus_pct=0\njob_rating=\njob_order=passengers\njob_order_title=Пассажиры\njob_fragile=0\njob_crashes=0\njob_limit_kmh=\njob_carried=0\njob_batch=\njob_pending=0\njob_route_title=№ 1 «Вайс-Сити»\njob_route_stop=1\njob_route_stops=9\njob_vehicle=bus2\njob_urgent_left_s=\n"),
+            st.contains("job_level=1\njob_xp=0\njob_next_xp=250\njob_bonus_pct=0\njob_rating=\njob_order=passengers\njob_order_title=Пассажиры\njob_fragile=0\njob_crashes=0\njob_limit_kmh=\njob_carried=0\njob_batch=\njob_pending=0\njob_route_title=№ 1 «Вайс-Сити»\njob_route_stop=1\njob_route_stops=9\njob_vehicle=bus2\njob_vehicle_name=Городской автобус\njob_urgent_left_s=\n"),
             "{st}"
         );
         assert!(st.contains("job_step=go\njob_key=\n"), "{st}");
@@ -2242,7 +2420,7 @@ mod tests {
         job(&json!({ "active": false, "earned": 0 }));
         assert!(!status_text(now).contains("[rp_mech_call]"), "the calls go with the shift");
         let st = status_text(now);
-        assert!(st.contains("job_level=\njob_xp=\n") && st.contains("job_vehicle=\njob_urgent_left_s=\n"), "{st}");
+        assert!(st.contains("job_level=\njob_xp=\n") && st.contains("job_vehicle=\njob_vehicle_name=\njob_urgent_left_s=\n"), "{st}");
         // F10's orders: lists answered at once, the rest by the server.
         assert_eq!(order("rp_work", &[], "w1", now), Ok(()));
         assert!(status_text(now).contains("answer=w1:rp_work:ok\n"));

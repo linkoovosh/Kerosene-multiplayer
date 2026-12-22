@@ -6,6 +6,9 @@
 //!   `ems_treating {item, title, seconds}` — a medic at work on this player or by it.
 //! * Out: `hurt {cause, part, pct}` when health is lost ([`hurt`], several hits within
 //!   [`MERGE`] one message), and the cause of the last hurt with `downed` ([`downed_payload`]).
+//! * The one key (22.12): `aid_hint {to, name, text, act, key, hold_ms, left_s}` says what this player
+//!   can do for the one hurt beside it («Осмотреть», «Поднять (10 с)»), or, lying itself, what is
+//!   wrong and who comes; the key held sends `aid {uid?}` ([`press`]) and the server does that thing.
 //! * F10 reads the server's parts `health` and `ems` (`crate::rppanel`); the EMS's orders go
 //!   through as they are (`rp_ems_*`).
 //!
@@ -22,7 +25,10 @@ pub const MERGE: Duration = Duration::from_millis(250);
 /// The cause of the last hurt is the knockout's for this long.
 const CAUSE_KEPT: Duration = Duration::from_secs(10);
 /// F10's EMS orders sent through as they are (`crate::rppanel::request`): `rp_<op>` → `<op>`.
-pub const THROUGH: [&str; 19] = [
+pub const THROUGH: [&str; 22] = [
+    "rp_aid",
+    "rp_first_aid",
+    "rp_ems_ready",
     "rp_ems_exam",
     "rp_ems_treat",
     "rp_ems_cancel",
@@ -62,12 +68,47 @@ pub struct Effects {
     pub title: String,
 }
 
+/// What the server says can be done now, or (lying) what is going on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hint {
+    /// The one hurt: a uid; empty: this player itself.
+    pub to: String,
+    pub text: String,
+    /// Something to press the key for.
+    pub act: bool,
+    pub key: String,
+    pub vk: u8,
+    pub hold_ms: u32,
+    /// Seconds in the text (`{left}`), counted here.
+    until: Option<Instant>,
+}
+
+/// The longest hold of the key the server may ask for, ms.
+const HOLD_MOST: u64 = 5_000;
+/// After a press nothing is sent again for this long.
+const AGAIN_AFTER: Duration = Duration::from_secs(1);
+
+/// Someone at work on someone (`ems_treating`).
+#[derive(Debug, Clone)]
+struct Treating {
+    item: String,
+    title: String,
+    /// This player does it; else it is done to them.
+    mine: bool,
+    /// The other one: the patient, or who treats.
+    name: String,
+    until: Instant,
+    all: Duration,
+}
+
 #[derive(Default)]
 struct State {
+    hint: Option<Hint>,
+    pressed: Option<Instant>,
+    presses: u32,
     effects: Effects,
     bed: Option<(String, [f32; 3])>,
-    /// A medic's work: what, until when.
-    treating: Option<(String, Instant)>,
+    treating: Option<Treating>,
     /// A hurt being gathered: cause, part, percent, since.
     pending: Option<(String, String, f32, Instant)>,
     last: Option<(String, String, Instant)>,
@@ -117,17 +158,111 @@ pub fn incoming(op: &str, p: &Value, now: Instant) {
             s.bed = name.zip(pos);
         }
         "ems_treating" => match p.get("item").and_then(Value::as_str) {
-            Some(_) => {
+            Some(item) => {
                 let title = p.get("title").and_then(Value::as_str).unwrap_or("Процедура").to_string();
                 let secs = p.get("seconds").and_then(Value::as_u64).unwrap_or(0).min(120);
-                s.lines.push_back(format!("EMS: {title} — {secs} с"));
-                s.treating = Some((title, now + Duration::from_secs(secs)));
+                let all = Duration::from_secs(secs);
+                s.treating = Some(Treating {
+                    item: item.chars().take(20).collect(),
+                    title,
+                    mine: p.get("mine").and_then(Value::as_bool).unwrap_or(false),
+                    name: p.get("name").and_then(Value::as_str).unwrap_or_default().replace(['\r', '\n'], " ").chars().take(60).collect(),
+                    until: now + all,
+                    all,
+                });
             }
             None => s.treating = None,
         },
+        "aid_hint" => {
+            s.hint = p.get("to").and_then(Value::as_str).map(|to| {
+                let text_of = |k: &str, most: usize| -> String { p.get(k).and_then(Value::as_str).unwrap_or_default().replace(['\r', '\n'], " ").chars().take(most).collect() };
+                let key = Some(text_of("key", 4).to_ascii_uppercase()).filter(|k| !k.is_empty()).unwrap_or_else(|| "Y".into());
+                let vk = crate::places::vk_of(&key).unwrap_or(b'Y');
+                let (name, text) = (text_of("name", 60), text_of("text", 240));
+                Hint {
+                    to: if to == "self" { String::new() } else { to.chars().take(64).collect() },
+                    // «Вера Раненая: осмотреть»; a line that names the player already stays as it is.
+                    text: if name.is_empty() || text.contains(&name) { text } else { format!("{name}: {}", lower_first(&text)) },
+                    act: p.get("act").and_then(Value::as_bool).unwrap_or(false),
+                    vk,
+                    key,
+                    hold_ms: p.get("hold_ms").and_then(Value::as_u64).unwrap_or(700).min(HOLD_MOST) as u32,
+                    until: p.get("left_s").and_then(Value::as_u64).map(|n| now + Duration::from_secs(n.min(86_400))),
+                }
+            });
+        }
         _ => {}
     });
 }
+
+fn lower_first(t: &str) -> String {
+    let mut c = t.chars();
+    c.next().map_or(String::new(), |f| f.to_lowercase().chain(c).collect())
+}
+
+/// «2 мин 05 с», «40 с».
+fn clock(s: u64) -> String {
+    if s >= 60 { format!("{} мин {:02} с", s / 60, s % 60) } else { format!("{s} с") }
+}
+
+/// The hint now, its seconds counted. While a medic (or this player) is at work: that, with how far
+/// along it is.
+pub fn hint(now: Instant) -> Option<Hint> {
+    state(|s| {
+        let mut h = s.hint.clone()?;
+        let left = h.until.map_or(0, |u| u.saturating_duration_since(now).as_secs());
+        h.text = h.text.replace("{left}", &clock(left));
+        h.act &= s.pressed.is_none_or(|t| now >= t + AGAIN_AFTER);
+        Some(h)
+    })
+}
+
+/// The key: `aid_key` of settings.ini when it names one, else the server's; its code and its name on
+/// the plate.
+pub fn key_of(setting: &str, hint: Option<&Hint>) -> (u32, String) {
+    match crate::config::key_code(setting) {
+        0 => hint.map_or((u32::from(b'Y'), "Y".into()), |h| (u32::from(h.vk), h.key.clone())),
+        code => (code, setting.trim().to_uppercase()),
+    }
+}
+
+/// The work under way: what (and to whom, by whom), its seconds left, how far along (0 to 1), whether
+/// it is this player's own (then the key stops it).
+pub fn work(now: Instant) -> Option<(String, u64, f32, bool)> {
+    state(|s| {
+        let t = s.treating.as_ref().filter(|t| now < t.until)?;
+        let left = t.until.duration_since(now);
+        let line = if t.name.is_empty() { t.title.clone() } else { format!("{}: {}", t.title, t.name) };
+        Some((line, left.as_secs() + 1, 1.0 - left.as_secs_f32() / t.all.as_secs_f32().max(0.1), t.mine))
+    })
+}
+
+/// The key held over one's own work: it stops.
+pub fn stop(now: Instant) {
+    state(|s| {
+        if !s.treating.as_ref().is_some_and(|t| t.mine && now < t.until) || s.pressed.is_some_and(|t| now < t + AGAIN_AFTER) {
+            return;
+        }
+        s.presses += 1;
+        s.pressed = Some(now);
+        s.outbox.push_back(("ems_cancel", json!({ "rid": format!("{RID}{}", s.presses) })));
+    });
+}
+
+/// The key held to its end: the server does the thing it told of.
+pub fn press(now: Instant) {
+    state(|s| {
+        let Some(h) = s.hint.as_ref().filter(|h| h.act && s.pressed.is_none_or(|t| now >= t + AGAIN_AFTER)) else { return };
+        let mut payload = if h.to.is_empty() { json!({}) } else { json!({ "uid": h.to }) };
+        s.presses += 1;
+        payload["rid"] = json!(format!("{RID}{}", s.presses));
+        s.pressed = Some(now);
+        s.outbox.push_back(("aid", payload));
+    });
+}
+
+/// The `rid` of the key's orders: a refusal is said (`crate::rp::answered`), nothing waits for them.
+pub const RID: &str = "chat-aid-";
 
 /// The effects to show now (none off an RP server or with no character: the fiber asks
 /// `crate::rp::is_rp()` itself).
@@ -142,6 +277,22 @@ pub fn in_bed() -> Option<(String, [f32; 3])> {
 /// A line for the corner of the screen.
 pub fn take_line() -> Option<String> {
     state(|s| s.lines.pop_front())
+}
+
+/// The mod itself has just set this player's health: raised at a share of it, healed.
+static GIVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn health_given() {
+    GIVEN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The fiber: the health now, `last` the one seen before: how much a wound took of it. Not the
+/// health the mod gave (a knocked-out player lies at full health, raised at a share of it: taken
+/// for a blow, every raise put a new wound on the one just treated, seen in game 22.12).
+pub fn lost(last: &mut Option<i32>, hp: i32, down: bool) -> Option<i32> {
+    let given = GIVEN.swap(false, std::sync::atomic::Ordering::Relaxed);
+    let was = last.replace(hp)?;
+    (!given && !down && was > hp).then_some(was - hp)
 }
 
 /// The fiber: health lost, `pct` of the most, of this cause at this part.
@@ -247,10 +398,24 @@ pub fn cause_of(on_fire: bool, in_car: bool, by_car: bool, falling: bool, by_ped
 pub fn rp_keys(now: Instant) -> String {
     state(|s| {
         let mut t = String::new();
-        if let Some((title, until)) = &s.treating
-            && now < *until
+        // The one key, for F10: what it does now.
+        if let Some(h) = &s.hint {
+            let left = h.until.map_or(0, |u| u.saturating_duration_since(now).as_secs());
+            t.push_str(&format!("aid_to={}\naid_text={}\naid_act={}\naid_key={}\n", h.to, h.text.replace("{left}", &clock(left)), u8::from(h.act), h.key));
+        }
+        // Someone at work, for the build's window: the lines are there only while it lasts.
+        if let Some(w) = &s.treating
+            && now < w.until
         {
-            t.push_str(&format!("ems_treating={title}\nems_treating_s={}\n", until.duration_since(now).as_secs()));
+            t.push_str(&format!(
+                "ems_treating={}\nems_treating_s={}\nems_treating_all_s={}\nems_treating_item={}\nems_treating_mine={}\nems_treating_name={}\n",
+                w.title,
+                w.until.duration_since(now).as_secs(),
+                w.all.as_secs(),
+                w.item,
+                u8::from(w.mine),
+                w.name
+            ));
         }
         t
     })
@@ -259,6 +424,54 @@ pub fn rp_keys(now: Instant) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_key_does_what_the_server_said_and_the_lying_see_the_time() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let t = Instant::now();
+        press(t);
+        assert!(take_outgoing(t).is_none(), "nothing told of: nothing sent");
+        incoming("aid_hint", &json!({ "to": "p_1", "name": "Вера Раненая", "text": "Осмотреть", "act": true, "key": "h", "hold_ms": 700, "left_s": null }), t);
+        let h = hint(t).unwrap();
+        assert_eq!((h.text.as_str(), h.vk, h.hold_ms, h.act), ("Вера Раненая: осмотреть", b'H', 700, true));
+        assert_eq!(key_of("", Some(&h)), (u32::from(b'H'), "H".into()));
+        assert_eq!(key_of("", None), (u32::from(b'Y'), "Y".into()));
+        assert_eq!(key_of("o", Some(&h)), (u32::from(b'O'), "O".into()));
+        assert!(rp_keys(t).contains("aid_text=Вера Раненая: осмотреть\naid_act=1\naid_key=H"));
+        press(t);
+        press(t);
+        assert_eq!(take_outgoing(t), Some(("aid", json!({ "uid": "p_1", "rid": "chat-aid-1" }))));
+        assert!(take_outgoing(t).is_none(), "once a second");
+        assert!(!hint(t).unwrap().act && hint(t + AGAIN_AFTER).unwrap().act);
+        // Only told: the key does nothing.
+        incoming("aid_hint", &json!({ "to": "p_1", "name": "Вера Раненая", "text": "Вера Раненая лежит в 9 м от вас", "act": false }), t);
+        assert_eq!(hint(t).unwrap().text, "Вера Раненая лежит в 9 м от вас");
+        press(t + AGAIN_AFTER);
+        assert!(take_outgoing(t + AGAIN_AFTER).is_none());
+        // Lying: the seconds count here.
+        incoming("aid_hint", &json!({ "to": "self", "text": "Ушиб. Больница по кнопке: {left}.", "act": false, "left_s": 95 }), t);
+        assert_eq!(hint(t).unwrap().text, "Ушиб. Больница по кнопке: 1 мин 35 с.");
+        assert_eq!(hint(t + Duration::from_secs(60)).unwrap().text, "Ушиб. Больница по кнопке: 35 с.");
+        incoming("aid_hint", &json!({ "to": null }), t);
+        assert!(hint(t).is_none());
+        reset();
+    }
+
+    #[test]
+    fn being_raised_at_a_share_of_the_health_is_no_wound() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = None;
+        assert_eq!(lost(&mut last, 150, false), None);
+        assert_eq!(lost(&mut last, 0, false), Some(150), "a blow");
+        // Lying: raised in place at full health, unhurt.
+        assert_eq!(lost(&mut last, 150, true), None);
+        // The order of the game: awake already, then given 60 % of the health.
+        assert_eq!(lost(&mut last, 150, false), None);
+        health_given();
+        assert_eq!(lost(&mut last, 90, false), None, "the mod's own 90, no wound of 40 %");
+        assert_eq!(lost(&mut last, 60, false), Some(30), "the next blow is one again");
+    }
 
     #[test]
     fn hurts_merge_and_the_knockout_knows_its_cause() {
@@ -279,6 +492,16 @@ mod tests {
         assert!(take_line().unwrap().starts_with("Сильное кровотечение"));
         incoming("ems_treating", &json!({ "item": "bandage", "title": "Бинт", "seconds": 4 }), t);
         assert!(rp_keys(t).contains("ems_treating=Бинт\nems_treating_s=4"));
+        assert!(work(t).is_some_and(|w| w.0 == "Бинт" && w.1 == 5 && w.2 < 0.01 && !w.3));
+        stop(t);
+        assert!(take_outgoing(t + Duration::from_secs(1)).is_none(), "another's work is not stopped by the key");
+        incoming("ems_treating", &json!({ "item": "bandage", "title": "Бинт", "seconds": 4, "mine": true, "name": "Вера Раненая" }), t);
+        assert!(rp_keys(t).contains("ems_treating_all_s=4\nems_treating_item=bandage\nems_treating_mine=1\nems_treating_name=Вера Раненая\n"));
+        assert_eq!(work(t).unwrap().0, "Бинт: Вера Раненая");
+        stop(t);
+        assert_eq!(take_outgoing(t).map(|o| o.0), Some("ems_cancel"));
+        incoming("ems_treating", &json!({ "item": null }), t);
+        assert!(!rp_keys(t).contains("ems_treating"));
         incoming("hospital_bed", &json!({ "name": "Больница", "pos": [1, 2, 3] }), t);
         assert_eq!(in_bed().unwrap().1, [1.0, 2.0, 3.0]);
         incoming("hospital_bed", &json!({ "name": null }), t);

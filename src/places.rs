@@ -19,10 +19,9 @@
 use serde_json::{Value, json};
 use std::sync::Mutex;
 
-/// How far a place's sign is seen, metres; nearer than [`SIGN_FULL`] it is drawn whole (150 m:
-/// the owner's test, 16.12, wanted them seen from 60-150 m).
+/// How far round the player the places are looked at each time, metres (`game::places_act` draws the
+/// near ones; the shift's point is routed to on the map from anywhere).
 pub const SIGN_RANGE: f32 = 150.0;
-pub const SIGN_FULL: f32 = 100.0;
 /// The most places kept from the server.
 /// (The merged server's welcome has 404, 15.12, and one player's list adds the criminal world's
 /// own, a raid's door, the fires and the calls' places: room for twice that; more is dropped and
@@ -95,9 +94,31 @@ struct State {
     /// LinkoArts: the place the player stands in (the fiber says), for the build's «Взаимодействие»
     /// with objects (`[rp] here_*`, `rp_place_use`).
     here: Option<Place>,
+    /// Where an NPC stands for a place, by the place's id (`game::npc_act` says): its feet.
+    npcs: std::collections::HashMap<String, [f32; 3]>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// The player's own key for the places whose key is E (`use_key`): its code and name.
+static USE_KEY: Mutex<Option<(u8, String)>> = Mutex::new(None);
+
+/// The player's key for the places (`use_key`), in the lists read already too.
+pub fn set_use_key(name: &str) {
+    let code = crate::config::key_code(name);
+    let key = u8::try_from(code).ok().filter(|c| *c != 0 && *c != b'E').map(|c| (c, name.trim().to_uppercase()));
+    let was = std::mem::replace(&mut *USE_KEY.lock().unwrap_or_else(|e| e.into_inner()), key.clone());
+    if was == key {
+        return;
+    }
+    let old = was.map_or(b'E', |k| k.0);
+    let (vk, name) = key.unwrap_or((b'E', "E".into()));
+    state(|s| {
+        for u in s.server.iter_mut().filter_map(|p| p.use_.as_mut()).filter(|u| u.vk == old) {
+            (u.vk, u.key) = (vk, name.clone());
+        }
+    });
+}
+
 static OPS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 /// LinkoArts, research only: `place_use` asked (`Multi\command.ini`), the place the player stands
@@ -182,6 +203,8 @@ pub fn use_of(v: &Value, fallback_prompt: &str) -> Option<Use> {
     let action = op_of(v.get("action").and_then(Value::as_str)?)?;
     let key = Some(text_of(v, "key", 4).to_ascii_uppercase()).filter(|k| !k.is_empty()).unwrap_or_else(|| "E".into());
     let vk = vk_of(&key)?;
+    let own = USE_KEY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (vk, key) = if vk == b'E' { own.unwrap_or((vk, key)) } else { (vk, key) };
     let mut args = v.get("args").filter(|a| a.is_object()).cloned().unwrap_or_else(|| json!({}));
     // server-core's job places carry the job beside the action (`job_start {job}`).
     if let Some(job) = v.get("job").and_then(Value::as_str)
@@ -243,6 +266,7 @@ pub fn set_list(list: Option<&Value>) {
     let mut places: Vec<Place> = list.and_then(Value::as_array).map_or(Vec::new(), |l| l.iter().filter_map(parse).collect());
     let dropped = places.len().saturating_sub(MOST);
     places.truncate(MOST);
+    own_names(&mut places);
     state(|s| {
         if dropped > 0 && dropped != s.dropped {
             s.note = Some(format!("places: the server's list has {} places, {dropped} over the {MOST} kept: dropped", MOST + dropped));
@@ -250,6 +274,243 @@ pub fn set_list(list: Option<&Value>) {
         s.dropped = dropped;
         s.server = places;
     });
+}
+
+/// Every place by a name of its own (22.12: fifteen «Тест: полиция», three «Гид штата Леонида»): one
+/// without a name takes its kind's ([`title_of`]); a name several share gets the landmark nearest to
+/// each after ` · `, and a number where that is still the same. A station's cars keep their models'
+/// names (they are not on the map).
+fn own_names(places: &mut [Place]) {
+    const LANDMARKS: [&str; 9] = ["police", "hospital", "spawn", "station", "home", "ranger_station", "fire_station", "courthouse", "bank"];
+    let fixed = |p: &Place| p.kind == "fleet";
+    for p in places.iter_mut().filter(|p| p.name.is_empty()) {
+        p.name = title_of(business_kind(&p.kind, &p.btype).unwrap_or_else(|| mark_kind(&p.kind))).to_string();
+    }
+    let count = |places: &[Place]| {
+        let mut n = std::collections::HashMap::<String, usize>::new();
+        for p in places.iter().filter(|p| !fixed(p)) {
+            *n.entry(p.name.clone()).or_default() += 1;
+        }
+        n
+    };
+    let shared = count(places);
+    let marks: Vec<([f32; 2], String)> =
+        places.iter().filter(|p| LANDMARKS.contains(&p.kind.as_str()) && shared.get(&p.name) == Some(&1)).map(|p| (p.at, p.name.clone())).collect();
+    for p in places.iter_mut().filter(|p| !fixed(p) && shared.get(&p.name).is_some_and(|n| *n > 1)) {
+        let far = |at: [f32; 2]| (at[0] - p.at[0]).hypot(at[1] - p.at[1]);
+        if let Some((_, by)) = marks.iter().filter(|(at, _)| far(*at) <= 1500.0).min_by(|a, b| far(a.0).total_cmp(&far(b.0))) {
+            p.name = format!("{} · {by}", p.name);
+        }
+    }
+    let shared = count(places);
+    let mut seen = std::collections::HashMap::<String, usize>::new();
+    for p in places.iter_mut().filter(|p| !fixed(p) && shared.get(&p.name).is_some_and(|n| *n > 1)) {
+        let n = seen.entry(p.name.clone()).or_default();
+        *n += 1;
+        p.name = format!("{} №{n}", p.name);
+    }
+}
+
+/// A kind of place in Russian (a place without a name of its own, on the map and in the world).
+pub fn title_of(kind: &str) -> &'static str {
+    match kind {
+        "courier" => "Курьерская служба",
+        "trucker" => "Грузоперевозки",
+        "supply" => "Поставки",
+        "bus" => "Автобусный парк",
+        "garbage" => "Вывоз мусора",
+        "builder" => "Стройка",
+        "electrician" => "Электросети",
+        "fisher" => "Рыбалка",
+        "lumberjack" => "Лесозаготовка",
+        "farmer" => "Ферма",
+        "pilot" => "Аэродром",
+        "collector" => "Инкассация",
+        "mechanic" => "Автосервис",
+        "job" => "Работа",
+        "taxi" | "taxi_call" => "Такси",
+        "police" => "Полиция",
+        "police_parking" => "Служебная парковка",
+        "police_dock" => "Служебный причал",
+        "jail" => "Тюрьма",
+        "ems" | "hospital" => "Больница",
+        "fire" | "fire_station" => "Пожарная часть",
+        "marina" => "Спасательный причал",
+        "ranger" | "ranger_station" | "park" => "Рейнджеры",
+        "hotel" => "Отель",
+        "home" | "rent" => "Жильё",
+        "property" => "Недвижимость",
+        "garage" => "Гараж",
+        "dealer" => "Автосалон",
+        "bank" => "Банк",
+        "atm" => "Банкомат",
+        "shop" | "business" => "Магазин",
+        "license" => "Лицензии",
+        "exam" => "Тест",
+        "lawyer" => "Адвокат",
+        "court" => "Коллегия адвокатов",
+        "courthouse" => "Суд",
+        "apply" => "Приём заявлений",
+        "spawn" => "Прибытие",
+        "call" => "Вызов",
+        "guide" => "Гид",
+        "shack" => "Трейлер",
+        "pawn" => "Ломбард",
+        "crime" | "crime_money" | "heist" => "Криминал",
+        "event" => "Событие",
+        "barber" => "Парикмахерская",
+        "store" => "Магазин 24/7",
+        "gunshop" => "Оружейный магазин",
+        "bar" => "Бар",
+        "club" => "Клуб",
+        "gym" => "Спортзал",
+        "food" => "Еда",
+        "fuel" => "Заправка",
+        "clothes" => "Магазин одежды",
+        "station" => "Вокзал",
+        "studio" => "Студия",
+        "news" => "СМИ",
+        _ => "Место",
+    }
+}
+
+/// A place's name as its sign in the world shows it: without the landmark [`own_names`] added.
+pub fn short_name(name: &str) -> &str {
+    name.split(" · ").next().unwrap_or(name).trim()
+}
+
+/// The fiber (`game::npc_act`): an NPC stands for the place `id` with its feet at `at`; `None`: gone.
+/// The glow goes under it and the sign over its head; the key works at the place as before.
+pub fn set_npc(id: &str, at: Option<[f32; 3]>) {
+    state(|s| match at.filter(|p| p.iter().all(|v| v.is_finite())) {
+        Some(at) => drop(s.npcs.insert(id.to_string(), at)),
+        None => drop(s.npcs.remove(id)),
+    });
+}
+
+/// Where the NPC of the place `id` stands, if there is one.
+pub fn npc_of(id: &str) -> Option<[f32; 3]> {
+    state(|s| s.npcs.get(id).copied())
+}
+
+/// What a place is to this player now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Standing {
+    /// The shift's point, the job under way, one's own service.
+    Mine,
+    Open,
+    /// Another job's start during a shift, a service one is not in, its cars when off duty.
+    Shut,
+}
+
+/// Which service a place belongs to (the server's faction ids); a hospital treats anyone.
+fn service_of(p: &Place) -> Option<&'static str> {
+    Some(match p.kind.as_str() {
+        "police" | "police_parking" | "police_dock" => "police",
+        "fire_station" | "marina" => "fire",
+        "ranger_station" => "ranger",
+        "court" => "lawyer",
+        "news" => "news",
+        "fleet" if p.id.contains("ranger") => "ranger",
+        "fleet" => "fire",
+        _ => return None,
+    })
+}
+
+/// `shift`: the job under way; `faction` and `on_duty`: this player's service.
+pub fn standing(p: &Place, shift: Option<&str>, faction: &str, on_duty: bool) -> Standing {
+    if p.id == "job" {
+        return Standing::Mine;
+    }
+    if let Some(on) = shift {
+        let start = p.use_.as_ref().filter(|u| u.action == "job_start");
+        let its = start.and_then(|u| u.args.get("job")).and_then(Value::as_str).unwrap_or(&p.kind);
+        if its == on {
+            return Standing::Mine;
+        }
+        if start.is_some() {
+            return Standing::Shut;
+        }
+    }
+    match service_of(p) {
+        // Its cars and boats are given on duty only.
+        Some(s) if s == faction && (on_duty || !matches!(p.kind.as_str(), "fleet" | "police_parking" | "police_dock")) => Standing::Mine,
+        Some(_) => Standing::Shut,
+        None => Standing::Open,
+    }
+}
+
+/// Why nothing can be done at a place that is [`Standing::Shut`], said there instead of the key;
+/// `None` where the server is to answer itself.
+pub fn why_not(p: &Place, standing: Standing, faction: &str) -> Option<&'static str> {
+    if standing != Standing::Shut {
+        return None;
+    }
+    match p.use_.as_ref()?.action {
+        "job_start" => Some("Сначала закончите смену"),
+        "duty" | "dept_car_take" | "fleet_take" => match service_of(p)? {
+            s if s == faction => Some("Сначала заступите на службу"),
+            "police" => Some("Только для полиции"),
+            "fire" => Some("Только для пожарных"),
+            "ranger" => Some("Только для рейнджеров"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The words under a place's name on its sign: what is done there, without the key («Курьер: взять
+/// смену»); nothing when they only say the name again.
+pub fn sign_line(p: &Place, shift: Option<&str>) -> String {
+    let text = match p.use_.as_ref().map(|u| as_now_in(u, shift)) {
+        Some(u) => u.prompt,
+        None => p.sign.clone(),
+    };
+    let base = short_name(&p.name);
+    let mut w = without_key(&text);
+    for sep in [":", " —", " -"] {
+        if let Some(rest) = w.strip_prefix(&format!("{base}{sep}")) {
+            w = rest.trim().to_string();
+        }
+    }
+    if w.to_lowercase() == base.to_lowercase() || w == p.name {
+        return String::new();
+    }
+    capital(&w)
+}
+
+/// Words without the half that names the key («… — зажмите E», «Удерживайте E — …»).
+fn without_key(text: &str) -> String {
+    let edge = |c: char| c.is_whitespace() || "—-,:.".contains(c);
+    let low = text.to_lowercase();
+    // (The same length in bytes, lowered or not: Russian letters.)
+    let Some(at) = ["зажмите", "удерживайте"].iter().filter_map(|k| low.find(k)).min().filter(|at| text.is_char_boundary(*at)) else {
+        return text.trim().to_string();
+    };
+    let (before, after) = text.split_at(at);
+    let pick = if before.trim_matches(edge).is_empty() { after.split_once(['—', '-', ',']).map_or("", |(_, r)| r) } else { before };
+    pick.trim_matches(edge).to_string()
+}
+
+fn capital(w: &str) -> String {
+    let mut c = w.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+/// The places within `range` metres of `me`, and the shift's point however far: what the fiber
+/// draws (only these are copied, not the whole city several times a second).
+pub fn near(me: [f32; 3], range: f32) -> Vec<Place> {
+    if !crate::rp::is_rp() {
+        return Vec::new();
+    }
+    let job = crate::rp::job_place();
+    let homes = crate::rpcity::home_places().into_iter().filter(|p| flat(p.at, me) <= range).collect();
+    let server = state(|s| s.server.iter().filter(|p| flat(p.at, me) <= range).cloned().collect());
+    let mut out = joined(server, job, homes);
+    for p in &mut out {
+        mine(p);
+    }
+    out
 }
 
 /// A line for the log, once (the fiber writes it).
@@ -327,7 +588,7 @@ pub fn map_kind(kind: &str) -> &'static str {
         "garage" | "dealer" => "garage",
         "bank" => "bank",
         "shop" | "license" | "exam" | "business" => "shop",
-        "apply" | "court" => "place",
+        "apply" | "court" | "courthouse" | "spawn" => "place",
         // LinkoArts RP's look: the criminal world's places apart (the server's crime kinds), each
         // with the icon of what goes on there.
         "gang" | "gang_base" | "mafia" | "turf" | "war" | "incident" => "crime",
@@ -362,20 +623,36 @@ pub fn business_kind(kind: &str, btype: &str) -> Option<&'static str> {
         "gunshop" => "gunshop",
         "taxi" => "taxi",
         "logistics" => "trucker",
+        "dealer" => "dealer",
         _ => return None,
     })
 }
 
 pub fn mark_kind(kind: &str) -> &'static str {
-    const OWN: [&str; 42] = [
+    const OWN: [&str; 44] = [
         "courier", "trucker", "supply", "bus", "garbage", "builder", "electrician", "fisher", "lumberjack", "farmer", "pilot",
         "collector", "mechanic", "event", "hospital", "hotel", "atm", "dealer", "license", "exam", "business", "fire_station",
         "marina", "police_parking", "police_dock", "ranger_station", "park", "lawyer", "court", "apply",
         // 21.12, the owner's sheet: the city's own places by their icons (server-rp-places' kinds).
         "barber", "bar", "club", "gym", "food", "fuel", "clothes", "station", "studio", "news", "store", "gunshop",
+        "courthouse", "spawn",
     ];
     // (Businesses by type: `business_kind`.)
     OWN.into_iter().find(|k| *k == kind).unwrap_or_else(|| map_kind(kind))
+}
+
+/// The marks of one's own job or service stand out on the map: the same icon in the objective's
+/// colour (`game::rp_act`'s `mark_style`).
+const MY_MARKS: [(&str, &str); 20] = [
+    ("courier", "my_courier"), ("trucker", "my_trucker"), ("supply", "my_supply"), ("bus", "my_bus"), ("garbage", "my_garbage"),
+    ("builder", "my_builder"), ("electrician", "my_electrician"), ("fisher", "my_fisher"), ("lumberjack", "my_lumberjack"),
+    ("farmer", "my_farmer"), ("pilot", "my_pilot"), ("collector", "my_collector"), ("mechanic", "my_mechanic"),
+    ("police", "my_police"), ("police_parking", "my_police_parking"), ("police_dock", "my_police_dock"),
+    ("fire_station", "my_fire_station"), ("ranger_station", "my_ranger_station"), ("court", "my_court"), ("news", "my_news"),
+];
+
+fn my_mark(kind: &'static str) -> &'static str {
+    MY_MARKS.iter().find(|(k, _)| *k == kind).map_or(kind, |(_, m)| m)
 }
 
 /// The places the map shows besides the shift's point and the home rented (marked by `crate::rp` and
@@ -386,6 +663,8 @@ pub fn map_marks() -> Vec<(&'static str, [f32; 2], String)> {
     }
     let homes = crate::rpcity::home_places();
     let mine = crate::rpcity::home_id();
+    let shift = crate::rp::shift_job();
+    let (faction, on_duty) = crate::rpcity::service();
     let server = state(|s| s.server.clone());
     joined(server, None, homes)
         .into_iter()
@@ -395,7 +674,11 @@ pub fn map_marks() -> Vec<(&'static str, [f32; 2], String)> {
         // A service's cars and boats stand by its station, which is marked; a fire and a 911 call
         // are marked by the fiber's own (`game::fire_act`, the dispatch's mark).
         .filter(|p| !matches!(p.kind.as_str(), "fleet" | "fire" | "call"))
-        .map(|p| (business_kind(&p.kind, &p.btype).unwrap_or_else(|| mark_kind(&p.kind)), p.at, p.name))
+        .map(|p| {
+            let kind = business_kind(&p.kind, &p.btype).unwrap_or_else(|| mark_kind(&p.kind));
+            let own = standing(&p, shift.as_deref(), &faction, on_duty) == Standing::Mine;
+            (if own { my_mark(kind) } else { kind }, p.at, p.name)
+        })
         .collect::<Vec<_>>()
         .pipe_nearest_atms(me())
 }
@@ -559,16 +842,9 @@ pub fn as_now_in(u: &Use, shift: Option<&str>) -> Use {
 /// the prompt without «зажмите E» and without the place's own name before it; a bank's page with
 /// no words of its own is «Деньги и счёт».
 pub fn what_of(u: &Use, name: &str) -> String {
-    let mut w = u.prompt.trim().to_string();
-    let low = w.to_lowercase();
-    if let Some(at) = low.find("зажмите") {
-        // «Сдать заказ — зажмите E» / «Зажмите E — сдать заказ» / «…, зажмите E»: the other half.
-        let (before, after) = (w[..at].to_string(), w[at..].to_string());
-        let after = after.split_once(['—', '-', ',']).map_or(String::new(), |(_, r)| r.to_string());
-        let pick = if before.trim_matches(|c: char| c.is_whitespace() || "—-,:.".contains(c)).is_empty() { after } else { before };
-        w = pick.trim_matches(|c: char| c.is_whitespace() || "—-,:.".contains(c)).to_string();
-    }
-    let name = name.trim();
+    let mut w = without_key(&u.prompt);
+    // (Without the landmark `own_names` gave it.)
+    let name = short_name(name);
     if !name.is_empty() {
         for sep in [":", " —", " -"] {
             if let Some(rest) = w.strip_prefix(&format!("{name}{sep}")) {
@@ -597,8 +873,7 @@ pub fn what_of(u: &Use, name: &str) -> String {
             _ => if w.is_empty() { name.to_string() } else { w },
         };
     }
-    let mut c = w.chars();
-    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+    capital(&w)
 }
 
 /// `[rp]`'s `here_*` (see [`rp_keys`]), with the shift under way (`shift`: its job). Called by
@@ -655,6 +930,12 @@ pub fn open_page(page: &str) {
     });
 }
 
+/// The same page at a place or a thing of its (`open_id`): a house one has the key to.
+pub fn open_at(page: &str, id: &str) {
+    state(|s| s.open_id = id.to_string());
+    open_page(page);
+}
+
 /// The fiber: a place's key was held to its end; its op goes to the server (or its page opens).
 pub fn used(u: &Use, id: &str) {
     if u.menu {
@@ -673,6 +954,10 @@ pub fn used(u: &Use, id: &str) {
             }
         });
         return;
+    }
+    // The courthouse: its cases are asked for below, and the page that shows them opens.
+    if u.action == "court" {
+        open_at("court", id);
     }
     let mut payload = u.args.clone();
     if !payload.is_object() {
@@ -695,8 +980,97 @@ pub fn take_used() -> Option<(&'static str, Value)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Every kind of place the server has (a57120a) or may send.
+    pub(crate) const SERVER_KINDS: [&str; 52] = [
+        "apply", "atm", "bank", "builder", "bus", "collector", "courier", "court", "courthouse", "dealer", "electrician", "exam",
+        "farmer", "fire_station", "fisher", "garbage", "guide", "home", "hospital", "license", "lumberjack", "marina", "mechanic",
+        "news", "pawn", "pilot", "police", "police_dock", "police_parking", "property", "ranger_station", "shack", "spawn", "taxi",
+        "trucker", "supply", "event", "jail", "hotel", "bar", "fuel", "store", "gunshop", "food", "clothes", "barber", "club", "gym",
+        "station", "studio", "gang", "heist",
+    ];
+
+    /// The server's own list (a57120a `places_json`, without the delivery points).
+    pub(crate) fn server_list() -> Vec<Place> {
+        let mut l: Vec<Place> = serde_json::from_str::<Value>(include_str!("places_server.json")).unwrap().as_array().unwrap().iter().filter_map(parse).collect();
+        own_names(&mut l);
+        l
+    }
+
+    /// 22.12, the owner: a key at every NPC. Whoever may stand at a place (all of them but the
+    /// arrival's and the marinas' marks, server-core `npcs.rs`) there is something to do and words
+    /// for it, without the key's own.
+    #[test]
+    fn whoever_stands_at_a_place_there_is_a_key_and_words_for_it() {
+        for p in server_list().iter().filter(|p| !matches!(p.kind.as_str(), "spawn" | "marina")) {
+            let Some(u) = &p.use_ else { panic!("{}: nothing to do there", p.id) };
+            let what = what_of(u, &p.name);
+            let low = what.to_lowercase();
+            assert!(!what.is_empty() && !u.key.is_empty() && !low.contains("зажмите") && !low.contains("удерживайте"), "{}: {what:?}", p.id);
+        }
+        let guide = server_list().into_iter().find(|p| p.kind == "guide").unwrap();
+        assert_eq!(what_of(guide.use_.as_ref().unwrap(), &guide.name), "Поговорить");
+    }
+
+    #[test]
+    fn a_place_not_for_this_player_says_why() {
+        let l = server_list();
+        let of = |kind: &str, action: &str| l.iter().find(|p| p.kind == kind && p.use_.as_ref().is_some_and(|u| u.action == action)).unwrap();
+        let why = |p: &Place, shift: Option<&str>, faction: &str, on_duty: bool| why_not(p, standing(p, shift, faction, on_duty), faction);
+        let (duty, car, courier) = (of("police", "duty"), of("police_parking", "dept_car_take"), of("courier", "job_start"));
+        assert_eq!(why(duty, None, "", false), Some("Только для полиции"));
+        assert_eq!(why(duty, None, "police", false), None);
+        assert_eq!(why(car, None, "police", false), Some("Сначала заступите на службу"));
+        assert_eq!(why(car, None, "police", true), None);
+        assert_eq!(why(courier, Some("bus"), "", false), Some("Сначала закончите смену"));
+        assert_eq!((why(courier, None, "", false), why(courier, Some("courier"), "", false)), (None, None));
+    }
+
+    #[test]
+    fn every_place_of_the_server_has_a_russian_kind_and_a_name_of_its_own() {
+        let l = server_list();
+        assert_eq!(l.len(), 331);
+        let mut seen = std::collections::HashSet::new();
+        for p in l.iter().filter(|p| p.kind != "fleet") {
+            assert!(!p.name.trim().is_empty() && !p.name.contains("Цель"), "{}", p.id);
+            assert!(seen.insert(p.name.clone()), "{} twice", p.name);
+        }
+        let of = |id: &str| l.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(of("exam_police_pd_belville").name, "Тест: полиция · Полиция Белвилла");
+        assert_eq!(sign_line(of("exam_police_pd_belville"), None), "$500");
+        assert_eq!((short_name(&of("guide_visa").name), sign_line(of("guide_visa"), None).as_str()), ("Гид штата Леонида", "Поговорить"));
+        assert_eq!(sign_line(of("atm_crosstown"), None), "Банкомат");
+        assert_eq!(sign_line(of("courier_rockridge"), None), "Курьер: взять смену");
+        assert_eq!(sign_line(of("courier_rockridge"), Some("courier")), "Закончить смену");
+        assert_eq!(sign_line(of("pawn_gellhorn"), None), "Купить замок: $150");
+        assert_eq!(prompt_line(of("pawn_gellhorn").use_.as_ref().unwrap(), &of("pawn_gellhorn").name), "Зажмите E — Купить замок: $150");
+        // Without a name of its own: its kind's.
+        let mut bare = vec![parse(&json!({ "id": "x", "kind": "marina", "pos": [0, 0] })).unwrap()];
+        own_names(&mut bare);
+        assert_eq!(bare[0].name, "Спасательный причал");
+    }
+
+    #[test]
+    fn ones_own_stands_out_and_what_is_of_no_use_is_dim() {
+        let l = server_list();
+        let of = |kind: &str| l.iter().find(|p| p.kind == kind).unwrap();
+        let s = |kind: &str, shift: Option<&str>, faction: &str, duty: bool| standing(of(kind), shift, faction, duty);
+        // Nobody yet: every job open to take, the services' own shut, the city's open.
+        assert_eq!([s("courier", None, "", false), s("bank", None, "", false), s("guide", None, "", false), s("hospital", None, "", false)], [Standing::Open; 4]);
+        assert_eq!([s("police", None, "", false), s("fire_station", None, "", false), s("fleet", None, "", false)], [Standing::Shut; 3]);
+        // On a courier's shift.
+        assert_eq!((s("courier", Some("courier"), "", false), s("bus", Some("courier"), "", false), s("atm", Some("courier"), "", false)), (Standing::Mine, Standing::Shut, Standing::Open));
+        // A policeman: the stations; the cars only on duty.
+        assert_eq!((s("police", None, "police", false), s("police_parking", None, "police", false), s("police_parking", None, "police", true)), (Standing::Mine, Standing::Shut, Standing::Mine));
+        assert_eq!(s("fire_station", None, "police", true), Standing::Shut);
+        // An exam and an application are for anyone.
+        assert_eq!((s("exam", None, "", false), s("apply", None, "", false)), (Standing::Open, Standing::Open));
+        for (k, m) in MY_MARKS {
+            assert_eq!(m.strip_prefix("my_"), Some(k));
+        }
+    }
 
     /// places-audit (21.12): the game's every ATM becomes a place; only the 3 nearest are marked.
     #[test]
@@ -763,6 +1137,18 @@ mod tests {
         assert_eq!(state(|s| (s.open.clone(), s.open_id.clone(), s.open_seq)), ("bank".into(), "atm_3".into(), seq + 1));
         assert_eq!(use_here("atm_9"), Err("too_far".into()), "another place");
         set_here(None);
+    }
+
+    /// 22.12: E at the courthouse asked for the cases and opened nothing.
+    #[test]
+    fn the_courthouses_key_asks_for_the_cases_and_opens_their_page() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        used(&use_of(&json!({ "action": "court", "label": "Суд: заседания — зажмите E" }), "").unwrap(), "courthouse_ocean");
+        assert_eq!(rp_keys(), "open=court\nopen_seq=1\nopen_id=courthouse_ocean\n");
+        let asked = state(|s| s.used.clone());
+        assert_eq!((asked.len(), asked[0].0), (1, "court"), "and the op goes to the server as before");
+        reset();
     }
 
     #[test]

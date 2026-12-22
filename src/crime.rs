@@ -106,7 +106,15 @@ pub fn request(
 
 /// The server's `ok` of an order: one with `open: "crime_…"` (the dealer's key held: `crime_market`,
 /// the gang's stash: `crime_stash`) opens that page of Home / F10, as a place with a menu does.
+///
+/// So does a house one was given the key to: its E sends `property_buy`, and the server, which sells
+/// no house one may enter, answers `open: "property"` with the house's id.
 pub fn answered(payload: &Value) -> bool {
+    if payload.get("open").and_then(Value::as_str) == Some("property") {
+        let Some(id) = payload.get("id").and_then(Value::as_str).filter(|i| good_name(i)) else { return false };
+        crate::places::open_at("property", id);
+        return true;
+    }
     match payload.get("open").and_then(Value::as_str).filter(|p| p.starts_with("crime") && good_name(p)) {
         Some(page) => {
             crate::places::open_page(page);
@@ -276,12 +284,24 @@ mod tests {
         crate::places::reset();
         assert!(!answered(&json!({ "op": "market_buy", "rid": "1", "item": "raw" })));
         assert!(!answered(&json!({ "op": "x", "open": "bank" })));
+        assert!(!answered(&json!({ "op": "property_buy", "open": "property" })), "no house named");
+        assert!(!answered(&json!({ "op": "property_buy", "open": "property", "id": "a\nopen=bank" })));
         assert!(!answered(&json!({ "op": "x", "open": "crime market\nopen=bank" })));
         assert!(crate::places::rp_keys().starts_with("open=\n"));
         assert!(answered(&json!({ "op": "market", "rid": "2", "open": "crime_market" })));
         assert_eq!(crate::places::rp_keys(), "open=crime_market\nopen_seq=1\nopen_id=\n");
         assert!(answered(&json!({ "op": "gang_stash", "open": "crime_stash" })));
         assert_eq!(crate::places::rp_keys(), "open=crime_stash\nopen_seq=2\nopen_id=\n");
+        crate::places::reset();
+    }
+
+    /// 22.12: E at a house one was given the key to opened nothing.
+    #[test]
+    fn a_house_one_has_the_key_to_opens_its_page() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::places::reset();
+        assert!(answered(&json!({ "op": "property_buy", "rid": "chat-place-1", "id": "house_d", "owned": false, "key": true, "open": "property" })));
+        assert_eq!(crate::places::rp_keys(), "open=property\nopen_seq=1\nopen_id=house_d\n");
         crate::places::reset();
     }
 

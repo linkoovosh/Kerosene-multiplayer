@@ -17,8 +17,16 @@ name = "multiprobe"
 path = "src/bin/multiprobe.rs"
 
 [[bin]]
+name = "neighbour"
+path = "src/bin/neighbour/main.rs"
+
+[[bin]]
 name = "synccheck"
 path = "src/bin/synccheck.rs"
+
+[[bin]]
+name = "streetbot"
+path = "src/bin/streetbot.rs"
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
@@ -27,6 +35,8 @@ sha1 = "0.10.6"
 base64 = "0.22.1"
 # Windows: SChannel (what Wine implements). Linux: OpenSSL, for the probe/tests.
 native-tls = "0.2.14"
+# LinkoArts: the RP voice's codec (`voice_net`): pure Rust, BSD-3-Clause.
+opus-pure = "0.2.4"
 # Win32 is called directly (kernel32), so no windows-sys features to track.
 
 [features]

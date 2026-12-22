@@ -115,6 +115,10 @@ struct State {
     /// This player drives a taxi (asked for, and confirmed by the server's `ok`).
     taxi_duty: bool,
     taxi_duty_asked: Option<bool>,
+    /// `taxi_shift`: the car on duty (`rent`, `own`), the rent of a cab, whose cab it is.
+    taxi_car: String,
+    taxi_rent: Option<i64>,
+    taxi_company: String,
     /// The unit on duty (`char.unit`: the fire service's `engine`, `rescue`, the rangers' `park`, `trail`).
     unit: String,
     unit_title: String,
@@ -228,6 +232,11 @@ pub fn service_on_duty() -> bool {
     state(|s| s.on_duty && matches!(s.faction.as_str(), "police" | "ems" | "fire"))
 }
 
+/// This player's service (its id, empty without one) and whether they are on duty.
+pub fn service() -> (String, bool) {
+    state(|s| (s.faction.clone(), s.on_duty))
+}
+
 /// Whether this player is in handcuffs now (the fiber holds them).
 pub fn is_cuffed() -> bool {
     state(|s| s.cuffed.is_some())
@@ -315,6 +324,20 @@ pub fn taxi_calls(payload: &Value) {
         // Only a driver on duty is sent them.
         s.taxi_duty = true;
         s.taxi_calls = calls;
+    });
+}
+
+/// `taxi_shift {on, car: "rent"|"own", rent, company}`: the duty as the server has it, however it
+/// began or ended (the employer's window ends it too).
+pub fn taxi_shift(payload: &Value) {
+    state(|s| {
+        s.taxi_duty = payload.get("on").and_then(Value::as_bool) == Some(true);
+        s.taxi_car = text_of(payload, "car");
+        s.taxi_rent = payload.get("rent").and_then(Value::as_i64);
+        s.taxi_company = text_of(payload, "company");
+        if !s.taxi_duty {
+            s.taxi_calls.clear();
+        }
     });
 }
 
@@ -539,6 +562,7 @@ pub fn rp_keys() -> String {
             line(&taxi.to),
             u8::from(taxi.rate)
         ));
+        t.push_str(&format!("taxi_car={}\ntaxi_rent={}\ntaxi_company={}\n", line(&s.taxi_car), num(s.taxi_rent), line(&s.taxi_company)));
         t.push_str(&format!("sms_seq={}\ndispatch_seq={}\n", s.sms_seq, s.dispatch_seq));
         t.push_str(&format!("unit={}\nunit_title={}\nseason={}\n", line(&s.unit), line(&s.unit_title), line(&s.season)));
         t
@@ -633,7 +657,15 @@ pub fn request(
         "rp_escort" => who().map(|uid| ("escort", json!({ "uid": uid, "on": on() }))),
         "rp_seat" => who().map(|uid| ("seat", json!({ "uid": uid }))),
         "rp_unseat" => who().map(|uid| ("unseat", json!({ "uid": uid }))),
-        "rp_uncuff" => who().map(|uid| ("uncuff", json!({ "uid": uid }))),
+        // `/uncuff имя причина` (`line`): whom and why in one.
+        "rp_uncuff" => {
+            let line = get("line");
+            let found = if line.is_empty() { who().map(|u| (u, get("reason"))) } else {
+                let (uid, why) = crate::cuffs::who_and_why(&line, near);
+                uid.map(|u| (u, why)).ok_or_else(|| "too_far".to_string())
+            };
+            found.map(|(uid, why)| ("uncuff", if why.is_empty() { json!({ "uid": uid }) } else { json!({ "uid": uid, "reason": why }) }))
+        }
         "rp_police_fine" => match int("amount").filter(|a| *a > 0) {
             None => Err("bad_amount".into()),
             Some(amount) => {
@@ -676,7 +708,11 @@ pub fn request(
         "rp_taxi_duty" => {
             let want = on();
             state(|s| s.taxi_duty_asked = Some(want));
-            Ok(("taxi_duty", json!({ "on": want })))
+            // Which car, when it is said; else the server asks (its window).
+            match get("car").to_ascii_lowercase().as_str() {
+                car @ ("rent" | "own") if want => Ok(("taxi_duty", json!({ "on": true, "car": car }))),
+                _ => Ok(("taxi_duty", json!({ "on": want }))),
+            }
         }
         // rp-civil-jobs: `tariff=economy|comfort|business`; none: the server's own (economy).
         "rp_taxi_call" => match get("tariff").to_ascii_lowercase().as_str() {

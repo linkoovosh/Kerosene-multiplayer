@@ -10,6 +10,59 @@ This branch (`linkoarts`) is Satanas1275's Kerosene Multi 1.1.1 with changes by 
 same licence (CC BY-NC-SA 4.0, non-commercial). `Multi.asi` reports the author's version (1.1.1);
 LinkoArts' releases are tagged `v<author's version>-linkoarts.<n>`.
 
+### Next: the employers at the jobs' bases
+
+With server-core's `employers.rs` («РП-работодатели-договор-22.12.md»):
+- `hello` says `windows: ["employer"]`; a base's key then sends `employer`, and the answer opens Home's page
+  `employer` (`open`, `open_id`) with `[rp_employer]`, `[rp_employer_need]`, `[rp_employer_button]`; a button is
+  `rp_employer_do {do, job}`. `[rp] job_hired`, `job_hired_title`; `rp_job_quit`, `rp_job_skip`.
+- The taxi park's cab: `job_vehicle` with `preset` (the Stanier in the game's taxi version) and `park` (beside
+  the park, never on the road); the window's `rent` and `own`; `taxi_shift` is `[rp] taxi_duty`, `taxi_car`,
+  `taxi_rent`, `taxi_company` (a shift ended in the window left `taxi_duty=1` before).
+- A city's call for the mechanic has its own car (`breakdown`): at the kerb by the call, locked, the bonnet up and
+  smoking; `vehicle_repair {breakdown}` repairs that one alone, a mechanic's truck is never what is repaired.
+  It is sent as this player's own spawn, not in the host's street.
+- A work vehicle burnt out, sunk or gone is told to the server once (`job_vehicle {lost: true}`).
+- Not watched in game.
+
+### next: the prison's guards, handcuffs by hand
+
+- **The game's closed areas** (`src/lawpass.rs`, `game/rp_act.rs`; the server's `law_pass {zones}`): the game makes
+  anybody within the state prison's fence wanted, and its towers shoot. For who serves, was just let out or is on
+  duty the game's wanted level is off there before a star could come; stars a station, a hospital or a job's hangar
+  gives to who works there are taken off. Others are wanted as in the game; stars from outside stay, and after a
+  shot or a blow nothing is forgiven for a minute (but to an officer in the prison). The log says where stars came.
+- **An officer** (`why: "police"`) has the game's wanted level off everywhere, on duty or not. The game then marks
+  nobody for its own officers: `game/world_sync.rs`' `cops` watches those around, and one killed by this player goes to
+  the server as `cop_npc_killed {p}`, which gives the stars (`law_stars {stars, reason}`, also for an escape).
+  The cap is looked at every pass and set again at once when the game's script or a new body undid it.
+- **The police's prisoner** walks (`jail {walk: true}`): not held nor put back by the mod; `[rp]`'s `prisoner`
+  (`prisoner`, `escaped` or empty) and `prisoner_left_s`.
+- **A service car's own light bar and siren** (`game_siren`, on; 0 turns it off; for a whole server its
+  `[parts] siren = false`, `welcome.rp.parts_off`; `game/police_act.rs`): the
+  game's calls in place of the mod's lamps, on one's car and on the others' copies (`Ride.sr`, `lb`: the lights alone
+  are quiet there too). A car the game lights no bar on keeps the lamps. The calls are ViceNativeELS's
+  (`src/main.cpp`, © 2026 paulohenriquekavasouza, MIT licence). `siren_key` (G) now turns the lights alone, then the
+  siren, then off.
+- **Colleagues on the map** (`game/colleagues_act.rs`; the server's `colleagues {list}`): the police on duty have a mark
+  each, put again as they go. `blips_move` (on; 0 turns it off) moves the marks in place, also a call's whose
+  caller walks, and flashes a colleague's with the light bar on and a new call's for a minute; when the game does not
+  move them they are put again. The calls are VI-CopBlips' (© 2026 IkBrian, MIT licence).
+- **The led walk by themselves** (`lead_task`, on; 0 turns it off; `game/convoy_act.rs`): the game's follow task on
+  the led player's own body, the walking keys off meanwhile; when they do not walk by it, moved by the mod as before.
+- **The key** (`cuff_key`, H; `src/cuffs.rs`, `game/cuffs_act.rs`): held close to a player in front, on foot,
+  with no wall between: `cuff` or `uncuff`; let go: `cuff_stop`. The prompt («Снять наручники: …») shows for
+  whom the server gave `cuff_right` alone (the police on duty, a ranger in a park); the distance, the time and
+  the right are the server's (`police/cuffs.rs`). A bar on both screens (`cuffing`, `cuffing_stopped`); the
+  officer turns to them. `/uncuff [name] [reason]`; `rp_uncuff` and `rp_case_release` take `reason`.
+  `[rp] cuff_right, cuffing, cuffing_name, cuffing_by, cuffing_pct`.
+- **The cuffed on the others' screens**: their doubles have the game's cuffs on (`char_tags`' `cuffed`).
+- **An officer who stands and turns round** faces the one he leads: they slid behind his back again before.
+- **Not there**: a clip of the cuffs put on (this build starts no clip on its own; none of the 1 424
+  scenarios is an arrest's) and a sound (no native that plays one is known). `cuff_task=1` tries the game's
+  `TASK_ARREST_PED` on the officer: not seen in the game yet, off.
+- Checked: 408 unit tests. In game: to check — all of it.
+
 ### linkoarts.31: the RP start, the map's places by the game's own icons and Russian names, the autosave kept safe
 
 The RP after .30's branches, tested on the build's 0.49.x with an RP server (14–21.12):
@@ -106,8 +159,14 @@ shows comes as `rp_panel` parts, written without the mod knowing them.
   (`rp_fine_pay`) as numbers. **Nitro bought at a workshop** (`item_effect {effect: nitro, vehicle}`) is on
   the garage's car already out at once, its charges full (by `ok vehicle_spawn`'s `id`), or on the one asked
   for and not made yet; before, only from the car's next `vehicle_spawn`.
-- **Ranks seen** (`src/rpranks.rs`, `game/ranks_act.rs`): «Сержант · VCPD · K9» over a member on duty in the
-  faction's colour with 1–5 bars, «… · борт 214» over the car they drive; a department car's livery
+- **Names over heads** (`game/tags_act.rs`): a white name in any letters, the passport's number small and grey
+  beside it; it follows the head's bone, those in one car are a column over its roof. On an RP server seen to
+  25 m (fading from 15), off it and for one's own service on duty to 60 m; walls, cars and the own body hide
+  it; the wanted stars there are for the police on duty; knocked out: grey, with a help badge; 12 at once.
+  «Заключённый» / «В бегах» under the name by `char_tags`' optional `prisoner` (`inside` | `escaped`).
+  A microphone after the row while the player's voice is heard: `crate::talking::heard(uid, now)` at each frame.
+- **Ranks seen** (`src/rpranks.rs`, `game/ranks_act.rs`): the service's round badge by the name and «Сержант ·
+  VCPD · K9» under it for a member on duty, «… · борт 214» over the car they drive; a department car's livery
   (`fleet_car`'s preset, `_APPLY_VEHICLE_PRESET_BY_HASH`) and parts on one's own and on the copies; a
   detective of CIU and an unmarked car show nothing; `[rp] rank_line, rank_board`.
 - **The city's life**: 18 orders (news and ads, the bank's loans and savings, events, calls taken by a
@@ -178,7 +237,7 @@ The contract «РП-работы-глубже-договор-15.12.md» (server-
   `bags`: none fits, nothing), cleared when let go. All 13 jobs' points are the job's colour and map mark.
   `[rp]`: `job_level`, `job_xp`, `job_next_xp`, `job_bonus_pct`, `job_rating`, `job_order`, `job_order_title`,
   `job_fragile`, `job_crashes`, `job_limit_kmh`, `job_carried`, `job_batch`, `job_pending`, `job_route_title`,
-  `job_route_stop`, `job_route_stops`, `job_vehicle`, `job_urgent_left_s` (counts down from `order.left_s`);
+  `job_route_stop`, `job_route_stops`, `job_vehicle` (the model), `job_vehicle_name` (as the player reads it; empty with an older server), `job_urgent_left_s` (counts down from `order.left_s`);
   `job_step`, `job_hint` as before (the server's).
 - **The work vehicle** (`job_vehicle {job, model, name, plate, pos, trailer, again}`): made as a bought car is
   (the model streamed in, unlocked, without the Key Cloner), at `pos` on the ground found as a place's is (a few
@@ -1012,6 +1071,40 @@ licence (`LICENSE`): play it, change it, pass it on — with credit, without
 selling it, and under the same terms.
 
 What it links against keeps its own terms: ViceHook is MIT, and the natives it
-exposes (`sdk/inc/natives.h`) are CC BY 4.0. The emulator and the game are not
-this repository's, and neither is their licence.
+exposes (`sdk/inc/natives.h`) are CC BY 4.0. The RP voice's codec,
+[opus-pure](https://github.com/stephenberry/opus-pure) (Opus in pure Rust), is
+BSD-3-Clause: its copyright notice and licence go with every build that has it.
+The emulator and the game are not this repository's, and neither is their licence.
 
+
+## Third-party (THIRD_PARTY.md)
+
+What was learned from other projects. The code is our own; the numbers (hashes, offsets, layouts) come from them.
+
+- **Deep Pockets** (https://github.com/tv7/DeepPockets, MIT, Copyright (c) 2026 Deep Pockets contributors): how the
+  game's inventory tree is walked, the request that uses a thing up and the list of the story's items
+  (`src/pockets.rs`, `src/game/pockets_act.rs`).
+- **Kerosene** (https://github.com/ACDevkit/Kerosene, MIT): the inventory's records and the tables Deep Pockets' lists
+  were made from.
+- **Real Garages VI** (https://github.com/korpsicle/real-garages-vi, MIT): the mark of a car registered to the heroes
+  (`src/story.rs`).
+
+### The MIT licence
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

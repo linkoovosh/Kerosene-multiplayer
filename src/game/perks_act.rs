@@ -138,6 +138,8 @@ struct Spawn {
     dress: Option<crate::perks::Dress>,
     /// LinkoArts: a police department's car (`crate::depts`): taken away when the server takes it back.
     service: bool,
+    /// LinkoArts: a garage's car (`crate::garage`): its look, plate and place.
+    garage: Option<crate::garage::Made>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -391,6 +393,7 @@ impl PerksAct {
                     seat_tries: 0,
                     next_seat: now,
                     dress: crate::perks::take_dress(&grant.grant),
+                    garage: crate::garage::take_made(&grant.grant),
                     service: crate::depts::is_service(&grant.grant),
                 })
             }
@@ -446,7 +449,15 @@ impl PerksAct {
             return (waited > MODEL_WAIT).then_some(Err("no_model"));
         }
         let mover = unsafe { vehicle_in(hook, ped) }.unwrap_or(ped);
-        let (spot, heading) = unsafe { spot_for(hook, ped, mover, spawn.kind) };
+        // LinkoArts: a garage's car at its place, when the player is near it (`crate::garage`).
+        let me = unsafe { coords(hook, ped) };
+        let parked = spawn.garage.as_ref().and_then(|g| g.spot).filter(|(p, _)| {
+            (p[0] - me[0]).hypot(p[1] - me[1]) <= crate::garage::SPOT_NEAR && p[2] != 0.0
+        });
+        let (spot, heading) = match parked {
+            Some((p, h)) => ([p[0], p[1], p[2] + 0.3], h),
+            None => unsafe { spot_for(hook, ped, mover, spawn.kind) },
+        };
         // The car the player sits in holds still while the new one is made beside it.
         let held = mover != ped;
         if held {
@@ -475,6 +486,10 @@ impl PerksAct {
         if let Some(d) = spawn.dress {
             let (kit, worn) = unsafe { super::world_sync::dress(hook, car, d.preset, d.n) };
             log_line(hook, &format!("perks: a service's vehicle: asked preset {:#010X} n {}, its kit has {kit}, put on {worn:#010X}", d.preset.unwrap_or(0), d.n.map_or(-1, i64::from)));
+        }
+        // LinkoArts: a garage's car: its look, the player's own, its plate (`crate::garage`).
+        if let Some(g) = spawn.garage.as_ref() {
+            unsafe { super::garage_act::fit(hook, car, g, now) };
         }
         // LinkoArts: a police department's car, remembered to be taken away (`crate::depts`).
         self.service = spawn.service.then_some(car);

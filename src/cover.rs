@@ -23,6 +23,10 @@ pub const WINDOW: u32 = 1;
 /// The game's pause map is open.
 pub const MAP: u32 = 2;
 
+/// Larp's knockout window (or its strip, while this player is carried) is open and says the server's
+/// line for the one lying (`aid_text`) itself: the mod's plates over it would say it again.
+pub const DOWNED: u32 = 4;
+
 /// The block's view (`0` until opened; `1`: it could not be).
 static VIEW: AtomicUsize = AtomicUsize::new(0);
 
@@ -118,7 +122,9 @@ mod tests {
     fn the_block_is_larps_own_name_and_bits() {
         // larp-hle `src/cover.rs` makes the same name and writes the same bits.
         assert_eq!(name(42), "Local\\LinkoArts-Cover.42");
-        assert_eq!((WINDOW, MAP), (1, 2));
+        assert_eq!((WINDOW, MAP, DOWNED), (1, 2, 4));
+        // The knockout's own bit hides the lying one's plates only, not names nor signs.
+        assert!(!hides(DOWNED, false));
     }
 
     #[test]

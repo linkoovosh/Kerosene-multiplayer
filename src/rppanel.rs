@@ -193,7 +193,8 @@ pub fn properties(payload: &Value) {
     if let Some(d) = payload.get("tax_days_max").and_then(Value::as_i64) {
         state(|s| s.tax_days_max = Some(d));
     }
-    put("property".into(), part);
+    // Not `property`: that part is the server's own page of one property (`house.rs`).
+    put("properties".into(), part);
 }
 
 /// server-core's `vehicles {list, slots, used}`: `[rp_vehicle]`.
@@ -289,13 +290,20 @@ pub fn find(id: &str) -> Option<([f32; 2], String)> {
 
 /// F10's orders sent through as they are (0.48.26: property, garage; 0.48.27: elections, the
 /// licence test, applications, the arrest and the lawyer; the police's convoy): `rp_<op>` → `<op>`.
-pub const THROUGH: [&str; 60] = [
+pub const THROUGH: [&str; 66] = [
     "rp_property_buy",
     "rp_property_enter",
     "rp_property_exit",
     "rp_property_sell",
     "rp_property_tax",
     "rp_properties",
+    // One's own property (server `house.rs`): its page, appearing there, its storage, its keys.
+    "rp_property_open",
+    "rp_property_home",
+    "rp_property_stash_put",
+    "rp_property_stash_take",
+    "rp_property_key_give",
+    "rp_property_key_take",
     "rp_vehicle_spawn",
     "rp_vehicle_store",
     "rp_vehicle_buy",
@@ -472,6 +480,40 @@ mod tests {
         assert_eq!(sections(None), "");
         assert!(marks().is_empty());
         reset();
+    }
+
+    /// The page of one's own property (server `house.rs`) is the part `property` too: it comes
+    /// beside the lists of «Недвижимость», neither takes the other's place, whichever came last.
+    #[test]
+    fn ones_own_propertys_page_and_the_property_lists_live_side_by_side() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let lists = json!({ "list": [{ "id": "h1", "name": "Дом" }], "mine": [{ "id": "house_d", "name": "Мой" }] });
+        let page = json!({ "part": "property", "keys": { "property": "house_d", "property_stash": 2 },
+            "sections": { "rp_property_action": [{ "id": "enter", "title": "Войти", "op": "property_enter", "on": false }] } });
+        for page_last in [true, false] {
+            if page_last {
+                properties(&lists);
+                panel(&page);
+            } else {
+                panel(&page);
+                properties(&lists);
+            }
+            let t = sections(None);
+            assert!(t.contains("[rp_property]\n") && t.contains("[rp_owned]\n") && t.contains("[rp_property_action]\n"), "{page_last}: {t}");
+            assert!(owned("house_d") && rp_keys().contains("property=house_d\n"));
+        }
+        reset();
+    }
+
+    /// What is done at one's own property goes to the server as it is.
+    #[test]
+    fn the_orders_of_ones_own_property_go_through() {
+        let f = |k: &str, v: &str| (k.to_string(), v.to_string());
+        for op in ["property_open", "property_home", "property_stash_put", "property_stash_take", "property_key_give", "property_key_take"] {
+            let got = request(&format!("rp_{op}"), &[f("id", "house_d"), f("passport", "222222")]);
+            assert_eq!(got, Some((op, json!({ "id": "house_d", "passport": "222222" }))), "{op}");
+        }
     }
 
     #[test]

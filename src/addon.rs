@@ -202,6 +202,9 @@ pub fn wear_supported() -> bool {
 
 unsafe extern "C" fn on_model(_user: *mut c_void, ok: i32, why: *const c_char) {
     let why = if why.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(why) }.to_string_lossy().into_owned() };
+    if ok != 0 {
+        crate::uniform::look_replaced();
+    }
     crate::rpstart::model_done(ok != 0, &why);
 }
 

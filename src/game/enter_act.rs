@@ -135,7 +135,10 @@ impl Enter {
         // No ground yet: held on (never let go under the map), and after long enough put back where
         // the player stood before.
         if held < HOLD_LEAST || (!steady && held < HOLD_MOST) || (floor.is_none() && held < HOLD_GIVE_UP) {
-            unsafe { text(hook, "Загрузка…", 0.5, 0.46, 0.03, ink::TEXT, 1) };
+            // Only where there is nothing to see yet (the owner, 22.12: it was over the character in a street).
+            if !rooms_ready {
+                unsafe { text(hook, "Загрузка…", 0.5, 0.46, 0.03, ink::TEXT, 1) };
+            }
             return;
         }
         let Some(ground) = floor else {

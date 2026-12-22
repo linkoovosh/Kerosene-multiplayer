@@ -13,6 +13,13 @@
 //!   `SET_VEHICLE_NUMBER_PLATE_TEXT` (TODO once a build's list has it).
 //! * `job_vehicle {gone: true}`, a new one, or off the RP server: the old one and its trailer
 //!   deleted, once the player is not in it.
+//! * `park` (the taxi park's cab): never on the road: beside the place, along the road by it, clear of
+//!   its lanes ([`beside`]), on level ground with nothing between. `preset`: the version it is made in.
+//! * `breakdown`: the car of a city's call for the mechanic: by the road at the call, at its kerb, locked
+//!   to everyone, its bonnet up and its engine smoking, held where it stands; repaired by
+//!   `vehicle_repair {breakdown}` alone, taken away when the server says.
+//! * A work vehicle that is a wreck, or gone though nobody took it away, is told to the server once
+//!   (`crate::jobs::wrecked`): it says where the next one is.
 //! * `vehicle_repair`: Kerosene's own repair (`vehicles.cpp`'s `repair`): `SET_VEHICLE_FIXED`, the
 //!   engine's, body's and tank's health full, no dirt; on the vehicle nearest the server's `pos`
 //!   within [`crate::jobs::REPAIR_REACH`], else the one the player sits in.
@@ -20,10 +27,17 @@
 //! Every native is this build's (`Kerosene-src/sdk/vicehook/inc/natives.h`). Not watched in game yet.
 
 use super::*;
-use crate::jobs::{Car, CarAsk};
+use crate::jobs::{BrokenAsk, Car, CarAsk};
 use crate::perks::Kind;
 
 mod nid {
+    /// corroborated
+    pub const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077;
+    /// corroborated (`perks_act`): 1 open, 2 locked.
+    pub const SET_VEHICLE_DOORS_LOCKED: u64 = 0xF8A2_AA26_6908_7595;
+    /// corroborated (`world_sync`): the vehicle, the door (4: the bonnet), loose, at once.
+    pub const SET_VEHICLE_DOOR_OPEN: u64 = 0x5B98_DBED_AAF3_1C6D;
+    pub const SET_VEHICLE_DOOR_SHUT: u64 = 0xE02F_15F6_95C3_DB46;
     pub const IS_MODEL_VALID: u64 = 0xF848_F103_C6D3_7271;
     pub const IS_MODEL_A_VEHICLE: u64 = 0xD218_24F5_CAB0_9D98;
     pub const SET_MODEL_AS_NO_LONGER_NEEDED: u64 = 0xD742_B065_B526_9106;
@@ -61,6 +75,82 @@ const TRAILER_BEHIND: f32 = 10.0;
 /// the pavement's bollards at a depot's door).
 const ROAD_NEAR: f32 = 40.0;
 
+/// Kerosene's own repair (`vehicles.cpp`).
+unsafe fn fix(hook: &Hook, car: Entity) {
+    let [a, b] = car.cells();
+    let full = u64::from(1000.0f32.to_bits());
+    unsafe {
+        call(hook, nid::SET_VEHICLE_FIXED, &[a, b]);
+        call(hook, nid::SET_VEHICLE_ENGINE_HEALTH, &[a, b, full]);
+        call(hook, nid::SET_VEHICLE_BODY_HEALTH, &[a, b, full]);
+        call(hook, nid::SET_VEHICLE_PETROL_TANK_HEALTH, &[a, b, full]);
+        call(hook, nid::SET_VEHICLE_DIRT_LEVEL, &[a, b, u64::from(0.0f32.to_bits())]);
+    }
+}
+
+/// Research only: the vehicle nearest the player, within [`crate::jobs::REPAIR_REACH`].
+unsafe fn nearest_vehicle(hook: &Hook, ped: Entity) -> Option<Entity> {
+    let me = unsafe { coords(hook, ped) };
+    let mut found: Vec<Entity> = unsafe { scan_managed(hook, id::GET_PED_NEARBY_VEHICLES, ped, None) }.unwrap_or_default();
+    unsafe { closest_vehicles(hook, me, crate::jobs::REPAIR_REACH * 2.0, &mut found) };
+    found
+        .into_iter()
+        .filter(|e| e.valid() && unsafe { exists(hook, *e) } && unsafe { cell(hook, id::IS_ENTITY_A_VEHICLE, &e.cells()) } & 0xFF != 0)
+        .map(|e| (flat2([me[0], me[1]], unsafe { coords(hook, e) }), e))
+        .filter(|(d, _)| *d <= crate::jobs::REPAIR_REACH)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, e)| e)
+}
+
+/// The bonnet, and the engine's health a broken car smokes at.
+const BONNET: u64 = 4;
+const SMOKING: f32 = 180.0;
+/// How far from the middle of the road a parked cab is at least, metres, and from the place itself
+/// (someone stands there).
+const LANES: f32 = 5.5;
+const KEEP: f32 = 3.5;
+
+/// Where a cab may be parked by `place`, the best first, each with its heading: in a row along the
+/// road (`node`: its middle near the place and the way it runs), on the place's side of it and out
+/// of its lanes; no road near: around the place.
+/// `kerb`: the nearest to the road first (a car broken down).
+fn beside(place: [f32; 2], node: Option<([f32; 3], f32)>, kerb: bool) -> Vec<([f32; 2], Option<f32>)> {
+    let mut out = Vec::new();
+    match node {
+        Some((p, h)) => {
+            let (dx, dy) = (-h.to_radians().sin(), h.to_radians().cos());
+            let (rx, ry) = (place[0] - p[0], place[1] - p[1]);
+            let along = rx * dx + ry * dy;
+            // To the right of the way it runs, metres.
+            let off = rx * dy - ry * dx;
+            let side = if off < 0.0 { -1.0 } else { 1.0 };
+            let first = if kerb { LANES } else { (off.abs() - 2.5).max(LANES) };
+            for lane in [first, off.abs().max(LANES), off.abs().max(LANES) + 3.0] {
+                for step in [5.0, -5.0, 8.0, -8.0, 12.0, -12.0, 0.0] {
+                    let (a, s) = (along + step, side * lane);
+                    out.push(([p[0] + dx * a + dy * s, p[1] + dy * a - dx * s], Some(h)));
+                }
+            }
+        }
+        None => {
+            for r in [6.0f32, 9.0] {
+                for k in 0..8 {
+                    let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                    out.push(([place[0] + r * a.cos(), place[1] + r * a.sin()], None));
+                }
+            }
+        }
+    }
+    out.retain(|(at, _)| ((at[0] - place[0]).powi(2) + (at[1] - place[1]).powi(2)).sqrt() >= KEEP);
+    out
+}
+
+/// A vehicle burnt out or sunk.
+unsafe fn dead(hook: &Hook, e: Entity) -> bool {
+    let [a, b] = e.cells();
+    (unsafe { cell(hook, nid::IS_ENTITY_DEAD, &[a, b]) }) as u8 != 0
+}
+
 /// The road node a car is made on: the node near enough to the server's place, else none.
 fn on_road(place: [f32; 2], node: Option<([f32; 3], f32)>) -> Option<([f32; 3], f32)> {
     node.filter(|(p, h)| flat2(place, *p) <= ROAD_NEAR && h.is_finite())
@@ -74,6 +164,11 @@ pub(super) struct JobCarAct {
     /// The old one to go, once the player is out of it.
     leaving: Vec<Entity>,
     make: Option<Make>,
+    /// The one the server was told is a wreck.
+    told: Option<Entity>,
+    /// A city's call's car to be made (the call's id), and the one standing: when it goes.
+    break_make: Option<(String, Make)>,
+    broken: Option<(String, Entity, Option<Instant>)>,
 }
 
 struct Make {
@@ -128,7 +223,10 @@ impl JobCarAct {
         if !crate::rp::is_rp() {
             self.make = None;
             self.go();
+            self.break_make = None;
+            self.leaving.extend(self.broken.take().map(|b| b.1));
         }
+        unsafe { self.breakdown(hook, spawner, ped, now) };
         while let Some(ask) = crate::jobs::take_car() {
             match ask {
                 CarAsk::Gone => {
@@ -154,17 +252,28 @@ impl JobCarAct {
         if ped.valid() {
             unsafe { self.let_go(hook, ped) };
         }
+        // A wreck, or gone though nobody took it away: the server says where the next one is.
+        if let Some(car) = self.car
+            && self.told != Some(car)
+            && (!unsafe { exists(hook, car) } || unsafe { dead(hook, car) })
+        {
+            self.told = Some(car);
+            crate::jobs::wrecked();
+            log_line(hook, "jobs: the work vehicle is a wreck: told to the server");
+        }
         if let Some(mut m) = self.make.take()
             && ped.valid()
             && !unsafe { self.make_step(hook, spawner, ped, &mut m, now) }
         {
             self.make = Some(m);
         }
-        // Research only (`drive_to`): the player at the wheel of the work vehicle, the game driving.
+        // Research only (`drive_to`): the player at the wheel of the work vehicle, else of the one
+        // they sit in or the nearest (the taxi has no work vehicle), the game driving.
         if let Some([x, y]) = crate::places::take_drive()
             && ped.valid()
         {
-            match self.car.filter(|c| unsafe { exists(hook, *c) }) {
+            let mine = self.car.filter(|c| unsafe { exists(hook, *c) }).or_else(|| unsafe { vehicle_in(hook, ped) });
+            match mine.or_else(|| unsafe { nearest_vehicle(hook, ped) }) {
                 Some(car) => {
                     if unsafe { vehicle_in(hook, ped) } != Some(car) {
                         unsafe { sit_in(hook, ped, car, -1) };
@@ -180,6 +289,85 @@ impl JobCarAct {
         while let Some(r) = crate::jobs::take_repair() {
             if ped.valid() {
                 unsafe { self.repair(hook, ped, r) };
+            }
+        }
+    }
+
+    /// The city's call's car standing now.
+    pub(super) fn broken(&self) -> Option<Entity> {
+        self.broken.as_ref().map(|b| b.1)
+    }
+
+    /// The car of a city's call: made when the mechanic is near, taken away when told.
+    unsafe fn breakdown(&mut self, hook: &Hook, spawner: &mut create::Spawner, ped: Entity, now: Instant) {
+        while let Some(ask) = crate::jobs::take_broken() {
+            match ask {
+                BrokenAsk::Make { id, car } => {
+                    // One call at a time: the last one's car goes.
+                    self.leaving.extend(self.broken.take().map(|b| b.1));
+                    let key = crate::model::key(&car.model);
+                    if !unsafe { a_vehicle_model(hook, key) } {
+                        log_line(hook, &format!("jobs: the broken car {} is no vehicle of this game", car.model));
+                        continue;
+                    }
+                    self.break_make = Some((id, Make { car, key, kind: Kind::Car, trailer: None, asked: None, since: now, tries: 0 }));
+                }
+                BrokenAsk::Gone { id, after_s } => {
+                    if self.break_make.as_ref().is_some_and(|m| m.0 == id) {
+                        self.break_make = None;
+                    }
+                    if let Some(b) = self.broken.as_mut().filter(|b| b.0 == id) {
+                        b.2 = Some(now + Duration::from_secs(after_s));
+                    }
+                }
+            }
+        }
+        if self.broken.as_ref().is_some_and(|b| b.2.is_some_and(|at| now >= at) || !unsafe { exists(hook, b.1) }) {
+            self.leaving.extend(self.broken.take().map(|b| b.1));
+        }
+        if !ped.valid() {
+            return;
+        }
+        let Some((id, mut m)) = self.break_make.take() else { return };
+        let me = unsafe { coords(hook, ped) };
+        if flat2(m.car.at, me) > WAIT_FAR {
+            m.since = now;
+            self.break_make = Some((id, m));
+            return;
+        }
+        if now.duration_since(m.since) > MAKE_MOST {
+            log_line(hook, &format!("jobs: the broken car {} not made in {} s: given up", m.car.model, MAKE_MOST.as_secs()));
+            return;
+        }
+        if m.asked.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1)) {
+            m.asked = Some(now);
+            unsafe { call(hook, id::REQUEST_MODEL, &[m.key, 0]) };
+        }
+        let spot = if unsafe { loaded(hook, m.key) } { unsafe { spot_for(hook, ped, &m.car, m.kind, me) } } else { None };
+        let Some((spot, road)) = spot else {
+            self.break_make = Some((id, m));
+            return;
+        };
+        match spawner.vehicle(hook, m.key, spot, road.unwrap_or(0.0)) {
+            Ok(car) => {
+                let [a, b] = car.cells();
+                unsafe {
+                    call(hook, nid::SET_MODEL_AS_NO_LONGER_NEEDED, &[m.key]);
+                    call(hook, nid::SET_VEHICLE_DOORS_LOCKED, &[a, b, 2]);
+                    call(hook, id::SET_ENTITY_INVINCIBLE, &[a, b, 1]);
+                    call(hook, id::FREEZE_ENTITY_POSITION, &[a, b, 1]);
+                    call(hook, nid::SET_VEHICLE_ENGINE_HEALTH, &[a, b, u64::from(SMOKING.to_bits())]);
+                    call(hook, nid::SET_VEHICLE_DOOR_OPEN, &[a, b, BONNET, 0, 1]);
+                }
+                log_line(hook, &format!("jobs: the call {id}'s broken {} by the road at ({:.1}, {:.1}, {:.1})", m.car.model, spot[0], spot[1], spot[2]));
+                self.broken = Some((id, car, None));
+            }
+            Err(why) => {
+                m.tries += 1;
+                log_line(hook, &format!("jobs: the broken car was not made: {why}"));
+                if m.tries < 2 {
+                    self.break_make = Some((id, m));
+                }
             }
         }
     }
@@ -258,6 +446,10 @@ impl JobCarAct {
             call(hook, nid::SET_MODEL_AS_NO_LONGER_NEEDED, &[m.key]);
             perks_act::unlock(hook, car);
         }
+        if m.car.preset.is_some() {
+            let (kit, worn) = unsafe { super::world_sync::dress(hook, car, m.car.preset, None) };
+            log_line(hook, &format!("jobs: asked version {:#010X}, its kit has {kit}, put on {worn:#010X}", m.car.preset.unwrap_or(0)));
+        }
         // The last one goes (once the player is out of it).
         self.go();
         self.car = Some(car);
@@ -282,9 +474,25 @@ impl JobCarAct {
         true
     }
 
-    /// `vehicle_repair {id, pos}`: the vehicle nearest `pos` within the reach, else the player's own.
-    unsafe fn repair(&mut self, hook: &Hook, ped: Entity, (id, at): crate::jobs::Repair) {
-        let own = unsafe { vehicle_in(hook, ped) };
+    /// `vehicle_repair`: a city's call's own car and no other; else the vehicle nearest `pos` within
+    /// the reach (never a mechanic's truck), else the player's own.
+    unsafe fn repair(&mut self, hook: &Hook, ped: Entity, r: crate::jobs::Repair) {
+        let crate::jobs::Repair { id, at, mechanic, breakdown } = r;
+        if breakdown {
+            match self.broken.as_ref().filter(|b| b.0 == id).map(|b| b.1) {
+                Some(car) => {
+                    unsafe { fix(hook, car) };
+                    let [a, b] = car.cells();
+                    unsafe { call(hook, nid::SET_VEHICLE_DOOR_SHUT, &[a, b, BONNET, 0]) };
+                    log_line(hook, &format!("jobs: repair {id}: the call's own car"));
+                }
+                None => log_line(hook, &format!("jobs: repair {id}: the call's car is not here: nothing else is touched")),
+            }
+            return;
+        }
+        // The mechanic's truck is not what is broken.
+        let own = unsafe { vehicle_in(hook, ped) }.filter(|_| !mechanic);
+        let truck = if mechanic { self.car } else { None };
         let near = at.and_then(|(at, z)| {
             let me = unsafe { coords(hook, ped) };
             let mut found: Vec<Entity> = own.into_iter().chain(self.car).collect();
@@ -294,7 +502,7 @@ impl JobCarAct {
             unsafe { closest_vehicles(hook, [at[0], at[1], z.unwrap_or(me[2])], crate::jobs::REPAIR_REACH * 2.0, &mut found) };
             found
                 .into_iter()
-                .filter(|e| e.valid() && unsafe { exists(hook, *e) } && unsafe { cell(hook, id::IS_ENTITY_A_VEHICLE, &e.cells()) } & 0xFF != 0)
+                .filter(|e| Some(*e) != truck && e.valid() && unsafe { exists(hook, *e) } && unsafe { cell(hook, id::IS_ENTITY_A_VEHICLE, &e.cells()) } & 0xFF != 0)
                 .map(|e| (flat2(at, unsafe { coords(hook, e) }), e))
                 .filter(|(d, _)| *d <= crate::jobs::REPAIR_REACH)
                 .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -304,15 +512,7 @@ impl JobCarAct {
             log_line(hook, &format!("jobs: repair {id}: no vehicle near"));
             return;
         };
-        let [a, b] = car.cells();
-        let full = u64::from(1000.0f32.to_bits());
-        unsafe {
-            call(hook, nid::SET_VEHICLE_FIXED, &[a, b]);
-            call(hook, nid::SET_VEHICLE_ENGINE_HEALTH, &[a, b, full]);
-            call(hook, nid::SET_VEHICLE_BODY_HEALTH, &[a, b, full]);
-            call(hook, nid::SET_VEHICLE_PETROL_TANK_HEALTH, &[a, b, full]);
-            call(hook, nid::SET_VEHICLE_DIRT_LEVEL, &[a, b, u64::from(0.0f32.to_bits())]);
-        }
+        unsafe { fix(hook, car) };
         log_line(hook, &format!("jobs: repair {id}: {} repaired", if Some(car) == own { "the player's vehicle" } else { "the vehicle nearest the call" }));
     }
 }
@@ -342,8 +542,18 @@ unsafe fn spot_for(hook: &Hook, ped: Entity, car: &Car, kind: Kind, me: [f32; 3]
         Kind::Car | Kind::Boat => 0.6,
         Kind::Heli | Kind::Plane => 1.0,
     };
-    // A car: on the road by the depot, along it.
-    if kind == Kind::Car
+    // A cab of the park: beside it, off the road.
+    if car.park {
+        let node = on_road(car.at, unsafe { road_node(hook, [car.at[0], car.at[1], ground]) });
+        for ([x, y], h) in beside(car.at, node, car.kerb) {
+            // Level at the middle and at both ends, nothing between it and the place.
+            let (fx, fy) = h.map_or((0.0, 1.0), |h| (-h.to_radians().sin(), h.to_radians().cos()));
+            let level = [0.0, 2.2, -2.2].into_iter().all(|k| ground_at(x + fx * k, y + fy * k).is_some_and(|g| (g - ground).abs() < 0.6));
+            if level && unsafe { probe(hook, [car.at[0], car.at[1], ground + 1.2], [x, y, ground + 1.2], ped) }.is_none() {
+                return Some(([x, y, ground + lift], h));
+            }
+        }
+    } else if kind == Kind::Car
         && let Some((p, h)) = on_road(car.at, unsafe { road_node(hook, [car.at[0], car.at[1], ground]) })
     {
         let g = unsafe { ground_from(hook, [p[0], p[1], 0.0], p[2] + 2.0) }.unwrap_or(p[2]);
@@ -420,6 +630,21 @@ mod tests {
         assert_eq!(on_road(depot, Some(([-566.4, -230.0, 3.0], 87.5))), None);
         assert_eq!(on_road(depot, None), None);
         assert_eq!(on_road(depot, Some(([-560.0, -190.0, 3.0], f32::NAN))), None);
+        // The park's cab: in a row along the road, on the park's side, out of its lanes, not on
+        // whoever stands at the place; a road running north, the park 8 m east of its middle.
+        let park = [8.0, 100.0];
+        let spots = beside(park, Some(([0.0, 90.0, 3.0], 0.0)), false);
+        assert_eq!(spots[0], ([5.5, 105.0], Some(0.0)));
+        assert!(spots.iter().all(|(p, _)| p[0] >= LANES - 0.01 && flat2(park, [p[0], p[1], 0.0]) >= KEEP));
+        // The park on the other side; the road running east (270).
+        assert!(beside([-8.0, 100.0], Some(([0.0, 90.0, 3.0], 0.0)), false).iter().all(|(p, _)| p[0] <= -LANES + 0.01));
+        assert!(beside([50.0, 7.0], Some(([40.0, 0.0, 3.0], 270.0)), false).iter().all(|(p, _)| p[1] >= LANES - 0.01));
+        // The place in the lanes themselves: still out of them. No road: around it.
+        assert!(beside([1.0, 100.0], Some(([0.0, 90.0, 3.0], 0.0)), false).iter().all(|(p, _)| p[0] >= LANES - 0.01));
+        assert_eq!(beside(park, None, false).len(), 16);
+        // A car broken down: at the kerb, as near the road as is out of its lanes.
+        let kerb = beside([20.0, 100.0], Some(([0.0, 90.0, 3.0], 0.0)), true);
+        assert_eq!(kerb[0], ([LANES, 105.0], Some(0.0)));
         // At the edge: still the road.
         assert!(on_road([0.0, 0.0], Some(([ROAD_NEAR, 0.0, 0.0], 0.0))).is_some());
     }

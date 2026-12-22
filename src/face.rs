@@ -101,6 +101,14 @@ impl Face {
         self
     }
 
+    /// This face with `saved` under it: a bone it does not change is as saved.
+    pub fn over(mut self, saved: &Face) -> Face {
+        let more: Vec<Bone> = saved.bones.iter().filter(|b| !self.bones.iter().any(|m| m.id == b.id && !m.still())).copied().collect();
+        self.bones.retain(|b| !b.still());
+        self.bones.extend(more);
+        self.tidy()
+    }
+
     pub fn fold(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mut eat = |x: u64| {
@@ -206,6 +214,16 @@ pub struct Watch {
 }
 
 impl Watch {
+    /// Whether the editor changes this bone now.
+    pub fn edited(&self) -> bool {
+        self.change.is_some_and(|(t, s)| !Bone { id: 0, t, s }.still())
+    }
+
+    /// The bone was written after the editor's step: that is no pose of the game's either.
+    pub fn observe_put(&mut self, put: &Pose) {
+        self.last = *put;
+    }
+
     pub fn observe(&mut self, before: &Pose, after: &Pose) {
         if !finite(before) || !finite(after) {
             return;
@@ -249,6 +267,20 @@ mod tests {
         assert_eq!(text, "abc:20,-15,0,500,0,-200");
         let back = from_wire(&text).unwrap();
         assert_eq!(back.fold(), face.fold());
+    }
+
+    #[test]
+    fn the_saved_face_is_worn_until_the_editor_changes_the_bone() {
+        let bone = |id, x| Bone { id, t: [x, 0.0, 0.0], s: [1.0; 3] };
+        let saved = Face { bones: vec![bone(1, 0.01), bone(2, 0.02)] };
+        assert_eq!(Face::default().over(&saved), saved, "signed in again, no editor: saving it again loses nothing");
+        assert_eq!(Face { bones: vec![bone(2, 0.03)] }.over(&saved).bones, [bone(1, 0.01), bone(2, 0.03)]);
+        let mut w = Watch::default();
+        let p = [1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        w.observe(&p, &p);
+        assert!(!w.edited());
+        w.observe(&[2.0, 0.0, 0.0, 1.0, 1.0, 1.0], &[2.01, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        assert!(w.edited());
     }
 
     #[test]

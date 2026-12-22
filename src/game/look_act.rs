@@ -77,7 +77,7 @@ impl LookAct {
         let rp = crate::rp::is_rp() && crate::rp::has_char();
         let job = match lookbook::take_ask() {
             Some(ask) => Job::Look(ask),
-            None => match uniform::take_dress().or_else(|| uniform::step(crate::lead::now(), true, true, rp, now)) {
+            None => match uniform::take_dress().or_else(|| uniform::step(crate::lead::now(), true, uniform_turn(shared, now), rp, now)) {
                 Some(step) => Job::Uniform(step),
                 None => return,
             },

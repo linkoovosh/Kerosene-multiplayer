@@ -11,7 +11,8 @@
 //! * Without Modmee (its look entry not there): the uniform is put on piece by piece from
 //!   Kerosene's wardrobe (`wear_item`, addon API 1.4) when the server names the pieces:
 //!   `items: {jason: [id…], lucia: [id…]}` (the Wardrobe's catalog ids, numbers or `"0x…"`; or a
-//!   list with `lead`). Off: the pieces put on are taken off. With Modmee, its text as before.
+//!   list with `lead`). Off: the pieces put on are taken off, and the player's
+//!   own clothes, kept from before the first, go back on whole. With Modmee, its text as before.
 //! * The others see it as any look (the clothes go out with outfit sync). It is never saved on the
 //!   server: a save or a saved look put on is refused while it is on (`uniform_on`).
 //!
@@ -121,7 +122,24 @@ struct State {
     /// [`PIECE_TRIES`]. Both for this job's uniform.
     tries: Vec<(u32, u8)>,
     skipped: Vec<u32>,
+    /// What this player wears, as last read, and as whom.
+    wears: Option<(Lead, Vec<u64>)>,
+    /// A look was put on whole since: `wears` is of before it. The steps waited for it to be read.
+    unread: bool,
+    unread_steps: u8,
+    /// The player's own clothes, from before the wardrobe pieces: a piece put on takes theirs off for
+    /// good, so they go back on whole after the shift. `give`: now.
+    own: Option<Vec<u64>>,
+    give: Option<Vec<u64>>,
+    /// Since when they are going back on: no look is saved meanwhile.
+    giving: Option<Instant>,
 }
+
+/// The longest a look's saving waits for the player's own clothes to be back on.
+const GIVING_MOST: Duration = Duration::from_secs(45);
+
+/// The steps (four a second) waited for the clothes to be read after a look was put on.
+const UNREAD_STEPS: u8 = 12;
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -258,7 +276,10 @@ pub fn reset() {
 
 /// Whether a uniform is on (or going on): saves and saved looks wait.
 pub fn on() -> bool {
-    state(|s| !matches!(s.phase, Phase::Idle) || s.back.is_some() || !s.pieces.is_empty() || s.pending.is_some())
+    state(|s| !matches!(s.phase, Phase::Idle) || s.back.is_some() || !s.pieces.is_empty() || s.pending.is_some()
+            || s.own.is_some()
+            || s.give.is_some()
+            || s.giving.is_some_and(|at| at.elapsed() < GIVING_MOST))
 }
 
 /// The fiber's word on Modmee's look entry: there or not.
@@ -275,7 +296,52 @@ fn pieces_wanted(s: &State, lead: Lead) -> Vec<u32> {
         .unwrap_or_default()
 }
 
-/// The fiber, a few times a second, without Modmee and with Kerosene's `wear_item` (`supported`):
+/// A whole look went on the player (`crate::rpstart`): the uniform's wardrobe pieces are gone with
+/// the clothes before it, and go on again.
+pub fn look_replaced() {
+    state(|s| {
+        s.pieces.clear();
+        s.pieces_lead = None;
+        s.pieces_job = None;
+        s.own = None;
+        (s.unread, s.unread_steps) = (true, 0);
+    });
+}
+
+/// What `lead`, this player, wears, read about once a second.
+pub fn wearing(lead: Option<Lead>, keys: &[u64]) {
+    state(|s| {
+        s.wears = lead.filter(|_| !keys.is_empty()).map(|l| (l, keys.to_vec()));
+        s.unread = false;
+    });
+}
+
+/// The player's own clothes to put back on now that the uniform is off, once.
+pub fn take_own() -> Option<Vec<u64>> {
+    state(|s| {
+        let own = s.give.take()?;
+        s.giving = Some(Instant::now());
+        Some(own)
+    })
+}
+
+/// Clothes are going on this player: the server's (a sign-in again) are newer than those kept from
+/// before the uniform, which would else come back over them at the shift's end.
+pub fn going_on(keys: &[u64]) {
+    state(|s| {
+        if s.giving.is_none() && s.own.is_some() {
+            s.own = Some(keys.to_vec());
+        }
+    });
+}
+
+/// The clothes asked for are on this player (or given up on).
+pub fn own_back() {
+    state(|s| s.giving = None);
+}
+
+/// The fiber, a few times a second, without Modmee and with Kerosene's `wear_item` (`supported`),
+/// once the player is dressed (`crate::dressing`):
 /// the next wardrobe piece to put on (`true`) or take off, one at a time. The pieces of another
 /// lead (the player swapped) are forgotten: they are on the other character.
 pub fn step_items(lead: Option<Lead>, supported: bool) -> Option<(u32, bool)> {
@@ -288,12 +354,26 @@ pub fn step_items(lead: Option<Lead>, supported: bool) -> Option<(u32, bool)> {
             s.pieces.clear();
             s.pieces_lead = None;
             s.pieces_job = None;
+            s.own = None;
         }
         let target = pieces_wanted(s, lead);
         let next = match s.pieces.iter().find(|p| !target.contains(p)) {
             Some(&off) => (off, false),
             None => {
+                if target.is_empty() && s.own.is_some() {
+                    s.give = s.own.take();
+                    s.note = Some("uniform: the player's own clothes go back on".into());
+                }
                 let &on = target.iter().find(|p| !s.pieces.contains(p))?;
+                if s.pieces.is_empty() && s.own.is_none() {
+                    let of_them = s.wears.as_ref().is_none_or(|(l, _)| *l == lead);
+                    if (s.unread || !of_them) && s.unread_steps < UNREAD_STEPS {
+                        s.unread_steps += 1;
+                        return None;
+                    }
+                    s.unread_steps = 0;
+                    s.own = s.wears.as_ref().filter(|(l, _)| *l == lead && !s.unread).map(|(_, keys)| keys.clone());
+                }
                 if let Some(w) = &s.want {
                     s.pieces_job = Some((w.job.clone(), w.title.clone()));
                 }
@@ -740,4 +820,113 @@ mod tests {
         assert!(!on());
     }
 
+    /// The run of 23.12: after a courier's shift the player stood in the base's top and shorts.
+    #[test]
+    fn after_the_shift_the_players_own_clothes_go_back_on() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        modmee_seen(false);
+        let l = Some(Lead::Lucia);
+        let coat = [0x44E2_1C90_E317_07B1, 0x44E2_1C90_0000_0002];
+        wearing(l, &coat);
+        received(&json!({ "on": true, "job": "courier", "items": { "lucia": [11, 12] } }));
+        assert_eq!(step_items(l, true), Some((11, true)));
+        piece_done(true, "");
+        // Read with a piece of the uniform on: not theirs.
+        wearing(l, &[11]);
+        assert_eq!(step_items(l, true), Some((12, true)));
+        piece_done(true, "");
+        assert_eq!(take_own(), None, "on the shift");
+        // Another job's uniform straight after: still the clothes from before the first.
+        received(&json!({ "on": true, "job": "taxi", "items": { "lucia": [21] } }));
+        for off in [11, 12] {
+            assert_eq!(step_items(l, true), Some((off, false)));
+            piece_done(true, "");
+        }
+        assert_eq!(step_items(l, true), Some((21, true)));
+        piece_done(true, "");
+        wearing(l, &[21]);
+        assert_eq!(take_own(), None);
+        received(&json!({ "on": false }));
+        assert_eq!(step_items(l, true), Some((21, false)));
+        assert_eq!(take_own(), None, "not before it is off");
+        piece_done(true, "");
+        assert_eq!(step_items(l, true), None);
+        assert_eq!(take_own().as_deref(), Some(&coat[..]));
+        assert_eq!((step_items(l, true), take_own()), (None, None), "once");
+        assert!(on(), "going back on: the base's look is not saved as theirs");
+        own_back();
+        assert!(!on());
+        // Signed in again meanwhile: the server's clothes are the ones to come back to.
+        received(&json!({ "on": true, "job": "courier", "items": { "lucia": [11] } }));
+        assert_eq!(step_items(l, true), Some((11, true)));
+        piece_done(true, "");
+        going_on(&[7, 8]);
+        received(&json!({ "on": false }));
+        assert_eq!(step_items(l, true), Some((11, false)));
+        piece_done(true, "");
+        assert_eq!(step_items(l, true), None);
+        assert_eq!(take_own(), Some(vec![7, 8]));
+        own_back();
+        // The other hero's clothes are never kept for this one.
+        wearing(Some(Lead::Jason), &[5]);
+        received(&json!({ "on": true, "job": "courier", "items": { "lucia": [11] } }));
+        assert_eq!(step_items(l, true), None, "hers are not read yet");
+        wearing(l, &coat);
+        assert_eq!(step_items(l, true), Some((11, true)));
+        // Never read: the uniform goes on all the same, and nothing is put back.
+        clear();
+        modmee_seen(false);
+        look_replaced();
+        received(&json!({ "on": true, "job": "courier", "items": { "lucia": [11] } }));
+        assert_eq!((0..UNREAD_STEPS).find_map(|_| step_items(l, true)), None);
+        assert_eq!(step_items(l, true), Some((11, true)));
+        clear();
+    }
+
+    /// The run of 23.12: back in the game on a shift, as Jason for a moment, then Lucia. The first
+    /// piece asked was Jason's cap, and it stayed on her.
+    #[test]
+    fn after_a_sign_in_on_a_shift_the_uniform_waits_for_the_hero_and_the_look() {
+        let _perks = crate::perks::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _rp = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lead = crate::lead::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        crate::rpstart::reset();
+        crate::lead::reset();
+        let _ = crate::lead::done(false, "");
+        modmee_seen(false);
+        received(&json!({ "on": true, "job": "courier", "items": { "jason": ["0x795F7723"], "lucia": ["0xAC992416"] } }));
+        crate::lead::seen(Some(Lead::Jason), false, true);
+        crate::lead::kept(Some(Lead::Lucia));
+        crate::rpstart::want_look(Some(&json!({ "m": "95460BFDB3907738" })));
+        let mut wait = crate::dressing::Wait::default();
+        // The fiber's pass (`game::lead_tick`): the piece handed over, if any.
+        let mut pass = |ms: u64| {
+            wait.over(crate::dressing::base_going(), at(ms)).then(|| step_items(crate::lead::now(), true)).flatten()
+        };
+        assert_eq!(pass(0), None, "the swap is to come");
+        assert_eq!(crate::lead::take_ask(), Some(Lead::Lucia));
+        assert_eq!(pass(10), None, "the swap is going: not Jason's cap");
+        let _ = crate::lead::done(true, "");
+        crate::lead::seen(Some(Lead::Lucia), false, true);
+        assert_eq!(pass(20), None, "the look is to come");
+        assert!(crate::rpstart::take_model().is_some());
+        assert_eq!(pass(30), None, "the look is going on");
+        crate::rpstart::model_done(true, "");
+        wearing(Some(Lead::Lucia), &[1]);
+        assert_eq!(pass(40), Some((0xAC99_2416, true)), "hers, last");
+        piece_done(true, "");
+        assert_eq!(pass(50), None);
+        // The look put on whole again: the uniform's pieces went with the clothes, and go on again.
+        look_replaced();
+        assert_eq!(pass(55), None, "what the look brought is not read yet");
+        wearing(Some(Lead::Lucia), &[1]);
+        assert_eq!(pass(60), Some((0xAC99_2416, true)));
+        piece_done(true, "");
+        clear();
+        crate::rpstart::reset();
+        crate::lead::reset();
+    }
 }

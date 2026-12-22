@@ -166,7 +166,34 @@ pub struct Config {
     /// siren, the spotlight; and the police's tablet (F10's page).
     pub siren_key: String,
     pub spot_key: String,
+    /// LinkoArts: an RP garage's car gets its plate written into the game's memory
+    /// (`game::garage_act`). Off until it is seen in game with no crash (the coordinator, 22.12).
+    pub garage_plate: bool,
     pub tablet_key: String,
+    /// LinkoArts: first aid and the medics' one key on an RP server; empty: the server's (Y).
+    pub aid_key: String,
+    /// Held close to a player: the cuffs on or off (`crate::cuffs`); `cuff_task`: the game's own
+    /// arrest task on the officer meanwhile (a trial).
+    pub cuff_key: String,
+    pub cuff_task: bool,
+    /// The game's own light bar and siren in place of the mod's lamps (`game::police_act`). On, as the
+    /// two below (22.12); 0 in settings.ini turns each off without a build.
+    pub game_siren: bool,
+    /// Marks on the map moved and flashed in place of put anew (`game::colleagues_act`).
+    pub blips_move: bool,
+    /// The led walks by the game's own task, not moved by the mod (`game::convoy_act`).
+    pub lead_task: bool,
+    /// LinkoArts: the key held at an RP place where the server says E ([`key_code`]).
+    pub use_key: String,
+    /// LinkoArts: the emote wheel, held, and the key to dance along or say yes to a pair (`crate::emotes`).
+    pub emote_key: String,
+    pub dance_key: String,
+    /// The wheel's pages back and on, while it is open.
+    pub emote_back: String,
+    pub emote_on: String,
+    /// The same on a pad: the game's own actions (its emotes'), held; empty: none.
+    pub emote_pad: String,
+    pub dance_pad: String,
 }
 
 impl Default for Config {
@@ -228,8 +255,22 @@ impl Default for Config {
             nitro_fx: true,
             nitro_native: true,
             siren_key: "g".into(),
+            garage_plate: false,
             spot_key: "l".into(),
             tablet_key: "b".into(),
+            aid_key: String::new(),
+            cuff_key: "h".into(),
+            cuff_task: false,
+            game_siren: true,
+            blips_move: true,
+            lead_task: true,
+            use_key: "e".into(),
+            emote_key: "5".into(),
+            dance_key: "o".into(),
+            emote_back: "[".into(),
+            emote_on: "]".into(),
+            emote_pad: "INPUT_OPEN_EMOTE_WHEEL".into(),
+            dance_pad: "INPUT_EMOTE_DANCE".into(),
         }
     }
 }
@@ -345,8 +386,22 @@ impl Config {
                 "nitro_fx" => cfg.nitro_fx = on(value),
                 "nitro_native" => cfg.nitro_native = on(value),
                 "siren_key" => cfg.siren_key = value.to_ascii_lowercase(),
+                "garage_plate" => cfg.garage_plate = on(value),
                 "spot_key" => cfg.spot_key = value.to_ascii_lowercase(),
                 "tablet_key" => cfg.tablet_key = value.to_ascii_lowercase(),
+                "aid_key" => cfg.aid_key = value.trim().to_ascii_lowercase(),
+                "cuff_key" => cfg.cuff_key = value.to_ascii_lowercase(),
+                "cuff_task" => cfg.cuff_task = on(value),
+                "game_siren" => cfg.game_siren = on(value),
+                "blips_move" => cfg.blips_move = on(value),
+                "lead_task" => cfg.lead_task = on(value),
+                "use_key" => cfg.use_key = value.to_ascii_lowercase(),
+                "emote_key" => cfg.emote_key = value.trim().to_ascii_lowercase(),
+                "dance_key" => cfg.dance_key = value.trim().to_ascii_lowercase(),
+                "emote_back" => cfg.emote_back = value.trim().to_ascii_lowercase(),
+                "emote_on" => cfg.emote_on = value.trim().to_ascii_lowercase(),
+                "emote_pad" => cfg.emote_pad = value.trim().to_ascii_uppercase(),
+                "dance_pad" => cfg.dance_pad = value.trim().to_ascii_uppercase(),
                 "legs_test" => {
                     if let Ok(n) = value.parse::<u8>() {
                         cfg.legs_test = n.min(2);
@@ -564,11 +619,39 @@ impl Config {
              nitro_native={}\n\
              \n\
              # LinkoArts: on an RP server, a service on duty at the wheel: the light bar\n\
-             # (with the siren, the lights alone, off) and the spotlight, which lights\n\
+             # (the lights alone, with the siren, off) and the spotlight, which lights\n\
              # what the camera looks at; and the police's tablet (F10).  0: none.\n\
              siren_key={}\n\
              spot_key={}\n\
              tablet_key={}\n\
+             # LinkoArts: an RP garage's car gets its plate (written into the game's memory).\n\
+             # 0 off (the default), 1 on.\n\
+             garage_plate={}\n\
+             # First aid and the medics' one key on an RP server, held (empty: the\n\
+             # server's, Y). Not E (a place's key, getting in a car) nor H (headlights).\n\
+             aid_key={}\n\
+             # Held close to a player and facing them: handcuffs on or off (the police on duty).\n\
+             cuff_key={}\n\
+             cuff_task={}\n\
+             # 1: a service car's own lights and siren, not the mod's lamps (a car that has\n\
+             # none keeps the lamps).  0: the lamps on every car.\n\
+             game_siren={}\n\
+             # 1: colleagues and calls on the map move, and flash.  0: they are put anew.\n\
+             blips_move={}\n\
+             # 1: led by a policeman, you walk by the game's own task, not moved by the\n\
+             # mod.  0: moved by the mod.\n\
+             lead_task={}\n\
+             # The key held at a guide, an employer, a desk or any other RP place.\n\
+             use_key={}\n\
+             # Held: the emote wheel on an RP server; by a dancer: dance along, or yes to a pair.\n\
+             emote_key={}\n\
+             dance_key={}\n\
+             # The wheel's pages, back and on, while it is open.\n\
+             emote_back={}\n\
+             emote_on={}\n\
+             # The same on a pad: one of the game's own actions (INPUT_...), held; empty: none.\n\
+             emote_pad={}\n\
+             dance_pad={}\n\
 ",
             if c.enabled { 1 } else { 0 },
             c.nodes_url,
@@ -625,6 +708,20 @@ impl Config {
             c.siren_key,
             c.spot_key,
             c.tablet_key,
+            if c.garage_plate { 1 } else { 0 },
+            c.aid_key,
+            c.cuff_key,
+            if c.cuff_task { 1 } else { 0 },
+            if c.game_siren { 1 } else { 0 },
+            if c.blips_move { 1 } else { 0 },
+            if c.lead_task { 1 } else { 0 },
+            c.use_key,
+            c.emote_key,
+            c.dance_key,
+            c.emote_back,
+            c.emote_on,
+            c.emote_pad,
+            c.dance_pad,
         )
     }
 }
@@ -684,6 +781,8 @@ pub fn key_code(name: &str) -> u32 {
         "right" => 0x27,
         "pause" => 0x13,
         "numlock" => 0x90,
+        "[" => 0xDB,
+        "]" => 0xDD,
         _ => 0,
     };
     if named != 0 {
@@ -723,6 +822,21 @@ mod tests {
         assert_eq!(c.game_id, "america");
         assert_eq!(c.nodes_url, "https://online-services.rocknite-studio.com/nodes.json");
         assert_eq!(c.sync_hz, 20);
+    }
+
+    #[test]
+    fn the_polices_new_calls_are_on_and_each_is_turned_off_in_settings_ini() {
+        let c = Config::default();
+        assert!(c.game_siren && c.blips_move && c.lead_task);
+        for (key, off) in [("game_siren", 0), ("blips_move", 1), ("lead_task", 2)] {
+            let c = Config::parse(&Config::default().to_text().replace(&format!("\n{key}=1"), &format!("\n{key}=0")));
+            let on = [c.game_siren, c.blips_move, c.lead_task];
+            assert!(on.iter().enumerate().all(|(i, v)| *v == (i != off)), "{key}: {on:?}");
+            assert_eq!(Config::parse(&c.to_text()), c, "{key} is kept");
+        }
+        // A settings.ini of a mod before them has none of the three: on.
+        let old: String = Config::default().to_text().lines().filter(|l| !["game_siren", "blips_move", "lead_task"].iter().any(|k| l.starts_with(k))).map(|l| format!("{l}\n")).collect();
+        assert!(!old.contains("\ngame_siren=") && Config::parse(&old) == Config::default());
     }
 
     #[test]
@@ -826,6 +940,8 @@ mod tests {
         assert_eq!(key_code("menu"), 0x12);
         assert_eq!(key_code("tab"), 0x09);
         assert_eq!(key_code("f8"), 0x77);
+        // The emote wheel's pages and its key by default (`crate::emotes`).
+        assert_eq!((key_code("["), key_code("]"), key_code("5")), (0xDB, 0xDD, 0x35));
         assert_eq!(key_code("f12"), 0x7B);
         assert_eq!(key_code("p"), 0x50);
         assert_eq!(key_code("7"), 0x37);
@@ -907,5 +1023,13 @@ mod tests {
         assert!(!off.nitro && off.nitro_hud == 0 && !off.nitro_fx && !off.nitro_native);
         assert_eq!(Config::parse("nitro_hud=2\n").nitro_hud, 2);
         assert_eq!(Config::parse(&off.to_text()), off);
+    }
+
+    #[test]
+    fn a_garage_cars_plate_is_off_unless_said() {
+        assert!(!Config::default().garage_plate);
+        let on = Config::parse("garage_plate=1\n");
+        assert!(on.garage_plate);
+        assert_eq!(Config::parse(&on.to_text()), on);
     }
 }

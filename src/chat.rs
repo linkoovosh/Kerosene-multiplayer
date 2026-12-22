@@ -75,6 +75,7 @@ struct State {
     outbox: VecDeque<Value>,
 }
 
+#[cfg(not(test))]
 static STATE: Mutex<State> = Mutex::new(State {
     seq: 0,
     lines: VecDeque::new(),
@@ -85,6 +86,14 @@ static STATE: Mutex<State> = Mutex::new(State {
     outbox: VecDeque::new(),
 });
 
+/// A test's own state: the ones beside it (the net module's) write to theirs.
+#[cfg(test)]
+fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    thread_local!(static MINE: std::cell::RefCell<State> = std::cell::RefCell::new(State::default()));
+    MINE.with(|s| f(&mut s.borrow_mut()))
+}
+
+#[cfg(not(test))]
 fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     f(&mut guard)
@@ -165,7 +174,7 @@ pub const HELP: &str = "/s — крикнуть, /w — шёпотом, /me — 
 /b — не в роли; /pass [имя] — показать паспорт, /pay <паспорт> <сумма> — перевод, /give <сумма> — наличные рядом; \
 /sms <паспорт> <текст>, /911 <текст> — полиция, /ems <текст> — медики, /taxi — вызвать такси; \
 задержанному: /lawyer — потребовать адвоката, /silent — право молчать; \
-полиция на службе: /cuff [имя], /uncuff [имя], /escort [имя] — вести за собой, /seat [имя] — посадить в свою машину, \
+полиция на службе: /cuff [имя], /uncuff [имя] [причина] (или удерживать H вплотную), /escort [имя] — вести за собой, /seat [имя] — посадить в свою машину, \
 /unseat [имя] — высадить, /fine <паспорт> <сумма> <причина>; с комплектом: /r <текст> — рация службы, \
 /d <текст> — рация департамента; /frisk [имя] — обыскать задержанного; \
 /mask — надеть или снять маску, /surrender — сдаться при ограблении, /gang — банда и вещи";
@@ -197,7 +206,7 @@ pub fn command(rest: &str) -> Result<(), String> {
             };
         }
         "cuff" => return rp_order("rp_cuff", &[("name", arg)]),
-        "uncuff" => return rp_order("rp_uncuff", &[("name", arg)]),
+        "uncuff" => return rp_order("rp_uncuff", &[("line", arg)]),
         "escort" => return rp_order("rp_escort", &[("name", arg), ("on", "1")]),
         "unescort" => return rp_order("rp_escort", &[("name", arg), ("on", "0")]),
         "seat" => return rp_order("rp_seat", &[("name", arg)]),
@@ -222,6 +231,17 @@ pub fn command(rest: &str) -> Result<(), String> {
         }
         "surrender" | "сдаюсь" => return rp_order("rp_heist_surrender", &[]),
         "gang" | "банда" => return rp_order("rp_crime", &[]),
+        // LinkoArts: an emote by its name (`crate::emotes`).
+        "e" | "emote" | "э" => {
+            return match crate::emotes::chat(arg) {
+                Ok(Some((op, payload))) => {
+                    crate::rp::send_soon(op, payload);
+                    Ok(())
+                }
+                Ok(None) => said("usage", "Подойдите к танцующему и нажмите клавишу «Танцевать вместе»."),
+                Err(text) => said("emote", &text),
+            };
+        }
         "lawyer" | "адвокат" => return rp_order("rp_lawyer_ask", &[]),
         "silent" | "молчу" => return rp_order("rp_silent", &[("on", "1")]),
         "fine" => {
@@ -491,6 +511,15 @@ mod tests {
         assert_eq!(payload("all", " \t "), Err("chat_empty".into()));
         assert_eq!(payload("all", &"я".repeat(200)).map(|_| ()), Ok(()));
         assert_eq!(payload("all", &"я".repeat(201)), Err("chat_too_long".into()));
+    }
+
+    /// Fell once in many runs: a net test's «зашёл» went into this module's list between two lines.
+    #[test]
+    fn a_test_beside_does_not_write_into_this_one() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        std::thread::spawn(|| joined("Чужой", &json!({ "count": 2 }))).join().unwrap();
+        assert!(!status_text(true).contains("Чужой"));
     }
 
     #[test]

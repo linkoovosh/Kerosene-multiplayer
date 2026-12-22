@@ -80,6 +80,8 @@ struct State {
     answer: String,
     /// Whether this Kerosene has the swap (the fiber's: addon API 1.2).
     can: bool,
+    /// The fiber has said all that at least once.
+    seen: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -95,6 +97,7 @@ pub fn seen(now: Option<Lead>, in_vehicle: bool, can: bool) {
         s.now = now;
         s.in_vehicle = in_vehicle;
         s.can = can;
+        s.seen = true;
     });
 }
 
@@ -162,6 +165,19 @@ pub fn take_ask() -> Option<Lead> {
         s.going = Some((kept, String::new()));
         Some(kept)
     })
+}
+
+/// Whether a swap is asked for, going, or still to come (the kept lead is the other one): what is
+/// put on the player now would go on the hero about to be left (`crate::dressing`).
+pub fn going() -> bool {
+    state(|s| s.ask.is_some() || s.going.is_some() || (s.can && s.now.is_some() && s.kept.is_some() && s.kept != s.now))
+}
+
+/// Whether the player is yet to become the hero kept on the server: whoever is moved, stripped or
+/// armed now is the one about to be left. Not while a knockout or jail holds the swap back.
+pub fn to_come() -> bool {
+    let held = crate::rp::is_down() || crate::rp::jail_now(std::time::Instant::now()).is_some();
+    state(|s| s.going.is_some() || s.ask.is_some() || (!held && (s.can || !s.seen) && s.kept.is_some() && s.kept != s.now))
 }
 
 /// Kerosene's answer to the swap handed it: `why` when it could not.

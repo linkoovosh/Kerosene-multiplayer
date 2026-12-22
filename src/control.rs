@@ -64,6 +64,9 @@ pub enum Order {
     /// driven there by the game's own driving, the player at the wheel (a real route, no keyboard).
     /// (Tenths of a metre.)
     DriveTo { x: i32, y: i32 },
+    /// LinkoArts, research only (`LINKOARTS_TEST_ORDERS=1`): `vk=48` (hex), `ms=2200`: the mod's own
+    /// keys have this one down for so long, whatever window is in front (`crate::keys`).
+    Key { vk: i32, ms: u64 },
     /// LinkoArts: «Отмена»: the saved look goes back on.
     EditorCancel,
     /// LinkoArts: «Готово»: the preview ends, keeping the look where nothing is to be paid.
@@ -74,6 +77,8 @@ pub enum Order {
     SaveCharacter,
     /// LinkoArts: sign in again with what `settings.ini` has now (a new `mur_token`).
     Login,
+    /// LinkoArts: the RP voice's settings and a phone call (`crate::voice_net`): done at once.
+    Voice { cmd: String, fields: Vec<(String, String)> },
     /// LinkoArts: Home's free «Точка появления»: the server's spawn (`crate::progress`).
     SpawnPoint,
     /// LinkoArts: a line of the lobby chat (`crate::chat`): `ch` all or near, `text` as typed.
@@ -250,6 +255,8 @@ pub fn parse(text: &str) -> Option<Request> {
             }
         }
         "drive_to" => Err("test orders are off".to_string()),
+        "key" if crate::places::test_orders() => key_order(&fields),
+        "key" => Err("test orders are off".to_string()),
         "editor_cancel" => Ok(Order::EditorCancel),
         "editor_close" => Ok(Order::EditorClose),
         "login" => Ok(Order::Login),
@@ -261,6 +268,7 @@ pub fn parse(text: &str) -> Option<Request> {
         },
         "chat" => crate::chat::payload(&ch, &said).map(|_| Order::Chat { ch, text: said }),
         rp if rp.starts_with("rp_") => Ok(Order::Rp { cmd: rp.to_string(), fields }),
+        v if crate::voice::is_order(v) => Ok(Order::Voice { cmd: v.to_string(), fields }),
         "" => Err("no command".to_string()),
         _ => Err("unknown command".to_string()),
     };
@@ -326,6 +334,17 @@ impl Commands {
         };
         shared.update(|s| s.command = line);
         true
+    }
+}
+
+/// LinkoArts: the `key` order's fields: `vk` the key's hex code (`48` or `0x48`), `ms` how long.
+fn key_order(fields: &[(String, String)]) -> Result<Order, String> {
+    let get = |k: &str| fields.iter().find(|(f, _)| f == k).map(|(_, v)| v.trim());
+    let vk = get("vk").and_then(|v| i32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).filter(|v| (1..=0xFE).contains(v));
+    let ms = get("ms").and_then(|v| v.parse::<u64>().ok()).filter(|v| (1..=60_000).contains(v));
+    match (vk, ms) {
+        (Some(vk), Some(ms)) => Ok(Order::Key { vk, ms }),
+        _ => Err("bad vk or ms".to_string()),
     }
 }
 
@@ -461,6 +480,7 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
         }
         Order::PlaceUse => crate::places::press(),
         Order::DriveTo { x, y } => crate::places::drive_to(x as f32 / 10.0, y as f32 / 10.0),
+        Order::Key { vk, ms } => crate::keys::hold(vk, ms),
         Order::EditorOpen => {
             // The look to go back to when nothing is saved on the server yet: the one on now.
             let current = crate::account::character(
@@ -556,6 +576,7 @@ pub fn obey_with(order: Order, id: &str, live: &Live, shared: &Shared) -> Result
             }
             crate::rp::order(&cmd, &fields, id, std::time::Instant::now())?;
         }
+        Order::Voice { cmd, fields } => crate::voice_net::order(&cmd, &fields)?,
         Order::Login => {
             if !live.config().enabled {
                 shared.ask(Command::Enabled(true));
@@ -576,6 +597,19 @@ mod tests {
 
     fn order(text: &str) -> Result<Order, String> {
         parse(text).expect("a request").order
+    }
+
+    /// LinkoArts: the RP voice's orders go to `crate::voice_net` with their fields.
+    #[test]
+    fn a_voice_order_is_read_with_its_fields() {
+        assert_eq!(
+            order("id=1\ncommand=voice_mic\nvalue=on\n"),
+            Ok(Order::Voice { cmd: "voice_mic".into(), fields: vec![("value".into(), "on".into())] })
+        );
+        assert_eq!(
+            order("id=2\ncommand=call\nnumber=123456\n"),
+            Ok(Order::Voice { cmd: "call".into(), fields: vec![("number".into(), "123456".into())] })
+        );
     }
 
     #[test]
@@ -761,9 +795,15 @@ mod tests {
         );
         assert_eq!(order("id=1\ncommand=admin_do\ncmd=ban\nuid=u1\n"), Err("bad_arg".into()));
         assert_eq!(order("id=1\ncommand=editor_open\n"), Ok(Order::EditorOpen));
+        let key = |vk: &str, ms: &str| key_order(&[("vk".into(), vk.into()), ("ms".into(), ms.into())]);
+        assert_eq!(key("48", "2200"), Ok(Order::Key { vk: 0x48, ms: 2200 }));
+        assert_eq!(key("0xdb", "150"), Ok(Order::Key { vk: 0xDB, ms: 150 }));
+        assert_eq!(key("h", "2200"), Err("bad vk or ms".into()));
+        assert_eq!(key("48", "0"), Err("bad vk or ms".into()));
         // Research only: off unless LINKOARTS_TEST_ORDERS=1 is in the game's environment.
         if !crate::places::test_orders() {
             assert_eq!(order("id=1\ncommand=place_use\n"), Err("test orders are off".to_string()));
+            assert_eq!(order("id=1\ncommand=key\nvk=48\nms=2200\n"), Err("test orders are off".to_string()));
         }
         assert_eq!(order("id=1\ncommand=report\nplayer=Ann\ntext=cheats\n"), Ok(Order::Report { player: "Ann".into(), text: "cheats".into() }));
         assert_eq!(order("id=1\ncommand=report\n"), Err("bad player".into()));
@@ -828,7 +868,8 @@ mod tests {
         assert_eq!(saves_allow(Some("online"), rp), Err("saves_profile".into()), "the official one's saves, to RP");
         assert_eq!(saves_allow(Some("rp"), official), Err("saves_profile".into()));
         assert_eq!(saves_allow(Some(""), official), Err("saves_profile".into()), "single player's saves");
-        assert_eq!(saves_allow(None, rp), Ok(()), "an older launcher: warned, not refused");
+        assert_eq!(saves_allow(None, official), Ok(()), "an older launcher: warned, not refused");
+        assert_eq!(saves_allow(None, rp), Err("saves_profile".into()), "but never RP on the story's saves");
     }
 
     #[test]

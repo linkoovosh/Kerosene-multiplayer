@@ -4,19 +4,36 @@
 //! * `job_vehicle {job, model, name, plate, pos, trailer, again}`: the shift's work vehicle, put at
 //!   `pos` by the fiber (`game::jobcar_act`); `job_vehicle {job, gone: true}`: taken away, once the
 //!   player is out of it.
-//! * `vehicle_repair {id, pos}`: the vehicle nearest `pos` (within [`REPAIR_REACH`]), else the one
-//!   the player sits in, repaired by the fiber.
+//! * `vehicle_repair {id, pos, mechanic, breakdown}`: the vehicle nearest `pos` (within
+//!   [`REPAIR_REACH`]), else the one the player sits in, repaired by the fiber; to a `mechanic`,
+//!   never the truck they came in; `breakdown`: the city's call's own car and no other.
+//! * `breakdown {id, model, name, pos}`: the car that broke down at a city's call, put by the road at
+//!   `pos`, locked and smoking; `breakdown {id, gone: true, after_s}`: taken away. It is this
+//!   player's own spawn for the others, never of the street the host sends.
 //! * `mech_calls`, `mech`, `job_orders`, `work`: `status.ini`'s `[rp_mech_call]`, `[rp_mech]`,
 //!   `[rp_job_order]`, `[rp_job_contract]`, `[rp_job_route]`, `[rp_work]` and `[rp_work_kind]`.
 //! * F10's orders ([`request`]): `rp_work`, `rp_job_orders`, `rp_job_take`, `rp_job_vehicle`,
 //!   `rp_mech_call`, `rp_mech_accept`, `rp_mech_cancel`, `rp_job_rate`.
 //! * What a job's point plays while its key is held ([`scenario_of`]).
+//! * The employers («РП-работодатели-договор-22.12.md», server-core's `employers.rs`): this mod says
+//!   in its `hello` that it has their window ([`WINDOWS`]); `employer {…}` (a base's key held, or a
+//!   button of the window) is `[rp_employer]`, `[rp_employer_need]`, `[rp_employer_button]`, and
+//!   with `open` the page `employer` of Home / F10; `employed {job, title}` is `[rp] job_hired`.
+//!   F10's orders: `rp_employer_do {do, job}`, `rp_job_quit`, `rp_job_skip`.
+//! * The taxi park's cab (server-core's `cabs.rs`): `job_vehicle` with `preset`, the version of the
+//!   model it is made in (the taxi's), and `park`: beside the place, off the road. The window's
+//!   buttons `rent` and `own` are `taxi_duty {car}`.
+//! * A work vehicle that is a wreck is told to the server once ([`wrecked`]).
 //!
 //! No natives here.
 
 use std::sync::Mutex;
 
 use serde_json::{Value, json};
+
+/// The windows of Home / F10 this mod opens when the server asks (`hello.windows`): with one named
+/// here the server gives its bases that window's key instead of starting a shift at once.
+pub const WINDOWS: [&str; 1] = ["employer"];
 
 /// How far from the server's `pos` a vehicle is repaired, metres.
 pub const REPAIR_REACH: f32 = 15.0;
@@ -37,6 +54,12 @@ pub struct Car {
     pub z: Option<f32>,
     pub trailer: Option<String>,
     pub again: bool,
+    /// The version it is made in (`crate::perks::Dress`).
+    pub preset: Option<u32>,
+    /// Beside the place, off the road.
+    pub park: bool,
+    /// The nearest to the road of those: a car broken down.
+    pub kerb: bool,
 }
 
 /// What the fiber is asked to do with the work vehicle.
@@ -46,8 +69,22 @@ pub enum CarAsk {
     Gone,
 }
 
-/// A repair asked for: the call's id and where.
-pub type Repair = (String, Option<([f32; 2], Option<f32>)>);
+/// A repair asked for: the call's id and where; whether this player is the mechanic; whether it is
+/// the city's call's own car.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Repair {
+    pub id: String,
+    pub at: Option<([f32; 2], Option<f32>)>,
+    pub mechanic: bool,
+    pub breakdown: bool,
+}
+
+/// What the fiber is asked to do with a city's call's car.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BrokenAsk {
+    Make { id: String, car: Car },
+    Gone { id: String, after_s: u64 },
+}
 
 type Row = Vec<(String, String)>;
 
@@ -56,6 +93,7 @@ struct State {
     /// The last ask not yet taken by the fiber (a `gone` replaces a car not yet made).
     car: Option<CarAsk>,
     repairs: Vec<Repair>,
+    broken: Vec<BrokenAsk>,
     /// `mech_calls.list`: each call and its place.
     mech_calls: Vec<(Row, Option<[f32; 2]>)>,
     /// The last `mech`, and how many came.
@@ -64,6 +102,12 @@ struct State {
     /// `job_orders` and `work`: (section, row).
     orders: Vec<(&'static str, Row)>,
     work: Vec<(&'static str, Row)>,
+    /// `employer`: the window's sections, in order.
+    employer: Vec<(&'static str, Row)>,
+    /// `employed`: the job the character is hired at, and its title.
+    hired: (String, String),
+    /// The work vehicle's wreck to tell the server of.
+    wreck: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -124,11 +168,48 @@ pub fn job_vehicle(payload: &Value) {
                 z,
                 trailer: model_of(payload.get("trailer")),
                 again: payload.get("again").and_then(Value::as_bool) == Some(true),
+                preset: payload.get("preset").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()).filter(|p| *p != 0),
+                park: payload.get("park").and_then(Value::as_bool) == Some(true),
+                kerb: false,
             })
         })
     };
     if let Some(ask) = ask {
         state(|s| s.car = Some(ask));
+    }
+}
+
+/// The fiber: the work vehicle made for this shift is a wreck (called once a vehicle).
+pub fn wrecked() {
+    state(|s| s.wreck = true);
+}
+
+/// The net thread: what the jobs have to say to the server by themselves.
+pub fn take_out() -> Option<(&'static str, Value)> {
+    state(|s| std::mem::take(&mut s.wreck)).then(|| ("job_vehicle", json!({ "lost": true })))
+}
+
+/// `employed {job, title, place, since}` (`job: null`: nowhere).
+pub fn employed(payload: &Value) {
+    state(|s| s.hired = (scalar(payload.get("job")), scalar(payload.get("title"))));
+}
+
+/// `employer {id, place, job, title, …, shift, needs, buttons, open}`: the window at a base. Opened
+/// by the key (`open`), else what a button of it changed.
+pub fn employer(payload: &Value) {
+    let mut r = row(payload, &["id", "place", "job", "title", "boss", "about", "pay", "hour_max", "level", "bonus_pct", "vehicle", "hired", "other_title"]);
+    let shift = payload.get("shift").filter(|v| v.is_object());
+    r.push(("on_shift".into(), u8::from(shift.is_some()).to_string()));
+    r.extend(row(shift.unwrap_or(&Value::Null), &["earned", "deliveries", "carried", "pending"]));
+    let mut rows = vec![("rp_employer", r)];
+    rows.extend(list(payload, "needs").map(|n| ("rp_employer_need", row(n, &["id", "title", "ok", "hint"]))));
+    rows.extend(list(payload, "buttons").map(|b| ("rp_employer_button", row(b, &["do", "title", "on", "why", "confirm"]))));
+    state(|s| s.employer = rows);
+    if payload.get("open").and_then(Value::as_bool) == Some(true) {
+        // As a place with a menu opens its page (`open`, `open_id`).
+        if let Some(page) = crate::places::use_of(&json!({ "action": "employer", "menu": true }), "") {
+            crate::places::used(&page, &scalar(payload.get("id")));
+        }
     }
 }
 
@@ -139,7 +220,13 @@ pub fn take_car() -> Option<CarAsk> {
 
 /// `vehicle_repair {id, pos}`.
 pub fn vehicle_repair(payload: &Value) {
-    let r = (scalar(payload.get("id")), crate::places::at_of(payload.get("pos")));
+    let yes = |k: &str| payload.get(k).and_then(Value::as_bool) == Some(true);
+    let r = Repair {
+        id: scalar(payload.get("id")),
+        at: crate::places::at_of(payload.get("pos")),
+        mechanic: yes("mechanic"),
+        breakdown: yes("breakdown"),
+    };
     state(|s| {
         if s.repairs.len() < MOST_REPAIRS {
             s.repairs.push(r);
@@ -150,6 +237,43 @@ pub fn vehicle_repair(payload: &Value) {
 /// The fiber: the next repair, once.
 pub fn take_repair() -> Option<Repair> {
     state(|s| (!s.repairs.is_empty()).then(|| s.repairs.remove(0)))
+}
+
+/// `breakdown {id, model, name, pos}` or `{id, gone: true, after_s}`.
+pub fn breakdown(payload: &Value) {
+    let id = scalar(payload.get("id"));
+    let ask = if payload.get("gone").and_then(Value::as_bool) == Some(true) {
+        Some(BrokenAsk::Gone { id, after_s: payload.get("after_s").and_then(Value::as_u64).unwrap_or(0).min(600) })
+    } else {
+        model_of(payload.get("model")).zip(crate::places::at_of(payload.get("pos"))).map(|(model, (at, z))| BrokenAsk::Make {
+            id,
+            car: Car {
+                job: "mechanic".into(),
+                model,
+                name: scalar(payload.get("name")),
+                plate: String::new(),
+                at,
+                z,
+                trailer: None,
+                again: false,
+                preset: None,
+                park: true,
+                kerb: true,
+            },
+        })
+    };
+    if let Some(ask) = ask {
+        state(|s| {
+            if s.broken.len() < MOST_REPAIRS {
+                s.broken.push(ask);
+            }
+        });
+    }
+}
+
+/// The fiber: the next ask of a city's call's car, once.
+pub fn take_broken() -> Option<BrokenAsk> {
+    state(|s| (!s.broken.is_empty()).then(|| s.broken.remove(0)))
 }
 
 /// The shift now (`job`'s `job`; `None`: none): a mechanic's calls go with the mechanic's shift.
@@ -240,7 +364,7 @@ pub fn work(payload: &Value) {
 
 /// `[rp]`'s `mech_seq` (grows with each `mech`).
 pub fn rp_keys() -> String {
-    state(|s| format!("mech_seq={}\n", s.mech_seq))
+    state(|s| format!("mech_seq={}\njob_hired={}\njob_hired_title={}\n", s.mech_seq, s.hired.0, s.hired.1))
 }
 
 /// The sections: `[rp_work]`, `[rp_work_kind]`, `[rp_job_order]`, `[rp_job_contract]`, `[rp_job_route]`,
@@ -254,7 +378,7 @@ pub fn sections(me: Option<[f32; 3]>) -> String {
                 t.push_str(&format!("{k}={v}\n"));
             }
         };
-        for (name, r) in s.work.iter().chain(&s.orders) {
+        for (name, r) in s.work.iter().chain(&s.orders).chain(&s.employer) {
             put(name, r);
         }
         for (r, at) in &s.mech_calls {
@@ -288,6 +412,24 @@ pub fn request(cmd: &str, get: &dyn Fn(&str) -> String) -> Option<Result<(&'stat
         "rp_work" => Ok(("work", json!({}))),
         "rp_job_orders" => Ok(("job_orders", json!({}))),
         "rp_job_vehicle" => Ok(("job_vehicle", json!({}))),
+        "rp_job_quit" => Ok(("job_quit", json!({}))),
+        "rp_job_skip" => Ok(("job_skip", json!({}))),
+        // A button of the employer's window, as the server named it.
+        "rp_employer_do" => {
+            let job = get("job");
+            match get("do").as_str() {
+                "quit" => Ok(("job_quit", json!({}))),
+                "stop" => Ok(("job_stop", json!({}))),
+                "vehicle" => Ok(("job_vehicle", json!({}))),
+                // The taxi: a cab of the park, or one's own car.
+                car @ ("rent" | "own") => Ok(("taxi_duty", json!({ "on": true, "car": car }))),
+                _ if job.is_empty() => Err("no_such_job".into()),
+                "hire" => Ok(("job_hire", json!({ "job": job }))),
+                // What is brought is handed over by the same order at the base.
+                "start" | "unload" => Ok(("job_start", json!({ "job": job }))),
+                _ => Err("bad_kind".into()),
+            }
+        }
         "rp_mech_calls" => Ok(("mech_calls", json!({}))),
         "rp_mech_cancel" => Ok(("mech_cancel", json!({}))),
         // Another order instead of this one: a kind, a contract (a number) or a route.
@@ -409,7 +551,7 @@ mod tests {
         job_vehicle(&json!({ "job": "trucker", "model": "Hauler", "name": "Hauler", "plate": "WORK123", "pos": [10.0, 20.0, null], "trailer": "trailers2", "again": false }));
         assert_eq!(
             take_car(),
-            Some(CarAsk::Make(Car { job: "trucker".into(), model: "hauler".into(), name: "Hauler".into(), plate: "WORK123".into(), at: [10.0, 20.0], z: None, trailer: Some("trailers2".into()), again: false }))
+            Some(CarAsk::Make(Car { job: "trucker".into(), model: "hauler".into(), name: "Hauler".into(), plate: "WORK123".into(), at: [10.0, 20.0], z: None, trailer: Some("trailers2".into()), again: false, preset: None, park: false, kerb: false }))
         );
         assert_eq!(take_car(), None, "once");
         job_vehicle(&json!({ "job": "garbage", "model": "tiptruck", "plate": "WORK1", "pos": [1.0, 2.0, 3.0], "trailer": null, "again": true }));
@@ -420,8 +562,19 @@ mod tests {
         assert_eq!(take_car(), None, "no model, no place: nothing");
         vehicle_repair(&json!({ "id": 9, "pos": [5.0, 6.0, 7.0] }));
         vehicle_repair(&json!({ "id": 10 }));
-        assert_eq!(take_repair(), Some(("9".to_string(), Some(([5.0, 6.0], Some(7.0))))));
-        assert_eq!(take_repair(), Some(("10".to_string(), None)));
+        let fix = |id: &str, at, mechanic, breakdown| Some(Repair { id: id.into(), at, mechanic, breakdown });
+        assert_eq!(take_repair(), fix("9", Some(([5.0, 6.0], Some(7.0))), false, false));
+        assert_eq!(take_repair(), fix("10", None, false, false));
+        vehicle_repair(&json!({ "id": 11, "pos": [5.0, 6.0, null], "mechanic": true, "breakdown": true }));
+        assert_eq!(take_repair(), fix("11", Some(([5.0, 6.0], None)), true, true));
+        // A city's call's car: put by the road, then taken away, in the order told.
+        breakdown(&json!({ "id": 11, "model": "primo", "name": "Primo", "pos": [5.0, 6.0, 7.0] }));
+        breakdown(&json!({ "id": 11, "gone": true, "after_s": 45 }));
+        breakdown(&json!({ "id": 12, "model": "no such!", "pos": [5.0, 6.0, 7.0] }));
+        let Some(BrokenAsk::Make { id, car }) = take_broken() else { panic!("no car") };
+        assert_eq!((id.as_str(), car.model.as_str(), car.at, car.park, car.kerb), ("11", "primo", [5.0, 6.0], true, true));
+        assert_eq!(take_broken(), Some(BrokenAsk::Gone { id: "11".into(), after_s: 45 }));
+        assert_eq!(take_broken(), None);
         assert_eq!(take_repair(), None);
         assert_eq!(scenario_of("fish"), Some(0x9BD4_50A8));
         assert_eq!(scenario_of("chop"), None);
@@ -453,11 +606,65 @@ mod tests {
         assert!(t.contains("[rp_job_route]\nid=city\ntitle=№ 1\nlevel=1\nstops=9\nopen=1\n"), "{t}");
         assert!(t.contains("[rp_mech_call]\nid=4\nkind=repair\ntitle=Ремонт\nname=Анна Смирнова\ndist_m=5\nage_s=10\nnpc=0\nfee=300\ntext=Не заводится\nvehicle=Pegassi\nx=3.0\ny=4.0\n"), "{t}");
         assert!(t.contains("[rp_mech]\nstate=accepted\nid=4\nkind=repair\nx=3.0\ny=4.0\nclient=Анна Смирнова\nmechanic=Иван Петров\nmechanic_uid=u1\nvehicle_id=7\nvehicle=Pegassi\nfee=\nrate=\n"), "{t}");
-        assert_eq!(rp_keys(), "mech_seq=1\n");
+        assert_eq!(rp_keys(), "mech_seq=1\njob_hired=\njob_hired_title=\n");
         // The mechanic's shift over: the calls go, the last `mech` stays.
         shift(None);
         let t = sections(None);
         assert!(!t.contains("[rp_mech_call]") && t.contains("[rp_mech]"), "{t}");
         reset();
+    }
+
+    #[test]
+    fn the_employers_window_opens_by_its_key_and_changes_in_place() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        crate::places::reset();
+        let window = |open: bool, hired: bool, shift: Value| {
+            json!({ "id": "builder_ocean", "place": "Стройка", "job": "builder", "title": "Строитель", "boss": "Прораб", "about": "Берёте материалы.",
+                "pay": "$45 за место", "hour_max": 6000, "level": 1, "bonus_pct": 0, "vehicle": null, "hired": hired, "other_title": null, "shift": shift,
+                "needs": [{ "id": "car", "title": "Права на машину", "ok": false, "hint": "Купить в мэрии" }],
+                "buttons": [{ "do": "hire", "title": "Устроиться", "on": false, "why": "Нужно: права", "confirm": "" }], "open": open })
+        };
+        employer(&window(true, false, Value::Null));
+        assert_eq!(crate::places::rp_keys(), "open=employer\nopen_seq=1\nopen_id=builder_ocean\n");
+        let t = sections(None);
+        assert!(t.contains("[rp_employer]\nid=builder_ocean\nplace=Стройка\njob=builder\ntitle=Строитель\nboss=Прораб\nabout=Берёте материалы.\npay=$45 за место\nhour_max=6000\nlevel=1\nbonus_pct=0\nvehicle=\nhired=0\nother_title=\non_shift=0\nearned=\ndeliveries=\ncarried=\npending=\n"), "{t}");
+        assert!(t.contains("[rp_employer_need]\nid=car\ntitle=Права на машину\nok=0\nhint=Купить в мэрии\n"), "{t}");
+        assert!(t.contains("[rp_employer_button]\ndo=hire\ntitle=Устроиться\non=0\nwhy=Нужно: права\nconfirm=\n"), "{t}");
+        // After a button: the same page, not opened again.
+        employer(&window(false, true, json!({ "earned": 45, "deliveries": 1, "carried": 0, "pending": 0 })));
+        assert_eq!(crate::places::rp_keys(), "open=employer\nopen_seq=1\nopen_id=builder_ocean\n");
+        let t = sections(None);
+        assert!(t.contains("hired=1\nother_title=\non_shift=1\nearned=45\n") && t.matches("[rp_employer]").count() == 1, "{t}");
+        employed(&json!({ "job": "builder", "title": "Строитель", "place": "builder_ocean", "since": 1 }));
+        assert!(rp_keys().ends_with("job_hired=builder\njob_hired_title=Строитель\n"));
+        employed(&json!({ "job": null }));
+        assert!(rp_keys().ends_with("job_hired=\njob_hired_title=\n"));
+        // A base's key as the server gives it to a mod with the window.
+        let u = crate::places::use_of(&json!({ "action": "employer", "job": "builder", "label": "Строитель: поговорить о работе — зажмите E" }), "").unwrap();
+        assert_eq!((u.action, u.menu, crate::places::as_now_in(&u, Some("builder")).action), ("employer", false, "employer"));
+        let r = |c: &str, f: &[(&str, &str)]| request(c, &|k| f.iter().find(|x| x.0 == k).map_or(String::new(), |x| x.1.to_string()));
+        for (what, op) in [("hire", "job_hire"), ("start", "job_start"), ("unload", "job_start")] {
+            assert_eq!(r("rp_employer_do", &[("do", what), ("job", "bus")]), Some(Ok((op, json!({ "job": "bus" })))));
+        }
+        for (what, op) in [("quit", "job_quit"), ("stop", "job_stop"), ("vehicle", "job_vehicle")] {
+            assert_eq!(r("rp_employer_do", &[("do", what)]), Some(Ok((op, json!({})))));
+        }
+        for car in ["rent", "own"] {
+            assert_eq!(r("rp_employer_do", &[("do", car), ("job", "taxi")]), Some(Ok(("taxi_duty", json!({ "on": true, "car": car })))));
+        }
+        job_vehicle(&json!({ "job": "taxi", "model": "stanierg2", "preset": 0x56C5_5834u32, "park": true, "plate": "TAXI001", "pos": [1.0, 2.0, 3.0], "trailer": null, "again": false }));
+        let Some(CarAsk::Make(cab)) = take_car() else { panic!("no cab") };
+        assert_eq!((cab.model.as_str(), cab.preset, cab.park), ("stanierg2", Some(0x56C5_5834), true));
+        assert_eq!(r("rp_employer_do", &[("do", "dance"), ("job", "bus")]), Some(Err("bad_kind".into())));
+        assert_eq!(r("rp_job_quit", &[]), Some(Ok(("job_quit", json!({})))));
+        assert_eq!(r("rp_job_skip", &[]), Some(Ok(("job_skip", json!({})))));
+        // A wreck is told once.
+        assert_eq!(take_out(), None);
+        wrecked();
+        assert_eq!(take_out(), Some(("job_vehicle", json!({ "lost": true }))));
+        assert_eq!(take_out(), None);
+        reset();
+        crate::places::reset();
     }
 }

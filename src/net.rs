@@ -300,10 +300,16 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                 };
             });
             shared.clear_peers();
+            crate::peer_looks::clear();
+            crate::emotes::clear();
+            shared.forget_saved_face();
             shared.set_world(None);
             shared.clear_remotes();
+            crate::street::reset();
             // LinkoArts: out of the server: nothing of its RP stays (`crate::rp`).
             crate::rp::reset();
+            crate::story::left();
+            crate::money::left();
             crate::rpranks::reset();
             backoff = 2;
             std::thread::sleep(Duration::from_millis(200));
@@ -324,7 +330,9 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
         }
         let epoch = shared.epoch();
         let mut no_token = false;
-        if let Err(why) = session(&shared, &cfg, &target, &mut want, &live, &log, epoch) {
+        let ended = session(&shared, &cfg, &target, &mut want, &live, &log, epoch);
+        crate::rpstart::lost();
+        if let Err(why) = ended {
             if why == CHANGED {
                 // The menu asked for another lobby (or the settings file
                 // changed under us): drop this session and dial the next one
@@ -385,8 +393,11 @@ pub fn run(shared: Arc<Shared>, live: Arc<Live>, log: Log) -> ! {
                     continue;
                 }
                 shared.clear_peers();
+                crate::peer_looks::clear();
+                crate::emotes::clear();
                 shared.set_world(None);
                 shared.clear_remotes();
+                crate::street::reset();
                 // LinkoArts: the lobby this game made closed while we were out
                 // (nobody stayed in it): the next round makes a new one.
                 // (A sign-in that failed is said in the same words, and is not a closed lobby.)
@@ -594,6 +605,8 @@ fn attach(
     });
 
     let mut ws = Ws::connect(&Url::parse(&node.ws_url())?)?;
+    // LinkoArts: the RP voice's connection goes to the same node (`crate::voice_net`).
+    crate::voice_net::set_node(&node.url);
     let mut hello = json!({
         "version": proto::PROTOCOL,
         "build": crate::VERSION,
@@ -602,7 +615,12 @@ fn attach(
         "game_id": cfg.game_id,
         "client_kind": "modded",
         "modded_client": true,
+        // LinkoArts: the windows of Home the server may open (`crate::jobs`: the employers').
+        "windows": crate::jobs::WINDOWS,
+        // LinkoArts: one street for everyone (`crate::street`), for a server that has it.
+        "street": crate::street::VERSION,
     });
+    crate::street::reset();
     // LinkoArts: the RP pack on disk (`crate::pack`), for a server that wants a given one.
     if let Some(pack) = crate::pack::hello() {
         hello["pack"] = pack;
@@ -760,7 +778,8 @@ fn relay(
         let now = Instant::now();
         if now >= next_state {
             next_state = now + period;
-            if let Some(local) = shared.local() {
+            // LinkoArts: not before the way into an RP server's world (`crate::entry`): nobody sees them load.
+            if let Some(local) = shared.local().filter(|_| !crate::rp::is_rp() || crate::entry::entered()) {
                 // LinkoArts: a server that made this player the world's owner (`promote`).
                 let role = if shared.promoted() { HOST } else { role };
                 let mut packet =
@@ -791,6 +810,8 @@ fn relay(
                     local.model
                 };
                 packet = packet.with_model(model);
+                // LinkoArts: when the game had this player there, not when it is sent (`crate::glide`).
+                packet.ts = crate::glide::stamp(local.at);
                 // LinkoArts: knocked out on an RP server: the others draw this player lying.
                 packet.dn = crate::rp::is_down();
                 // LinkoArts: who is near, for the build's «передать наличные» (`crate::rp`).
@@ -886,42 +907,46 @@ fn relay(
         for line in crate::chat::outgoing() {
             ws.send_text(&proto::envelope("chat", line))?;
         }
+        // LinkoArts: this game's part of everybody's street (`crate::street`).
+        for data in crate::street::take_out() {
+            ws.send_text(&proto::envelope("relay", json!({ "lobby_id": lobby_id, "data": data })))?;
+        }
         // The host's neighbourhood: the peds and the vehicles around it, on
         // their own packet, so a client can rebuild what it would not see.
         if cfg.entities && now >= next_entities {
             next_entities = now + ent_period;
             if (role == HOST || shared.promoted())
-                && let Some(list) = shared.local_remotes()
+                && let Some((list, read)) = shared.local_remotes()
             {
                 ws.send_text(&proto::envelope(
                     "relay",
                     json!({
                         "lobby_id": lobby_id,
-                        "data": { "t": "e", "r": HOST, "e": list },
+                        "data": { "t": "e", "r": HOST, "e": list, "ts": crate::glide::stamp(read) },
                     }),
                 ))?;
             }
             // LinkoArts: what this player's mods made, whatever its role, on a packet of its
             // own (`t` = "o"): a client's spawns are not in the host's street, and a mod
             // without this ignores the packet.
-            if let Some(list) = shared.local_spawns() {
+            if let Some((list, read)) = shared.local_spawns() {
                 ws.send_text(&proto::envelope(
                     "relay",
                     json!({
                         "lobby_id": lobby_id,
-                        "data": { "t": "o", "o": list },
+                        "data": { "t": "o", "o": list, "ts": crate::glide::stamp(read) },
                     }),
                 ))?;
             }
         }
         // LinkoArts: a look being previewed is not sent (`crate::preview`).
-        if cfg.outfit_sync
+        if crate::peer_looks::synced(cfg.outfit_sync)
             && let Some(keys) = shared.outfit_out()
         {
             let fold = crate::outfit::fold(&keys);
             if fold != outfit_sent || now >= next_outfit {
                 outfit_sent = fold;
-                next_outfit = now + Duration::from_secs(6);
+                next_outfit = now + crate::peer_looks::again_after(Duration::from_secs(6));
                 ws.send_text(&proto::envelope(
                     "relay",
                     json!({
@@ -931,13 +956,13 @@ fn relay(
                 ))?;
             }
         }
-        if cfg.outfit_sync
+        if crate::peer_looks::synced(cfg.outfit_sync)
             && let Some(shape) = shared.shape_out()
         {
             let fold = shape.fold();
             if fold != shape_sent || now >= next_shape {
                 shape_sent = fold;
-                next_shape = now + Duration::from_secs(8);
+                next_shape = now + crate::peer_looks::again_after(Duration::from_secs(8));
                 ws.send_text(&proto::envelope(
                     "relay",
                     json!({
@@ -947,13 +972,13 @@ fn relay(
                 ))?;
             }
         }
-        if cfg.outfit_sync
+        if crate::peer_looks::synced(cfg.outfit_sync)
             && let Some(face) = shared.face_out()
         {
             let fold = face.fold();
             if fold != face_sent || now >= next_face {
                 face_sent = fold;
-                next_face = now + Duration::from_secs(8);
+                next_face = now + crate::peer_looks::again_after(Duration::from_secs(8));
                 ws.send_text(&proto::envelope(
                     "relay",
                     json!({
@@ -1214,6 +1239,11 @@ fn handle(
 ) -> Result<bool, String> {
     let message = Message::parse(text)?;
     if let Some((code, why)) = message.error() {
+        // LinkoArts: the RP voice's ticket or a call refused (`crate::voice_net`): the game goes on.
+        if crate::voice_net::refused(&message.payload) {
+            (log)(&format!("multi: the server refused {}: {code}", message.text("op")));
+            return Ok(false);
+        }
         // LinkoArts: a look of «Мои облики» refused (`crate::lookbook`): `look_answer=` says why.
         if crate::lookbook::answered(&message.payload, Some(code), crate::lead::now(), Instant::now()).is_some() {
             (log)(&format!("multi: the server did not put the look on: {code}"));
@@ -1317,8 +1347,13 @@ fn handle(
                 if let Some(list) = data.get("o")
                     && let Ok(list) = serde_json::from_value::<Vec<Seen>>(list.clone())
                 {
-                    shared.set_peer_spawns(&from, list);
+                    shared.set_peer_spawns(&from, list, stamp_of(&data));
                 }
+                return Ok(false);
+            }
+            // LinkoArts: an owner's street, every one by its number (`t` = "e2", `crate::street`).
+            if data.get("t").and_then(Value::as_str) == Some("e2") {
+                crate::street::hear(crate::street::read_street(&from, &data, Instant::now()));
                 return Ok(false);
             }
             // The host's neighbourhood is its own packet kind (`t` = "e").
@@ -1328,7 +1363,7 @@ fn handle(
                     && let Some(list) = data.get("e")
                     && let Ok(list) = serde_json::from_value::<Vec<Seen>>(list.clone())
                 {
-                    shared.set_remotes(list);
+                    shared.set_remotes(list, stamp_of(&data));
                 }
                 return Ok(false);
             }
@@ -1347,6 +1382,7 @@ fn handle(
             }
             let name = if state.n.is_empty() { short(&from) } else { state.n.clone() };
             crate::rp::peer_down(&from, state.dn);
+            shared.push_move(&from, crate::glide::Move::of(&state, Instant::now()));
             shared.upsert_peer(
                 &from,
                 Peer {
@@ -1385,6 +1421,8 @@ fn handle(
             crate::chat::left(&name, &message.payload);
             players.retain(|p| p != &name);
             shared.drop_peer(uid);
+            crate::peer_looks::left(uid);
+            crate::emotes::left(uid);
             shared.note_left(&name);
             Ok(true)
         }
@@ -1406,6 +1444,9 @@ fn handle(
             crate::progress::set_spawn(message.payload.get("spawn"));
             crate::pack::wanted(message.payload.get("pack"));
             crate::rp::welcome(Some(&message.payload));
+            crate::voice_net::welcome(&message.payload);
+            crate::traffic::welcome(Some(&message.payload));
+            crate::emotes::welcome(Some(&message.payload));
             crate::story::welcome(Some(&message.payload));
             (log)(&format!("multi: the server greets: {}", welcome.server));
             shared.update(|s| {
@@ -1453,7 +1494,7 @@ fn handle(
             let spawn = message.payload.get("spawn").and_then(Value::as_bool) == Some(true)
                 || message.payload.get("p").and_then(|p| p.get(2)).is_some_and(Value::is_null);
             if spawn {
-                if crate::progress::spawn_teleport(message.payload.get("p").unwrap_or(&Value::Null)) {
+                if crate::progress::spawn_teleport(message.payload.get("p").unwrap_or(&Value::Null), message.payload.get("h")) {
                     (log)("multi: the server sends this player to its spawn point");
                 }
                 return Ok(false);
@@ -1519,6 +1560,11 @@ fn handle(
             shared.update(|s| s.account.set_locks(locks));
             Ok(false)
         }
+        // LinkoArts: whose the street here is, and what of it is handed over (`crate::street`).
+        "street" => {
+            crate::street::hear(crate::street::read_part(&message.payload));
+            Ok(false)
+        }
         // LinkoArts' own server: the world's owner left and this player owns it now.
         "promote" => {
             (log)("multi: this game owns the lobby's world now (time, weather, the street)");
@@ -1537,6 +1583,7 @@ fn handle(
         // knockout and jail.
         "char_tags" => {
             crate::rp::tags(&message.payload);
+            crate::cuffs::tags(&message.payload);
             crate::rpranks::tags(&message.payload);
             Ok(false)
         }
@@ -1581,6 +1628,29 @@ fn handle(
             }
             Ok(false)
         }
+        // LinkoArts: the employers at the jobs' bases (`crate::jobs`).
+        "employer" => {
+            (log)(&format!("multi: employer {}", message.text("id")));
+            if crate::rp::is_rp() {
+                crate::jobs::employer(&message.payload);
+            }
+            Ok(false)
+        }
+        "breakdown" => {
+            (log)(&format!("multi: breakdown {} {}", message.text("id"), message.text("model")));
+            if crate::rp::is_rp() {
+                crate::jobs::breakdown(&message.payload);
+            }
+            Ok(false)
+        }
+        "taxi_shift" => {
+            crate::rpcity::taxi_shift(&message.payload);
+            Ok(false)
+        }
+        "employed" => {
+            crate::jobs::employed(&message.payload);
+            Ok(false)
+        }
         "vehicle_repair" => {
             (log)(&format!("multi: vehicle_repair {}", message.text("id")));
             if crate::rp::is_rp() {
@@ -1607,6 +1677,30 @@ fn handle(
         "cuffed" => {
             (log)(&format!("multi: cuffed: {}", message.payload.get("active").and_then(Value::as_bool) == Some(true)));
             crate::rpcity::cuffed(&message.payload);
+            crate::cuffs::over();
+            Ok(false)
+        }
+        // LinkoArts: where the game's law leaves this player be (`crate::lawpass`).
+        "law_pass" => {
+            let n = crate::lawpass::pass(&message.payload);
+            (log)(&format!("multi: law_pass: {n} zone(s)"));
+            Ok(false)
+        }
+        "law_stars" => {
+            crate::lawpass::want(&message.payload);
+            Ok(false)
+        }
+        // LinkoArts: handcuffs by hand (`crate::cuffs`).
+        "cuff_right" => {
+            crate::cuffs::right(&message.payload);
+            Ok(false)
+        }
+        "cuffing" => {
+            crate::cuffs::cuffing(&message.payload, Instant::now());
+            Ok(false)
+        }
+        "cuffing_stopped" => {
+            crate::cuffs::over();
             Ok(false)
         }
         "faction" => {
@@ -1641,7 +1735,7 @@ fn handle(
             Ok(false)
         }
         // LinkoArts: EMS deeper: injuries, a hospital bed, a medic at work (`crate::rpems`).
-        "injury" | "hospital_bed" | "ems_treating" => {
+        "injury" | "hospital_bed" | "ems_treating" | "aid_hint" => {
             crate::rpems::incoming(message.op.as_str(), &message.payload, Instant::now());
             Ok(false)
         }
@@ -1667,10 +1761,24 @@ fn handle(
             crate::police::kit(&message.payload);
             Ok(false)
         }
+        "colleagues" => {
+            crate::police::heard_colleagues(&message.payload, Instant::now());
+            Ok(false)
+        }
         "radio" => {
             if let Some(line) = crate::police::radio(&message.payload) {
                 crate::chat::heard(&line, &shared.self_uid());
             }
+            Ok(false)
+        }
+        // LinkoArts: the RP voice's ticket and a phone call's state (`crate::voice_net`).
+        "voice" => {
+            (log)("multi: voice: the server gave a ticket");
+            crate::voice_net::ticket(&message.payload);
+            Ok(false)
+        }
+        "voice_call" => {
+            crate::voice_net::call_told(&message.payload);
             Ok(false)
         }
         // LinkoArts: the black market's weapons this character carries (`crate::crime`).
@@ -1683,9 +1791,20 @@ fn handle(
             crate::rp::heal_now();
             Ok(false)
         }
+        // LinkoArts: what the others look like, by the server (`crate::peer_looks`).
+        "peer_looks" => {
+            crate::peer_looks::told(&message.payload);
+            Ok(false)
+        }
+        // LinkoArts: who plays which emote, by the server (`crate::emotes`).
+        "emote" | "emotes" | "emote_stop" | "emote_offer" | "emote_answer" => {
+            crate::emotes::told(&message.op, &message.payload, std::time::Instant::now());
+            Ok(false)
+        }
         // LinkoArts: the RP server's places, the whole list again (`crate::places`).
         "places" => {
             crate::places::set_list(message.payload.get("list"));
+            crate::npcs::set_list(message.payload.get("list"));
             Ok(false)
         }
         // LinkoArts: a shift's or a duty's uniform on or off (`crate::uniform`).
@@ -1695,6 +1814,25 @@ fn handle(
                 "multi: uniform {}",
                 if message.payload.get("on").and_then(Value::as_bool) == Some(true) { message.text("job") } else { "off".into() }
             ));
+            Ok(false)
+        }
+        // LinkoArts: the RP's public buildings: their places, doors, service doors (`crate::halls`).
+        "halls" => {
+            crate::halls::set_list(&message.payload);
+            Ok(false)
+        }
+        // LinkoArts: the RP garages' parked cars near, and the parts of the cars out (`crate::garage`).
+        "garage_cars" => {
+            crate::garage::set_parked(&message.payload);
+            Ok(false)
+        }
+        "car_look" => {
+            crate::garage::car_look(&message.payload);
+            Ok(false)
+        }
+        "vehicle_gone" => {
+            crate::garage::gone(&message.payload);
+            (log)(&format!("multi: vehicle_gone {}", message.text("id")));
             Ok(false)
         }
         // LinkoArts: the RP server's fires (`crate::fire`), whole each time.
@@ -1829,14 +1967,25 @@ fn send_progress(ws: &mut Ws, shared: &Shared, log: &Log, say: bool) {
     if let Some(spent) = spent {
         progress["spent"] = json!(spent);
     }
+    // LinkoArts: an RP server: what the game's shops charged to the bank (an older server takes
+    // only `spent`: then the account stays and the game's bank is set back to it).
+    let spent_bank = crate::money::take_spent_in(crate::money::Acct::Bank, Instant::now());
+    if let Some(spent) = spent_bank {
+        progress["spent_bank"] = json!(spent);
+    }
     match ws.send_text(&proto::envelope("progress", progress)) {
-        Ok(()) if say || spent.is_some() => {
-            (log)(&format!("multi: progress sent to the server ({weapons} weapons, ${} spent)", spent.unwrap_or(0)))
-        }
+        Ok(()) if say || spent.is_some() || spent_bank.is_some() => (log)(&format!(
+            "multi: progress sent to the server ({weapons} weapons, ${} spent, ${} from the bank)",
+            spent.unwrap_or(0),
+            spent_bank.unwrap_or(0)
+        )),
         Ok(()) => {}
         Err(_) => {
             if let Some(spent) = spent {
                 crate::money::unsend(spent);
+            }
+            if let Some(spent) = spent_bank {
+                crate::money::unsend_in(crate::money::Acct::Bank, spent);
             }
             (log)("multi: the progress could not be sent");
         }
@@ -1852,6 +2001,10 @@ fn rp_char(c: &Value) {
     }
     if let Some(cash) = c.get("cash").and_then(Value::as_i64) {
         crate::money::server(cash, Instant::now());
+    }
+    // LinkoArts: its bank account is the game's bank (the owner, 22.12).
+    if let Some(bank) = c.get("bank").and_then(Value::as_i64) {
+        crate::money::server_in(crate::money::Acct::Bank, bank, Instant::now());
     }
     let now = Instant::now();
     match c.get("life").and_then(Value::as_str) {
@@ -2009,10 +2162,13 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
     let Some(welcome) = welcome else {
         crate::pack::wanted(None);
         crate::rp::welcome(None);
+        crate::traffic::welcome(None);
+        crate::emotes::welcome(None);
         crate::story::welcome(None);
         shared.update(|s| s.account.offline());
         crate::progress::signed_out();
         crate::money::reset();
+        crate::money::left();
         return Ok(());
     };
     let key = account::welcome_key(&welcome, &cfg.nodes_url);
@@ -2038,11 +2194,27 @@ fn greet(ws: &mut Ws, shared: &Shared, live: &Live, cfg: &Config, node_id: &str,
     if accounts == Accounts::Off {
         // LinkoArts: no account here: the spawn, once (`crate::progress`).
         crate::progress::guest(&key);
+        crate::money::left();
         return Ok(());
     }
+    crate::money::stays();
     // LinkoArts: what this server puts on the player reaches the game's saves; a start with no
     // saves profile at all keeps them apart from nothing (`crate::saves`).
-    if crate::saves::profile().is_none() {
+    let profile = crate::saves::profile();
+    // The same rule as F10's join (`control::saves_allow`), for the server the file names at the
+    // start: on other saves than its own there is no sign-in, so nothing of the server is put on
+    // the player and nothing of this game is kept there.
+    let test = crate::places::test_orders();
+    if crate::saves::join_at_start(profile.as_deref(), &account::server_address(&cfg.nodes_url), test) == crate::saves::Join::Refused {
+        (log)("multi: this start's saves are not this server's: no sign-in");
+        crate::chat::local("warn", "Сохранения", crate::saves::REFUSED);
+        shared.update(|s| s.account.offline());
+        crate::progress::signed_out();
+        crate::money::left();
+        crate::money::reset();
+        return Ok(());
+    }
+    if profile.is_none() {
         (log)("multi: no saves profile in this start (an older launcher): the game's autosave writes the single-player saves");
         crate::saves::warn_once();
     }
@@ -2113,6 +2285,9 @@ fn wait_welcome(ws: &mut Ws, within: Duration) -> Result<Option<Welcome>, String
                     crate::progress::set_spawn(message.payload.get("spawn"));
                     crate::pack::wanted(message.payload.get("pack"));
                     crate::rp::welcome(Some(&message.payload));
+                    crate::voice_net::welcome(&message.payload);
+                    crate::traffic::welcome(Some(&message.payload));
+                    crate::emotes::welcome(Some(&message.payload));
             crate::story::welcome(Some(&message.payload));
                     // A new greeting: the server says again whether a shift goes on.
                     crate::uniform::reset();
@@ -2278,6 +2453,11 @@ fn send_account_ask(ws: &mut Ws, shared: &Shared, ask: AccountAsk, log: &Log) ->
         }
     }
     Ok(())
+}
+
+/// LinkoArts: the sender's clock on a street or spawns packet (`crate::glide::stamp`), if it says.
+fn stamp_of(data: &Value) -> Option<u32> {
+    data.get("ts").and_then(Value::as_u64).and_then(|t| u32::try_from(t).ok()).filter(|t| *t != 0)
 }
 
 /// LinkoArts: what the server says while a lobby's answer is waited for and the session would
@@ -2704,13 +2884,14 @@ mod tests {
         let log: Log = Arc::new(|_| {});
         let host = relay_of(
             "anon_host",
-            r#"{"t":"e","r":"host","e":[{"m":100,"p":[1,2,3],"h":0.5,"k":1}]}"#,
+            r#"{"t":"e","r":"host","e":[{"m":100,"p":[1,2,3],"h":0.5,"k":1}],"ts":5000}"#,
         );
         handle(&shared, &host, &mut players, &mut ping, &log).unwrap();
         let list = shared.remotes().expect("the host's neighbourhood is kept");
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].m, 100);
         assert_eq!(list[0].k, 1);
+        assert_eq!(shared.remotes_stamped().unwrap().ts, Some(5000));
 
         shared.clear_remotes();
         let client = relay_of(
@@ -2735,7 +2916,8 @@ mod tests {
         let all = shared.peer_spawns();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].0, "anon_client");
-        assert_eq!(all[0].1[0].m, 77);
+        assert_eq!(all[0].1.list[0].m, 77);
+        assert_eq!(all[0].1.ts, None, "a mod that says no time");
         // Not a player's state: nobody is drawn for it.
         assert!(shared.peers().is_empty());
         // A state with the player's model carries it to the peer.

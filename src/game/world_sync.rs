@@ -72,6 +72,9 @@ const PRESET_EVERY: Duration = Duration::from_secs(5);
 /// How often the street around a wanted player is searched for police; in between, only the
 /// police already found are read again, at the street's own rate.
 const POLICE_SCAN: Duration = Duration::from_secs(1);
+/// The game's officers around an officer: how far, how often looked at.
+const COPS_M: f32 = 200.0;
+const COPS_EVERY: Duration = Duration::from_millis(250);
 /// How far a grenade is looked for around its thrower.
 const THROW_REACH: f32 = 150.0;
 /// Within this of the local player an explosion from another game takes nothing off here:
@@ -122,6 +125,67 @@ unsafe fn preset_of(hook: &Hook, car: Entity) -> u32 {
         .unwrap_or(0)
 }
 
+/// A street car's version, for `street_act`.
+pub(super) unsafe fn version_of(hook: &Hook, car: Entity) -> u32 {
+    unsafe { preset_of(hook, car) }
+}
+
+/// What a car looks like now: its doors, windows, health and siren, whether it is a wreck.
+pub(super) unsafe fn car_state(hook: &Hook, car: Entity) -> Ride {
+    let [a, b] = car.cells();
+    let mut look = Ride::default();
+    for door in 0..crate::sync::DOORS {
+        if yes(unsafe { cell(hook, nid::IS_VEHICLE_DOOR_BROKEN, &[a, b, u64::from(door)]) }) {
+            look.db |= 1 << door;
+        } else if yes(unsafe { cell(hook, nid::IS_VEHICLE_DOOR_FULLY_OPEN, &[a, b, u64::from(door)]) }) {
+            look.dr |= 1 << door;
+        }
+    }
+    for window in 0..crate::sync::WINDOWS {
+        if !yes(unsafe { cell(hook, nid::IS_VEHICLE_WINDOW_INTACT, &[a, b, u64::from(window)]) }) {
+            look.wb |= 1 << window;
+        }
+    }
+    (look.bh, look.eh) = unsafe { car_health(hook, car) };
+    look.sr = yes(unsafe { cell(hook, nid::IS_VEHICLE_SIREN_ON, &[a, b]) });
+    look.dd = unsafe { wrecked(hook, car) };
+    look
+}
+
+/// Its body's and its engine's health.
+pub(super) unsafe fn car_health(hook: &Hook, car: Entity) -> (Option<i16>, Option<i16>) {
+    let health = |native| {
+        let v = float_of(unsafe { cell(hook, native, &car.cells()) });
+        v.is_finite().then(|| v.clamp(-4000.0, 1000.0) as i16)
+    };
+    (health(nid::GET_VEHICLE_BODY_HEALTH), health(nid::GET_VEHICLE_ENGINE_HEALTH))
+}
+
+pub(super) unsafe fn wrecked(hook: &Hook, e: Entity) -> bool {
+    yes(unsafe { cell(hook, nid::IS_ENTITY_DEAD, &e.cells()) })
+}
+
+/// Makes a car what `want` says beyond what `look` says it was given already (`street_act`).
+pub(super) unsafe fn dress_street(hook: &Hook, cfg: &Config, look: &mut crate::sync::CarLook, car: Entity, want: &Ride) {
+    let mut want = *want;
+    if !cfg.car_state {
+        want = Ride { pr: want.pr, sr: want.sr, ..Ride::at(want.m, want.p, want.h) };
+    }
+    if !cfg.car_presets {
+        want.pr = 0;
+    }
+    let (changes, next) = crate::sync::car_changes(look, &want);
+    *look = next;
+    for change in changes {
+        unsafe { apply(hook, cfg, car, change, want.lb == 2) };
+    }
+}
+
+/// [`entities::SIREN`] while the car's siren is on.
+pub(super) unsafe fn siren_on(hook: &Hook, car: Entity) -> u32 {
+    if yes(unsafe { cell(hook, nid::IS_VEHICLE_SIREN_ON, &car.cells()) }) { u32::from(entities::SIREN) } else { 0 }
+}
+
 /// Puts a copy in the version `preset` comes from, unless its kit has that preset already (the
 /// same kit: a plain car stays as the game made it).
 unsafe fn give_preset(hook: &Hook, car: Entity, preset: u32) -> bool {
@@ -160,8 +224,13 @@ fn dress_pick(kit: &[u32], preset: Option<u32>, n: Option<u32>) -> u32 {
     }
 }
 
-/// Turns a copy's siren on or off with the native `settings.ini` names, when it names one.
-pub(super) unsafe fn siren(hook: &Hook, cfg: &Config, car: Entity, on: bool) {
+/// Turns a copy's siren on or off: the game's own (`game_siren`; `quiet`: its lights alone), else with
+/// the native `settings.ini` names, when it names one.
+pub(super) unsafe fn siren(hook: &Hook, cfg: &Config, car: Entity, on: bool, quiet: bool) {
+    if crate::police::game_siren(cfg) {
+        unsafe { police_act::game_siren(hook, car, on, quiet) };
+        return;
+    }
     let Some(native) = crate::config::native_id(&cfg.siren_native) else { return };
     let [a, b] = car.cells();
     unsafe { call(hook, native, &[a, b, u64::from(on)]) };
@@ -213,6 +282,12 @@ pub(super) struct WorldSync {
     presets: Vec<(Entity, u32, Instant)>,
     /// What the log last said of the police, so it says it once.
     police_said: String,
+    /// The game's officers around ([`WorldSync::cops`]) and how those look.
+    beat: Vec<Entity>,
+    beat_models: std::collections::HashSet<u32>,
+    beat_watch: crate::lawpass::Cops,
+    beat_scan: Instant,
+    beat_read: Instant,
     /// The grenade the local player threw, while it is followed.
     throw: Option<Throw>,
 }
@@ -226,6 +301,11 @@ impl WorldSync {
             police_read: now,
             presets: Vec::new(),
             police_said: String::new(),
+            beat: Vec::new(),
+            beat_models: Default::default(),
+            beat_watch: Default::default(),
+            beat_scan: now,
+            beat_read: now,
             throw: None,
         }
     }
@@ -240,36 +320,10 @@ impl WorldSync {
         if self.own.car != car {
             self.own = OwnCar { car, ..OwnCar::default() };
         }
-        let [a, b] = car.cells();
         if cfg.car_state && self.own.at.is_none_or(|at| now >= at + CAR_EVERY) {
             self.own.at = Some(now);
-            let mut dr = 0u8;
-            let mut db = 0u8;
-            for door in 0..crate::sync::DOORS {
-                if yes(unsafe { cell(hook, nid::IS_VEHICLE_DOOR_BROKEN, &[a, b, u64::from(door)]) }) {
-                    db |= 1 << door;
-                } else if yes(unsafe { cell(hook, nid::IS_VEHICLE_DOOR_FULLY_OPEN, &[a, b, u64::from(door)]) }) {
-                    dr |= 1 << door;
-                }
-            }
-            let mut wb = 0u8;
-            for window in 0..crate::sync::WINDOWS {
-                if !yes(unsafe { cell(hook, nid::IS_VEHICLE_WINDOW_INTACT, &[a, b, u64::from(window)]) }) {
-                    wb |= 1 << window;
-                }
-            }
-            let health = |native| {
-                let v = float_of(unsafe { cell(hook, native, &[a, b]) });
-                v.is_finite().then(|| v.clamp(-4000.0, 1000.0) as i16)
-            };
-            let look = &mut self.own.look;
-            look.dr = dr;
-            look.db = db;
-            look.wb = wb;
-            look.bh = health(nid::GET_VEHICLE_BODY_HEALTH);
-            look.eh = health(nid::GET_VEHICLE_ENGINE_HEALTH);
-            look.sr = yes(unsafe { cell(hook, nid::IS_VEHICLE_SIREN_ON, &[a, b]) });
-            look.dd = yes(unsafe { cell(hook, nid::IS_ENTITY_DEAD, &[a, b]) });
+            let read = unsafe { car_state(hook, car) };
+            self.own.look = Ride { pr: self.own.look.pr, ..read };
         }
         if cfg.car_presets && self.own.preset_at.is_none_or(|at| now >= at + PRESET_EVERY) {
             self.own.preset_at = Some(now);
@@ -428,6 +482,68 @@ impl WorldSync {
         preset
     }
 
+    /// The game's officers around an officer (`crate::lawpass::watching`): one killed by this player is
+    /// told to the server, the game's own stars being off. `players`: the others' doubles.
+    pub(super) unsafe fn cops(&mut self, hook: &Hook, cfg: &Config, ped: Entity, players: &[Entity], now: Instant) {
+        if !crate::lawpass::watching() || !ped.valid() {
+            self.beat.clear();
+            return;
+        }
+        if now < self.beat_read {
+            return;
+        }
+        self.beat_read = now + COPS_EVERY;
+        let here = unsafe { coords(hook, ped) };
+        if now >= self.beat_scan {
+            self.beat_scan = now + POLICE_SCAN;
+            let mut found: Vec<Entity> = Vec::new();
+            match unsafe { scan_managed(hook, id::GET_PED_NEARBY_PEDS, ped, Some((-1i64) as u64)) } {
+                Some(list) => found.extend(list),
+                None => unsafe { closest_peds(hook, here, COPS_M, &mut found) },
+            }
+            let groups = cfg.police_group_hashes();
+            for e in found {
+                if e == ped || players.contains(&e) || self.beat.contains(&e) || !unsafe { exists(hook, e) } {
+                    continue;
+                }
+                if yes(unsafe { cell(hook, id::IS_PED_A_PLAYER, &e.cells()) }) {
+                    continue;
+                }
+                // A copy of another's street has no group: known by the look of one that had.
+                let model = unsafe { cell(hook, id::GET_ENTITY_MODEL, &e.cells()) } as u32;
+                let cop = groups.contains(&unsafe { group_of(hook, e) });
+                if cop && model != 0 {
+                    self.beat_models.insert(model);
+                }
+                if cop || self.beat_models.contains(&model) {
+                    self.beat.push(e);
+                }
+            }
+        }
+        self.beat.retain(|e| unsafe { exists(hook, *e) } && apart(here, unsafe { coords(hook, *e) }) <= COPS_M * 2.0);
+        let car = unsafe { vehicle_in(hook, ped) };
+        let key = |e: &Entity| {
+            let [a, b] = e.cells();
+            a ^ b.rotate_left(32)
+        };
+        let seen: Vec<(u64, bool, bool)> = self
+            .beat
+            .iter()
+            .map(|e| {
+                let [a, b] = e.cells();
+                let dead = yes(unsafe { cell(hook, nid::IS_ENTITY_DEAD, &[a, b]) });
+                let by = |[c, d]: [u64; 2]| yes(unsafe { cell(hook, id::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY, &[a, b, c, d, 1, 1]) });
+                (key(e), dead, dead && (by(ped.cells()) || car.is_some_and(|car| by(car.cells()))))
+            })
+            .collect();
+        for k in self.beat_watch.step(&seen) {
+            let Some(e) = self.beat.iter().find(|e| key(e) == k) else { continue };
+            let p = unsafe { coords(hook, *e) };
+            log_line(hook, &format!("police: one of the game's officers killed by this player at {:.0} {:.0}", p[0], p[1]));
+            crate::rp::send_soon("cop_npc_killed", serde_json::json!({ "p": [p[0], p[1]] }));
+        }
+    }
+
     /// The police found, as they go on the wire.
     pub(super) fn police_seen(&self) -> Vec<entities::Seen> {
         self.police.iter().map(|cop| cop.seen).collect()
@@ -493,8 +609,11 @@ pub(super) struct PuppetSync {
     pub(super) look: CarLook,
     /// Whether the double has been made to reload for the reload going on.
     reloading: bool,
-    /// LinkoArts: the double lies knocked out (`crate::rp`); when it is next checked.
-    pub(super) lying: Option<Instant>,
+    /// LinkoArts: the double lies knocked out (`crate::rp`): how it was laid down, and which
+    /// entity was laid down (one made anew is laid down again).
+    pub(super) lying: Option<crate::downed::Lay>,
+    pub(super) laid: Entity,
+    pub(super) hold: crate::downed::Hold,
 }
 
 /// The player is reloading (`rl`): the double reloads once for it.
@@ -523,12 +642,12 @@ pub(super) unsafe fn dress_ride(hook: &Hook, cfg: &Config, sync: &mut PuppetSync
     let (changes, look) = crate::sync::car_changes(&sync.look, &want);
     sync.look = look;
     for change in changes {
-        unsafe { apply(hook, cfg, car, change) };
+        unsafe { apply(hook, cfg, car, change, ride.lb == 2) };
     }
 }
 
-/// One change on a copy of a car.
-unsafe fn apply(hook: &Hook, cfg: &Config, car: Entity, change: CarChange) {
+/// One change on a copy of a car (`quiet`: its siren is the lights alone).
+unsafe fn apply(hook: &Hook, cfg: &Config, car: Entity, change: CarChange, quiet: bool) {
     let [a, b] = car.cells();
     unsafe {
         match change {
@@ -550,7 +669,7 @@ unsafe fn apply(hook: &Hook, cfg: &Config, car: Entity, change: CarChange) {
             CarChange::Engine(health) => {
                 call(hook, nid::SET_VEHICLE_ENGINE_HEALTH, &[a, b, u64::from(health.to_bits())]);
             }
-            CarChange::Siren(on) => siren(hook, cfg, car, on),
+            CarChange::Siren(on) => siren(hook, cfg, car, on, quiet),
             CarChange::Preset(preset) => {
                 if give_preset(hook, car, preset) {
                     log_line(hook, &format!("car state: a copy put in its driver's version 0x{preset:08X}"));
@@ -595,14 +714,14 @@ pub(super) unsafe fn dress_copy(hook: &Hook, cfg: &Config, look: &mut CopyLook, 
             log_line(hook, &format!("police: a copy of a police car put in its version 0x{:08X}", seen.pr));
         }
         if on {
-            unsafe { siren(hook, cfg, car, true) };
+            unsafe { siren(hook, cfg, car, true, false) };
         }
         look.siren = on;
         return;
     }
     if on != look.siren {
         look.siren = on;
-        unsafe { siren(hook, cfg, car, on) };
+        unsafe { siren(hook, cfg, car, on, false) };
     }
 }
 

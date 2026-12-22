@@ -382,6 +382,13 @@ pub struct Ride {
     /// The others draw the flame on their copy.
     #[serde(default, skip_serializing_if = "is_zero8")]
     pub nx: u8,
+    /// LinkoArts: its pitch and roll, thousandths of a radian; left out when not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rt: Option<[i16; 2]>,
+    /// LinkoArts: the RP garage's id of this car (`crate::garage`), when it is the driver's own:
+    /// the others put its parts on their copy (`car_look`). An older mod ignores it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub gl: u64,
 }
 
 impl Ride {
@@ -439,6 +446,10 @@ pub struct State {
     /// LinkoArts: knocked out on an RP server (`crate::rp`): the others draw them lying.
     #[serde(default, skip_serializing_if = "is_false")]
     pub dn: bool,
+    /// LinkoArts: when this player stood there, ms on their own mod's clock (`crate::glide::stamp`):
+    /// the others play the packets back on it. `0`, left out: a mod that does not say.
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub ts: u32,
 }
 
 fn is_zero(v: &u64) -> bool {
@@ -755,6 +766,15 @@ mod tests {
         // And an older mod's car reads as one with nothing open, broken or on.
         let old: Ride = serde_json::from_str(r#"{"m":"1234","p":[0,0,0],"h":0}"#).unwrap();
         assert_eq!(old, Ride::at(0x1234, [0.0; 3], 0.0));
+    }
+
+    #[test]
+    fn a_cars_garage_id_rides_with_it_only_when_it_is_one() {
+        let car = Ride { gl: 7, ..Ride::at(0x1234, [0.0; 3], 0.0) };
+        let text = serde_json::to_string(&car).unwrap();
+        assert!(text.contains(r#""gl":7"#), "{text}");
+        assert_eq!(serde_json::from_str::<Ride>(&text).unwrap().gl, 7);
+        assert!(!serde_json::to_string(&Ride::at(0x1234, [0.0; 3], 0.0)).unwrap().contains("gl"));
     }
 
     #[test]

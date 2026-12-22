@@ -147,6 +147,7 @@ fn main() {
     // UID may be `@peer`), `--accept-offers`. Lines: `probe: char …`, `probe: life …`,
     // `probe: jail …`, `probe: offer …`.
     let mut accept_offers = false;
+    let mut watch = false;
     let mut rp_char: Option<String> = None;
     // LinkoArts: `--load`: the RP's share of the game's fiber without the game, on the server's
     // data as it comes: a thread does the RP's calls of a fiber's pass 60 times a second (the
@@ -233,6 +234,9 @@ fn main() {
                 buys.push((item.to_string(), arg.to_string()));
             }
             "--near" => near = true,
+            // LinkoArts: the others drawn as the game would (`crate::glide`, 60 frames a second),
+            // and at the end how smoothly: `probe: watch NAME …`.
+            "--watch" => watch = true,
             "--say-ch" => say_ch = Some(value()),
             "--rp-char" => rp_char = Some(value()),
             "--accept-offers" => accept_offers = true,
@@ -297,6 +301,12 @@ fn main() {
 
     let shared = Arc::new(Shared::new());
     let started = Instant::now();
+    if watch {
+        let shared = Arc::clone(&shared);
+        // (Its own figures a little before the probe ends.)
+        let until = started + Duration::from_secs((seconds as u64).saturating_sub(2));
+        std::thread::spawn(move || watch_others(&shared, until));
+    }
 
     // A stand-in for the script fiber.  In bot mode the ped circles the first
     // other player the relay reports, which in the one-game setup is the game's
@@ -759,7 +769,7 @@ fn main() {
             }
         }
         // LinkoArts: what the other players' games send of their spawns and their police.
-        for (uid, list, _) in shared.peer_spawns() {
+        for (uid, kerosene_multi::share::Street { list, .. }) in shared.peer_spawns() {
             let police = list.iter().filter(|s| s.police()).count();
             let sirens = list.iter().filter(|s| s.f & entities::SIREN != 0).count();
             println!("probe: spawns of {uid}: {} ({police} police, {sirens} sirens on)", list.len());
@@ -912,5 +922,71 @@ fn at_of(v: &str) -> Option<[f32; 3]> {
         [x, y] => Some([*x, *y, 30.0]),
         [x, y, z] => Some([*x, *y, *z]),
         _ => None,
+    }
+}
+
+/// Draws the other players for [`--watch`] until `until`, then says how smoothly.
+fn watch_others(shared: &Shared, until: Instant) {
+    use kerosene_multi::glide::Playback;
+    #[derive(Default)]
+    struct Seen {
+        name: String,
+        play: Option<Playback>,
+        from: Option<Instant>,
+        was: Option<([f32; 3], Instant)>,
+        landed: Option<([f32; 3], Instant)>,
+        steps: Vec<f32>,
+        back: f32,
+        packets: usize,
+        /// The speeds read off the packets by when they landed.
+        by_arrival: f32,
+        behind: Vec<f32>,
+    }
+    let gap = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt();
+    let mut all: std::collections::HashMap<String, Seen> = Default::default();
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(16));
+        let now = Instant::now();
+        for (uid, peer) in shared.peers() {
+            let s = all.entry(uid.clone()).or_default();
+            s.name = peer.name;
+            let from = *s.from.get_or_insert(now);
+            let play = s.play.get_or_insert_with(|| Playback::new(now));
+            for m in shared.take_moves(&uid) {
+                s.packets += 1;
+                let at = m.car.map_or(m.p, |c| c.p);
+                if let Some((p, t)) = s.landed.replace((at, m.at))
+                    && now > from + Duration::from_secs(4)
+                {
+                    s.by_arrival = s.by_arrival.max(gap(at, p) / m.at.duration_since(t).as_secs_f32().max(1e-3));
+                }
+                play.heard(&m);
+            }
+            play.frame(now);
+            let Some(d) = play.car().or(play.foot()) else { continue };
+            // The first seconds: the link is being learnt.
+            if let Some((p, t)) = s.was.replace((d.p, now))
+                && now > from + Duration::from_secs(4)
+            {
+                let dt = now.duration_since(t).as_secs_f32().max(1e-3);
+                s.steps.push(gap(d.p, p) / dt);
+                let v = gap(d.v, [0.0; 3]);
+                if v > 0.3 {
+                    let along: f32 = (0..3).map(|i| (d.p[i] - p[i]) * d.v[i] / v).sum();
+                    s.back = s.back.max(-along);
+                }
+                s.behind.push(play.behind());
+            }
+        }
+    }
+    for s in all.values_mut().filter(|s| !s.steps.is_empty()) {
+        let nth = |v: &mut Vec<f32>, share: f32| {
+            v.sort_by(f32::total_cmp);
+            v[((v.len() - 1) as f32 * share) as usize]
+        };
+        println!(
+            "probe: watch {}: {} packets, speed drawn {:.1} m/s (least {:.1}, most {:.1}), back {:.2} m, {:.0} ms behind; by arrivals up to {:.0} m/s",
+            s.name, s.packets, nth(&mut s.steps, 0.5), nth(&mut s.steps, 0.01), nth(&mut s.steps, 1.0), s.back, nth(&mut s.behind, 0.5) * 1000.0, s.by_arrival
+        );
     }
 }

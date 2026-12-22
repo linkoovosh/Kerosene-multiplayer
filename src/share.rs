@@ -56,6 +56,17 @@ pub struct Peer {
     pub seat: Option<crate::proto::Seat>,
 }
 
+/// LinkoArts: a player's peds and cars as a packet of theirs has them: the host's street, or their
+/// mods' spawns.
+#[derive(Debug, Clone)]
+pub struct Street {
+    pub list: Vec<Seen>,
+    /// When it landed.
+    pub at: Instant,
+    /// The sender's clock when it was read out of their game, ms (`crate::glide::stamp`).
+    pub ts: Option<u32>,
+}
+
 /// What the HUD says, and what `multiprobe` prints.
 #[derive(Debug, Clone, Default)]
 pub struct Status {
@@ -163,10 +174,12 @@ pub struct Shared {
     world: Mutex<Option<World>>,
     /// The peds and vehicles around this player, for the net thread to send
     /// when this player is the host.
-    local_remotes: Mutex<Option<Vec<Seen>>>,
+    local_remotes: Mutex<Option<(Vec<Seen>, Instant)>>,
     /// The peds and vehicles around the host, and when the packet arrived.
-    remotes: Mutex<Option<(Vec<Seen>, Instant)>>,
+    remotes: Mutex<Option<Street>>,
     peers: Mutex<HashMap<String, Peer>>,
+    /// LinkoArts: their packets not played back yet ([`Shared::push_move`]).
+    moves: Mutex<HashMap<String, Vec<crate::glide::Move>>>,
     status: Mutex<Status>,
     /// Queued menu actions, taken by the net thread.
     commands: Mutex<Vec<Command>>,
@@ -184,9 +197,9 @@ pub struct Shared {
     shots: Mutex<Vec<(String, Shot)>>,
     /// LinkoArts: the peds and vehicles this player's mods made (Kerosene's spawn event), for
     /// the net thread to send whatever this player's role; `None` until there was one.
-    local_spawns: Mutex<Option<Vec<Seen>>>,
+    local_spawns: Mutex<Option<(Vec<Seen>, Instant)>>,
     /// What each other player's mods made, and when it arrived.
-    spawns: Mutex<HashMap<String, (Vec<Seen>, Instant)>>,
+    spawns: Mutex<HashMap<String, Street>>,
     /// LinkoArts: who left the lobby, and when (for the status file's "left").
     left: Mutex<Vec<(String, Instant)>>,
     /// LinkoArts: what this player wears (`crate::outfit`), for the net thread to send.
@@ -215,6 +228,8 @@ pub struct Shared {
     /// fiber's `Dresser` and `Shaper` take them).
     restore_outfit: Mutex<Option<Vec<u64>>>,
     restore_shape: Mutex<Option<crate::shape::Shape>>,
+    /// The saved character's face, worn from then on (nothing of the game keeps it).
+    saved_face: Mutex<crate::face::Face>,
     /// LinkoArts: a new look is being seen before it is kept (`crate::preview`), and the look the
     /// lobby is sent meanwhile: kept in step with the status by [`Shared::update`].
     previewing: AtomicBool,
@@ -282,11 +297,13 @@ impl Shared {
             account_asks: Mutex::new(Vec::new()),
             restore_outfit: Mutex::new(None),
             restore_shape: Mutex::new(None),
+            saved_face: Mutex::default(),
             previewing: AtomicBool::new(false),
             teleport: Mutex::new(None),
             in_world: AtomicBool::new(false),
             look_out: Mutex::new((None, None)),
             peers: Mutex::new(HashMap::new()),
+            moves: Mutex::new(HashMap::new()),
             status: Mutex::new(Status::default()),
             commands: Mutex::new(Vec::new()),
             epoch: AtomicU64::new(0),
@@ -423,46 +440,56 @@ impl Shared {
     /// The neighbourhood this player's own game has, as the fiber last read it.
     pub fn set_local_remotes(&self, list: Option<Vec<Seen>>) {
         if let Ok(mut slot) = self.local_remotes.lock() {
-            *slot = list;
+            *slot = list.map(|l| (l, Instant::now()));
         }
     }
 
-    pub fn local_remotes(&self) -> Option<Vec<Seen>> {
+    /// With when it was read out of the game.
+    pub fn local_remotes(&self) -> Option<(Vec<Seen>, Instant)> {
         self.local_remotes.lock().ok().and_then(|l| l.clone())
     }
 
     /// The neighbourhood the host last sent.
-    pub fn set_remotes(&self, list: Vec<Seen>) {
+    /// `ts`: the sender's clock when it was read (`crate::glide::stamp`), if said.
+    pub fn set_remotes(&self, list: Vec<Seen>, ts: Option<u32>) {
         if let Ok(mut slot) = self.remotes.lock() {
-            *slot = Some((list, Instant::now()));
+            *slot = Some(Street { list, at: Instant::now(), ts });
         }
     }
 
     /// The host's neighbourhood, while it is fresh.
     pub fn remotes(&self) -> Option<Vec<Seen>> {
-        let slot = self.remotes.lock().ok()?;
-        let (list, at) = slot.as_ref()?;
-        if at.elapsed() > REMOTES_ALIVE {
-            return None;
-        }
-        Some(list.clone())
+        self.remotes_stamped().map(|s| s.list)
     }
 
     /// The same list with the instant its packet arrived, so a caller can tell
     /// a new packet from the one it already applied.
-    pub fn remotes_stamped(&self) -> Option<(Vec<Seen>, Instant)> {
+    pub fn remotes_stamped(&self) -> Option<Street> {
         let slot = self.remotes.lock().ok()?;
-        let (list, at) = slot.as_ref()?;
-        if at.elapsed() > REMOTES_ALIVE {
-            return None;
-        }
-        Some((list.clone(), *at))
+        slot.as_ref().filter(|s| s.at.elapsed() <= REMOTES_ALIVE).cloned()
     }
 
     pub fn clear_remotes(&self) {
         if let Ok(mut slot) = self.remotes.lock() {
             *slot = None;
         }
+    }
+
+    /// LinkoArts: a player's packet, for the game's loop to play back (`crate::glide`): every one,
+    /// not only the newest of a frame.
+    pub fn push_move(&self, uid: &str, m: crate::glide::Move) {
+        if let Ok(mut moves) = self.moves.lock() {
+            let list = moves.entry(uid.to_string()).or_default();
+            if list.len() >= 64 {
+                list.remove(0);
+            }
+            list.push(m);
+        }
+    }
+
+    /// The packets of a player's since the last call, oldest first.
+    pub fn take_moves(&self, uid: &str) -> Vec<crate::glide::Move> {
+        self.moves.lock().ok().and_then(|mut m| m.get_mut(uid).map(std::mem::take)).unwrap_or_default()
     }
 
     pub fn upsert_peer(&self, uid: &str, peer: Peer) {
@@ -472,6 +499,9 @@ impl Shared {
     }
 
     pub fn drop_peer(&self, uid: &str) {
+        if let Ok(mut moves) = self.moves.lock() {
+            moves.remove(uid);
+        }
         if let Ok(mut peers) = self.peers.lock() {
             peers.remove(uid);
         }
@@ -490,6 +520,9 @@ impl Shared {
     }
 
     pub fn clear_peers(&self) {
+        if let Ok(mut moves) = self.moves.lock() {
+            moves.clear();
+        }
         if let Ok(mut peers) = self.peers.lock() {
             peers.clear();
         }
@@ -527,7 +560,7 @@ impl Shared {
     /// What this player's own mods made, as the fiber last read it.
     pub fn set_local_spawns(&self, list: Option<Vec<Seen>>) {
         if let Ok(mut slot) = self.local_spawns.lock() {
-            *slot = list;
+            *slot = list.map(|l| (l, Instant::now()));
         }
     }
 
@@ -654,8 +687,11 @@ impl Shared {
         }
     }
 
+    /// This player's face: what the editor does to it now, over the saved one.
     pub fn local_face(&self) -> Option<crate::face::Face> {
-        self.local_face.lock().ok().and_then(|l| l.clone())
+        let read = self.local_face.lock().ok().and_then(|l| l.clone());
+        let saved = self.saved_face();
+        if saved.bones.is_empty() { read } else { Some(read.unwrap_or_default().over(&saved)) }
     }
 
     /// Another player's face shape, as their last packet said.
@@ -669,26 +705,26 @@ impl Shared {
         self.faces.lock().ok().and_then(|f| f.get(uid).cloned())
     }
 
-    pub fn local_spawns(&self) -> Option<Vec<Seen>> {
+    pub fn local_spawns(&self) -> Option<(Vec<Seen>, Instant)> {
         self.local_spawns.lock().ok().and_then(|l| l.clone())
     }
 
     /// What another player's mods made, as their last packet said.
-    pub fn set_peer_spawns(&self, uid: &str, list: Vec<Seen>) {
+    pub fn set_peer_spawns(&self, uid: &str, list: Vec<Seen>, ts: Option<u32>) {
         if let Ok(mut spawns) = self.spawns.lock() {
-            spawns.insert(uid.to_string(), (list, Instant::now()));
+            spawns.insert(uid.to_string(), Street { list, at: Instant::now(), ts });
         }
     }
 
     /// Every other player's spawns while fresh, by player.
     /// Each player's spawns while fresh, with the instant their packet came (the tracker steps
     /// once per packet, not once per frame).
-    pub fn peer_spawns(&self) -> Vec<(String, Vec<Seen>, Instant)> {
+    pub fn peer_spawns(&self) -> Vec<(String, Street)> {
         let Ok(spawns) = self.spawns.lock() else { return Vec::new() };
         spawns
             .iter()
-            .filter(|(_, (_, at))| at.elapsed() <= REMOTES_ALIVE)
-            .map(|(uid, (list, at))| (uid.clone(), list.clone(), *at))
+            .filter(|(_, s)| s.at.elapsed() <= REMOTES_ALIVE)
+            .map(|(uid, s)| (uid.clone(), s.clone()))
             .collect()
     }
 
@@ -722,6 +758,28 @@ impl Shared {
         if let Ok(mut slot) = self.restore_shape.lock() {
             *slot = look.shape.clone();
         }
+        if let Ok(mut slot) = self.saved_face.lock() {
+            *slot = look.face.clone().unwrap_or_default();
+        }
+    }
+
+    /// LinkoArts: the clothes alone to put on this player (their own, after a shift's uniform).
+    pub fn set_restore_outfit(&self, keys: Vec<u64>) {
+        if let Ok(mut slot) = self.restore_outfit.lock() {
+            *slot = Some(keys);
+        }
+    }
+
+    /// Out of the server: the face is the game's again.
+    pub fn forget_saved_face(&self) {
+        if let Ok(mut slot) = self.saved_face.lock() {
+            *slot = crate::face::Face::default();
+        }
+    }
+
+    /// The saved character's face, put on this player; empty for none.
+    pub fn saved_face(&self) -> crate::face::Face {
+        self.saved_face.lock().map(|f| f.clone()).unwrap_or_default()
     }
 
     /// The clothes still to put on this player; [`Shared::restored_outfit`] once they are.
@@ -894,10 +952,10 @@ mod tests {
     fn a_neighbourhood_is_dropped_when_the_host_goes_quiet() {
         let s = Shared::new();
         assert!(s.remotes().is_none());
-        s.set_remotes(vec![Seen::ped(1, [0.0; 3], 0.0)]);
+        s.set_remotes(vec![Seen::ped(1, [0.0; 3], 0.0)], None);
         assert_eq!(s.remotes().unwrap().len(), 1);
         s.set_local_remotes(Some(vec![Seen::vehicle(2, [1.0; 3], 0.5)]));
-        assert_eq!(s.local_remotes().unwrap()[0].m, 2);
+        assert_eq!(s.local_remotes().unwrap().0[0].m, 2);
         s.clear_remotes();
         assert!(s.remotes().is_none());
     }
@@ -964,8 +1022,8 @@ mod tests {
     fn a_players_spawns_are_kept_by_player_and_go_with_them() {
         let s = Shared::new();
         assert!(s.peer_spawns().is_empty());
-        s.set_peer_spawns("a", vec![Seen::vehicle(7, [1.0; 3], 0.0)]);
-        s.set_peer_spawns("b", vec![Seen::ped(8, [2.0; 3], 0.0)]);
+        s.set_peer_spawns("a", vec![Seen::vehicle(7, [1.0; 3], 0.0)], None);
+        s.set_peer_spawns("b", vec![Seen::ped(8, [2.0; 3], 0.0)], None);
         assert_eq!(s.peer_spawns().len(), 2);
         s.drop_peer("a");
         let left = s.peer_spawns();

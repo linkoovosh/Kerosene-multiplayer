@@ -11,7 +11,8 @@
 //! * the RP server only on the profile `rp`, any other server only on `online`; else no join and
 //!   [`REFUSED`] said;
 //! * no such variable at all (an older launcher, a start without it): online is not refused, but
-//!   [`OLD_LAUNCHER`] is said once.
+//!   [`OLD_LAUNCHER`] is said once; the RP server is refused (the owner's decision of 19.12: a
+//!   single-player save never touches RP, and RP never writes into one).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -48,13 +49,22 @@ pub enum Join {
 }
 
 pub fn join(profile: Option<&str>, server_address: &str) -> Join {
-    let Some(profile) = profile else { return Join::Unguarded };
-    let want = if server_address.trim().trim_end_matches('/').eq_ignore_ascii_case(crate::account::RP) {
-        RP_PROFILE
-    } else {
-        ONLINE_PROFILE
-    };
+    let rp = server_address.trim().trim_end_matches('/').eq_ignore_ascii_case(crate::account::RP);
+    // No profile at all: the saves would be the story's. Never on RP.
+    let Some(profile) = profile else { return if rp { Join::Refused } else { Join::Unguarded } };
+    let want = if rp { RP_PROFILE } else { ONLINE_PROFILE };
     if profile == want { Join::Allowed } else { Join::Refused }
+}
+
+/// The same rule for the server the file names at the start. A test run (`LINKOARTS_TEST_ORDERS=1`)
+/// may play a server of this PC on the RP profile: the test kit's RP server is at 127.0.0.x, and its
+/// launch sets that profile for a profile folder of its own.
+pub fn join_at_start(profile: Option<&str>, server_address: &str, test: bool) -> Join {
+    let host = server_address.trim().rsplit_once("://").map_or(server_address.trim(), |(_, r)| r);
+    if test && profile == Some(RP_PROFILE) && host.starts_with("127.") {
+        return Join::Allowed;
+    }
+    join(profile, server_address)
 }
 
 /// LinkoArts: a single-player start (the launcher sets the profile empty, 0.8.22): the mod is
@@ -98,7 +108,14 @@ mod tests {
         assert_eq!(join(Some("rp"), official), Join::Refused, "and back");
         assert_eq!(join(Some(""), rp), Join::Refused, "single player's saves");
         assert_eq!(join(Some(""), official), Join::Refused);
-        assert_eq!(join(None, rp), Join::Unguarded, "no variable at all: an older launcher");
+        assert_eq!(join(None, official), Join::Unguarded, "no variable at all: an older launcher");
+        assert_eq!(join(None, rp), Join::Refused, "but never RP on the story's saves");
+        // The test kit's own RP server, only in a test run and only on this PC.
+        assert_eq!(join_at_start(Some("rp"), "127.0.0.20:7795", true), Join::Allowed);
+        assert_eq!(join_at_start(Some("rp"), "127.0.0.20:7795", false), Join::Refused);
+        assert_eq!(join_at_start(Some("rp"), "192.168.1.5:7795", true), Join::Refused);
+        assert_eq!(join_at_start(None, rp, true), Join::Refused);
+        assert_eq!(join_at_start(Some("rp"), rp, false), Join::Allowed);
     }
 
     #[test]

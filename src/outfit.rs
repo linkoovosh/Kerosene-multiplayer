@@ -104,9 +104,101 @@ pub fn missing(wanted: &[u64], have: &[u64]) -> usize {
     wanted.iter().filter(|k| !have.contains(k)).count()
 }
 
+/// How a list is going onto a ped: the failed tries, and the times it was put on again because
+/// pieces were missing. They are of one list: another begins anew.
+///
+/// The list they were of was noted at a failed try only, so a list that went on well (with pieces
+/// missing) always looked new, and the ped was dressed again without end (23.12).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Rounds {
+    fold: u64,
+    pub tries: u8,
+    pub passes: u8,
+    /// How many times this player's own clothes were looked at later on ([`Rounds::later`]).
+    late: u8,
+}
+
+impl Rounds {
+    pub fn new(fold: u64) -> Rounds {
+        Rounds { fold, tries: 0, passes: 0, late: 0 }
+    }
+
+    /// Whether they are of the list `fold`.
+    pub fn of(&self, fold: u64) -> bool {
+        self.fold == fold
+    }
+
+    pub fn failed(&mut self) {
+        self.tries = self.tries.saturating_add(1);
+    }
+
+    /// This player's own clothes are on: whether to look again later, once, and once more if they had
+    /// to be put on again. Kerosene's
+    /// watcher puts the base look on again whole a few seconds after the clothes changed, and what
+    /// was over it is gone (23.12, a shift's end). The passes begin anew.
+    pub fn later(&mut self) -> bool {
+        let may = self.late == 0 || (self.late == 1 && self.passes > 0);
+        self.late += u8::from(may);
+        self.passes = 0;
+        may
+    }
+
+    /// Whether this is such a later look.
+    pub fn is_late(&self) -> bool {
+        self.late > 0
+    }
+
+    /// Whether the list may go on once more, of `most` times in all; counted when it may.
+    pub fn again(&mut self, most: u8) -> bool {
+        let may = self.passes + 1 < most;
+        self.passes += u8::from(may);
+        may
+    }
+}
+
+/// Of the keys `asked` for an outfit (each with the game's word), those it would not take. It says no
+/// to one that is in the outfit already too, copied off the ped with its body: `on`, what it wears.
+pub fn refused(asked: &[(u64, bool)], on: &[u64]) -> Vec<u64> {
+    asked.iter().filter(|(k, took)| !took && !on.contains(k)).map(|(k, _)| *k).collect()
+}
+
+/// Whether `miss` of `of` pieces gone are a whole look put on over them, not a piece or two the
+/// player changed.
+pub fn undone(miss: usize, of: usize) -> bool {
+    miss * 3 >= of && miss > 0
+}
+
+/// A few of `keys` for the log.
+pub fn some(keys: &[u64]) -> String {
+    let mut text = keys.iter().take(8).map(|k| format!("{k:016X}")).collect::<Vec<_>>().join(" ");
+    if keys.len() > 8 {
+        text.push_str(&format!(" and {} more", keys.len() - 8));
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 23.12, a shift's end: the clothes went back on, and a second later Kerosene put the base look
+    /// on whole over them (26 of 41 pieces gone, as at the entry of 01:26:39).
+    #[test]
+    fn our_own_clothes_are_looked_at_again_later() {
+        let mut r = Rounds::new(7);
+        assert!(r.again(3) && r.again(3) && !r.again(3), "the passes are used up");
+        assert!(!r.is_late());
+        assert!(r.later(), "on: looked at again");
+        assert!(r.is_late());
+        assert!(r.again(3), "taken off meanwhile: put on again");
+        assert!(r.later());
+        assert!(!r.later(), "not for ever");
+        let mut r = Rounds::new(7);
+        assert!(r.later() && !r.later(), "still on later: done");
+        assert!(undone(26, 41));
+        assert!(!undone(3, 41), "the player's own change stays");
+        assert!(!undone(0, 0));
+    }
 
     fn array(items: &[(u64, u32)], stride: u32, flags: u32) -> (Vec<u8>, Vec<u8>) {
         let mut h = vec![0u8; ARRAY_HEADER];
@@ -154,5 +246,47 @@ mod tests {
         assert_ne!(fold(&keys), fold(&[keys[1], keys[0]]));
         assert_ne!(fold(&[]), 0);
         assert_eq!(missing(&keys, &[keys[0]]), 1);
+    }
+
+    #[test]
+    fn a_list_with_pieces_missing_is_put_on_a_few_times_not_for_ever() {
+        // As the dresser goes: before each dressing the rounds are looked at, after it the ped is read.
+        let mut rounds = Rounds::default();
+        let mut dress = |fold: u64| {
+            let mut times = 0;
+            loop {
+                if !rounds.of(fold) {
+                    rounds = Rounds::new(fold);
+                }
+                times += 1;
+                assert!(times < 50, "without end");
+                if !rounds.again(3) {
+                    return times;
+                }
+            }
+        };
+        assert_eq!(dress(7), 3);
+        assert_eq!(dress(8), 3, "another list: its own passes");
+    }
+
+    #[test]
+    fn the_tries_are_of_one_list() {
+        let mut rounds = Rounds::new(7);
+        rounds.failed();
+        rounds.failed();
+        assert_eq!((rounds.of(7), rounds.of(8), rounds.tries), (true, false, 2));
+        for _ in 0..300 {
+            rounds.failed();
+        }
+        assert_eq!(rounds.tries, u8::MAX);
+    }
+
+    #[test]
+    fn a_piece_the_game_would_not_take_is_told_from_one_already_on() {
+        let asked = [(1, true), (2, false), (3, false)];
+        assert_eq!(refused(&asked, &[2, 9]), vec![3]);
+        assert_eq!(refused(&asked[..1], &[]), Vec::<u64>::new());
+        assert_eq!(some(&[0xAB]), "00000000000000AB");
+        assert!(some(&[1; 29]).ends_with(" and 21 more"));
     }
 }

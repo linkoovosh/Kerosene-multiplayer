@@ -16,7 +16,7 @@
 
 use super::*;
 
-/// The passenger's model (a passer-by the mod already makes, `host_act`).
+/// The passenger's model (a passer-by the mod already makes, `crate::npcs`).
 const PASSENGER: &str = "a_f_m_aa_corporate_formal_mixed_high_00";
 /// The passenger is made when the driver is this near the pick-up.
 const NEAR: f32 = 150.0;

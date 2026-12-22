@@ -54,6 +54,16 @@ const BLIP_ADD_FOR_RADIUS: u64 = 0x15C3_45EF_BC2E_D6F4;
 const DOES_BLIP_EXIST: u64 = 0xBF7F_4C4E_327D_05E8;
 const TASK_START_SCENARIO_IN_PLACE_HASH: u64 = 0xEDD6_EAB0_ADB4_ABC9;
 
+// The test camera (`cam`), as the places' audit has it (`audit_act`).
+const CREATE_CAMERA: u64 = 0x15B9_93B9_A832_0786;
+const SET_CAM_ACTIVE: u64 = 0x9EC7_FF37_78D6_A435;
+const RENDER_SCRIPT_CAMS: u64 = 0x1B6B_D1B0_CCD7_EE98;
+const SET_CAM_COORD: u64 = 0x611B_6219_0611_82BE;
+const POINT_CAM_AT_COORD: u64 = 0xE3C5_BF3D_6B74_C6CB;
+const SET_CAM_FOV: u64 = 0x7726_2BD6_D899_91A6;
+const DESTROY_CAM: u64 = 0x2802_AEBA_B198_1F49;
+const KEROSENE_CAMERA: u64 = 0x0192_86A9;
+
 /// The folder `debug.txt` is looked for in (`Multi\`), set at start.
 pub(super) static DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -66,6 +76,14 @@ pub(super) struct StoryDebug {
     said_off: bool,
     /// The ped the RP checks act on (`nearest`).
     target: Entity,
+    /// The test camera: its handle, and where it is and looks from the player (forward, right, up).
+    cam: Option<(u64, [f32; 6])>,
+}
+
+/// A place `[forward, right, up]` metres from a player at `p` heading `h` (radians).
+fn beside(p: [f32; 3], h: f32, [f, r, u]: [f32; 3]) -> [f32; 3] {
+    let (sin, cos) = h.sin_cos();
+    [p[0] - sin * f + cos * r, p[1] + cos * f + sin * r, p[2] + u]
 }
 
 /// Whether `debug.txt`'s orders may be obeyed: not on a server that keeps accounts.
@@ -73,12 +91,31 @@ pub(crate) fn orders_allowed(accounts: Option<crate::account::Accounts>) -> bool
     accounts.is_none_or(|a| a == crate::account::Accounts::Off)
 }
 
-/// Which order may run: every one where orders are allowed; only `hold` under the test switch.
+/// Which order may run: every one where orders are allowed; only the test runs' own under the test switch.
 fn order_allowed_here(order: &str, hold_only: bool) -> bool {
-    !hold_only || order == "hold"
+    !hold_only || matches!(order, "hold" | "cam" | "lie" | "talk" | "buckets")
 }
 
 impl StoryDebug {
+    /// The test camera put where it is asked for, by where the player stands now.
+    unsafe fn aim(&self, hook: &Hook, ped: Entity) {
+        let Some((cam, w)) = self.cam else { return };
+        if !ped.valid() {
+            return;
+        }
+        let (p, h) = unsafe { (coords(hook, ped), heading(hook, ped)) };
+        let at = |v: [f32; 3]| {
+            let [x, y, z] = beside(p, h, v).map(|v| u64::from(v.to_bits()));
+            [x | y << 32, z]
+        };
+        let ([xy, z], [lxy, lz]) = (at([w[0], w[1], w[2]]), at([w[3], w[4], w[5]]));
+        unsafe {
+            call(hook, SET_CAM_COORD, &[cam, xy, z, 0]);
+            call(hook, POINT_CAM_AT_COORD, &[cam, lxy, lz]);
+            call(hook, SET_CAM_FOV, &[cam, u64::from(40.0f32.to_bits())]);
+        }
+    }
+
     unsafe fn thread_ids(hook: &Hook) -> Vec<u64> {
         let mut ids = Vec::new();
         unsafe { call(hook, SCRIPT_THREAD_ITERATOR_RESET, &[]) };
@@ -115,6 +152,7 @@ impl StoryDebug {
             return;
         }
         self.next = Some(now + Duration::from_millis(500));
+        unsafe { self.aim(hook, ped) };
         // The threads as they come and go.
         if debug_on && self.next_threads.is_none_or(|at| now >= at) {
             self.next_threads = Some(now + EVERY);
@@ -158,7 +196,7 @@ impl StoryDebug {
             let mut words = line.split_whitespace();
             let order = words.next().unwrap_or_default();
             if !order_allowed_here(order, hold_only) {
-                log_line(hook, &format!("story_debug: {order}: off on a server with accounts (test orders: hold only)"));
+                log_line(hook, &format!("story_debug: {order}: off on a server with accounts (test orders: hold, cam, lie, talk)"));
                 continue;
             }
             let args: Vec<&str> = words.collect();
@@ -250,6 +288,53 @@ impl StoryDebug {
                     }
                     _ => "hold <x> <y> <z> [heading]".into(),
                 },
+                // A camera held by the player, for a test run's pictures: `cam <forward> <right> <up>`
+                // and the same three of what it looks at; `cam off`.
+                "cam" => {
+                    let w: Vec<f32> = args.iter().filter_map(|a| a.parse().ok()).filter(|v: &f32| v.is_finite()).collect();
+                    match <[f32; 6]>::try_from(w) {
+                        Ok(w) => {
+                            let new = self.cam.is_none();
+                            let cam = self.cam.map_or_else(|| unsafe { cell(hook, CREATE_CAMERA, &[KEROSENE_CAMERA, 0]) } & 0xFFFF_FFFF, |c| c.0);
+                            if (cam as u32 as i32) < 0 {
+                                "cam: the game made none".into()
+                            } else {
+                                self.cam = Some((cam, w));
+                                unsafe {
+                                    call(hook, SET_CAM_ACTIVE, &[cam, 1]);
+                                    self.aim(hook, ped);
+                                    if new {
+                                        call(hook, RENDER_SCRIPT_CAMS, &[1, 0, 0, 1, 0, 0]);
+                                    }
+                                }
+                                format!("cam {w:?}")
+                            }
+                        }
+                        Err(_) => {
+                            if let Some((cam, _)) = self.cam.take() {
+                                unsafe {
+                                    call(hook, SET_CAM_ACTIVE, &[cam, 0]);
+                                    call(hook, DESTROY_CAM, &[cam, 0]);
+                                    call(hook, RENDER_SCRIPT_CAMS, &[0, 0, 0, 1, 0, 0]);
+                                }
+                            }
+                            "cam off".into()
+                        }
+                    }
+                }
+                "lie" => match num(0) {
+                    Some(n) => format!("the next body is laid down so: {}", rp_act::lie_first(n as usize)),
+                    None => "lie <0-4>".into(),
+                },
+                // Everybody near is heard for ten seconds: the microphones by their names, without a voice.
+                "talk" => {
+                    let till = Instant::now() + Duration::from_secs(10);
+                    let uids: Vec<String> = shared.peers().into_iter().map(|p| p.0).collect();
+                    for uid in &uids {
+                        crate::talking::heard(uid, till);
+                    }
+                    format!("talk: {}", uids.len())
+                }
                 "script" => match args.first() {
                     Some(name) => {
                         let hash = u64::from(crate::model::joaat(name));
@@ -261,6 +346,15 @@ impl StoryDebug {
                 "money" => match unsafe { wallet.balances() } {
                     Some(b) => format!("money: cash {} bank {} stash {} total {}", b.cash, b.bank, b.stash, b.total),
                     None => format!("money: no wallet ({})", wallet.why()),
+                },
+                // LinkoArts, 22.12: every stack of the five money buckets; one written (hex bucket).
+                "buckets" => format!("buckets: {:?}; seen {:?} {:?}", unsafe { wallet.all() }.map(|b| b.text().replace('\n', " ")), unsafe { wallet.balances() }, unsafe { wallet.bank_seen() }),
+                "setstack" => match (args.first().and_then(|w| u32::from_str_radix(w, 16).ok()), num(1), num(2)) {
+                    (Some(b), Some(k), Some(n)) => {
+                        let done = unsafe { wallet.set_stack(b, k as usize, n as i64) };
+                        format!("setstack {b:08X}[{k}] = {n}: {done:?}; HUD {}", unsafe { wallet.post_hud() })
+                    }
+                    _ => "setstack <bucket hex> <stack> <n>".into(),
                 },
                 "setmoney" => match num(0) {
                     Some(n) => {
@@ -391,7 +485,10 @@ mod tests {
     fn the_orders_are_never_obeyed_on_a_server_with_accounts() {
         assert!(orders_allowed(None), "single player, or a server that greets nobody");
         // On a server with accounts under LINKOARTS_TEST_ORDERS=1: the held teleport only.
-        assert!(order_allowed_here("hold", true));
+        assert!(order_allowed_here("hold", true) && order_allowed_here("cam", true) && order_allowed_here("lie", true));
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+        assert!(near(beside([1.0, 2.0, 3.0], 0.0, [2.0, 0.5, 1.0]), [1.5, 4.0, 4.0]), "north: forward is y, right is x");
+        assert!(near(beside([0.0; 3], std::f32::consts::FRAC_PI_2, [2.0, 0.5, 0.0]), [-2.0, 0.5, 0.0]), "west");
         assert!(!order_allowed_here("tp", true) && !order_allowed_here("threads", true));
         assert!(order_allowed_here("tp", false));
         assert!(orders_allowed(Some(Accounts::Off)), "a host's own server");

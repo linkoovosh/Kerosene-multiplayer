@@ -3,7 +3,8 @@
 //! says goes to `status.ini` for the build's windows; the build's orders are checked here.
 //!
 //! `[rp]` keys: `slots`, `slot_need` (1: two characters and none chosen yet; the first is taken
-//! by itself after [`PICK_WAIT`]), `char_slot`, `char_role`, `backstory`, `spawn_need` (1: the
+//! by itself after [`PICK_WAIT`], counted from the way into the world: before it nothing here opens,
+//! `crate::entry`), `char_slot`, `char_role`, `backstory`, `spawn_need` (1: the
 //! character has no backstory yet), `char_step` (`sex|base|tattoo|clothes|save`), `char_sex`,
 //! `char_base`, `char_body` (`fat=0,muscle=0,height=0,hips=0`, `crate::editor_body`), `char_try`
 //! (the base tried on and its body, not confirmed yet: `id|fat=1,…`), `char_tattoo` (`id,id`),
@@ -62,23 +63,24 @@ pub const WARDROBE: [(&str, &str, &str); 12] = [
 /// The starting tattoos: id, title, zone, sex, the wardrobe piece (the game's own tattoos of the
 /// heroes' wardrobe, `Kerosene` `wardrobe_catalog.inc`, sold in the parlours: Jason's for a man,
 /// Lucia's for a woman; the player wearing a base is still one of them to the game). Put on through
-/// Kerosene's `wear_item` (addon API 1.4).
+/// Kerosene's `wear_item` (addon API 1.4). The zone is shown under the title, since the clothes
+/// hide most of them: from the category the game itself puts the piece in (`tattooleguprltfrt`…).
 pub const TATTOOS: [(&str, &str, &str, &str, u32); 16] = [
     ("m_anchor", "Якорь", "", "m", 0x07D2_9494),
-    ("m_ship", "Корабль и якорь", "", "m", 0xDC6C_D1FC),
+    ("m_ship", "Корабль и якорь", "Левое бедро, спереди", "m", 0xDC6C_D1FC),
     ("m_heart", "Крылатое сердце", "", "m", 0x245B_35BB),
     ("m_star", "Морская звезда", "", "m", 0x5632_912E),
-    ("m_sun", "Мандала-солнце", "", "m", 0x5182_5B06),
+    ("m_sun", "Мандала-солнце", "Правая нога", "m", 0x5182_5B06),
     ("m_gator", "Аллигатор", "", "m", 0x964E_87C0),
     ("m_leonida", "Гатор Леониды", "", "m", 0x4567_FE18),
-    ("m_skull", "Крылатый череп", "", "m", 0xDEBC_90AF),
-    ("f_palm", "Пальма", "", "f", 0x7EF9_C3A4),
-    ("f_wings", "Крылья ангела", "", "f", 0x4096_EF86),
+    ("m_skull", "Крылатый череп", "Шея, сзади", "m", 0xDEBC_90AF),
+    ("f_palm", "Пальма", "Левая щиколотка", "f", 0x7EF9_C3A4),
+    ("f_wings", "Крылья ангела", "Верх спины", "f", 0x4096_EF86),
     ("f_stars", "Звёзды", "", "f", 0x980B_AAFB),
     ("f_sun", "Солнечный узор", "", "f", 0x6271_2D77),
     ("f_script", "Надпись", "", "f", 0xFD63_9D5A),
-    ("f_rose", "Колючая роза", "", "f", 0x5731_21BC),
-    ("f_dragon", "Амфиптер", "", "f", 0x5758_1772),
+    ("f_rose", "Колючая роза", "Правое запястье, внутри", "f", 0x5731_21BC),
+    ("f_dragon", "Амфиптер", "Торс, спереди", "f", 0x5758_1772),
     ("f_statue", "Древняя статуя", "", "f", 0x63C5_F467),
 ];
 
@@ -89,8 +91,13 @@ pub const HAIR: [(&str, [u32; 10]); 2] = [
     ("f", [0xFBE0_74E4, 0x935C_3E48, 0xE8CB_50F5, 0x07F3_877B, 0xFA00_B62E, 0x5063_C02A, 0x4C3B_26B0, 0xB82F_E78D, 0xDB36_E947, 0xBD0E_E48C]),
 ];
 
-/// The hairstyle piece for «Причёска» `v` of a `sex`; `None`: the base's own.
+/// The hairstyle piece for «Причёска» `v` of a `sex`; `None`: the base's own. A man's 4th is no
+/// longer worn (a yellow helmet on most heads): a character kept with it shows the base's own hair,
+/// the kept number stays.
 pub fn hair_item(sex: &str, v: i8) -> Option<u32> {
+    if (sex, v) == ("m", 4) {
+        return None;
+    }
     let list = HAIR.iter().find(|(x, _)| *x == sex)?.1;
     let at = match v {
         1..=5 => v - 1,
@@ -98,6 +105,16 @@ pub fn hair_item(sex: &str, v: i8) -> Option<u32> {
         _ => return None,
     };
     list.get(at as usize).copied()
+}
+
+/// «Причёска» as the editor's row steps onto it: a man's 4th (a bleached slick-back, a yellow helmet
+/// on most heads, 22.12) is passed over, the way the row was going. The numbers stay as they are.
+fn hair_offered(sex: &str, was: i8, to: i8) -> i8 {
+    match (sex, to) {
+        ("m", 4) if was > 4 => 3,
+        ("m", 4) => 5,
+        _ => to,
+    }
 }
 
 /// The wardrobe pieces a character's tattoo ids and «Причёска» mean, for its sex.
@@ -161,6 +178,8 @@ impl Editor {
 #[derive(Default)]
 struct State {
     on: bool,
+    /// The line to the server is lost: nobody to choose with until it greets again.
+    away: bool,
     /// id, title, place, about, icon.
     stories: Vec<[String; 5]>,
     bases: Vec<Base>,
@@ -168,6 +187,8 @@ struct State {
     list: Vec<Slot>,
     /// The character played: its slot, role, backstory.
     played: Option<(i64, String, Option<String>)>,
+    /// Two characters and none chosen; the first is taken then, once the player is in the world.
+    pick: bool,
     pick_due: Option<Instant>,
     editor: Editor,
     guide: Option<Value>,
@@ -223,6 +244,7 @@ fn text(v: &Value, k: &str) -> String {
 
 /// `welcome.rp` of an RP server (`None`: not one, all of this is forgotten).
 pub fn welcome(rp: Option<&Value>) {
+    crate::entry::reset();
     state(|s| {
         *s = State::default();
         let Some(rp) = rp else { return };
@@ -258,7 +280,7 @@ pub fn welcome(rp: Option<&Value>) {
 
 /// `characters {list, slots}`: the id to play now, if that is plain (the only one). Two and none
 /// played: the choice is the player's ([`due`] takes the first after [`PICK_WAIT`]).
-pub fn characters(payload: &Value, playing: bool, now: Instant) -> Option<i64> {
+pub fn characters(payload: &Value, playing: bool) -> Option<i64> {
     state(|s| {
         s.slots = payload.get("slots").and_then(Value::as_i64).unwrap_or(1).max(1);
         s.list = payload
@@ -276,14 +298,14 @@ pub fn characters(payload: &Value, playing: bool, now: Instant) -> Option<i64> {
         s.list.sort_by_key(|c| c.slot);
         s.listed = true;
         if playing {
-            s.pick_due = None;
+            (s.pick, s.pick_due) = (false, None);
             return None;
         }
         match s.list.as_slice() {
             [] => None,
             [one] => Some(one.id),
             _ => {
-                s.pick_due.get_or_insert(now + PICK_WAIT);
+                s.pick = true;
                 None
             }
         }
@@ -293,8 +315,12 @@ pub fn characters(payload: &Value, playing: bool, now: Instant) -> Option<i64> {
 /// Nobody chose in time: the first character's id, once.
 pub fn due(now: Instant) -> Option<i64> {
     state(|s| {
-        if s.pick_due.is_some_and(|t| now >= t) {
-            s.pick_due = None;
+        // The time to choose runs from when the window can be seen (`crate::entry`).
+        if !s.pick || !crate::entry::entered() {
+            return None;
+        }
+        if now >= *s.pick_due.get_or_insert(now + PICK_WAIT) {
+            (s.pick, s.pick_due) = (false, None);
             return s.list.first().map(|c| c.id);
         }
         None
@@ -309,7 +335,7 @@ pub fn character(c: &Value) {
             s.played_id = None;
             return;
         }
-        s.pick_due = None;
+        (s.pick, s.pick_due) = (false, None);
         let id = c.get("id").and_then(Value::as_i64);
         if id != s.played_id {
             s.played_id = id;
@@ -328,6 +354,23 @@ pub fn character(c: &Value) {
         // A character is played: the editor starts anew next time.
         s.editor = Editor::default();
     });
+}
+
+/// The start is still the player's to choose: which character, its making, where it came from. They
+/// stand still and safe meanwhile (`game::settled`, the owner's run of 22.12: the player was swimming
+/// at the berth behind the windows).
+pub fn choosing() -> bool {
+    state(|s| s.on && !s.away && s.played.as_ref().is_none_or(|(_, _, story)| story.is_none()))
+}
+
+/// The session with the server ended, however it did. Nobody is kept safe or still for a server that
+/// may never come back; its next greeting starts anew.
+pub fn lost() {
+    state(|s| s.away = true);
+}
+
+pub fn away() -> bool {
+    state(|s| s.away)
 }
 
 /// The model a base or a kept look names is to be worn (Kerosene's model changer does it, on the
@@ -368,6 +411,15 @@ fn wanted_items(s: &State) -> Vec<u32> {
 /// What is on brought to what is wanted: the pieces off first, then the new ones on.
 fn sync_items(s: &mut State) {
     let want = wanted_items(s);
+    // Back to the base's own hair: a hairstyle takes that off for good, and off itself leaves the
+    // head bald (22.12). The look goes on again whole, and the pieces after it (`model_done`).
+    let hair = |list: &[u32]| list.iter().any(|x| HAIR.iter().any(|(_, h)| h.contains(x)));
+    if hair(&s.items_on) && !hair(&want) && s.model_now != 0 {
+        s.model_ask = s.model_ask.or(Some((s.model_now, s.look_now)));
+        s.items_on.clear();
+        s.item_ask.clear();
+        return;
+    }
     for item in s.items_on.clone() {
         if !want.contains(&item) {
             s.item_ask.push_back((item, false));
@@ -431,6 +483,11 @@ pub fn take_model() -> Option<(u64, i32)> {
     })
 }
 
+/// Whether the base look, or a tattoo or the hair on it, is still to go on (`crate::dressing`).
+pub fn look_going() -> bool {
+    state(|s| s.model_ask.is_some() || s.model_answer == "going" || !s.item_ask.is_empty())
+}
+
 /// Kerosene's answer.
 pub fn model_done(ok: bool, why: &str) {
     state(|s| {
@@ -480,6 +537,8 @@ pub fn status_keys(now: Instant) -> Vec<(&'static str, String)> {
         if s.alarm.as_ref().is_some_and(|a| now >= a.1) {
             s.alarm = None;
         }
+        // Nothing opens over the loading screen.
+        let seen = crate::entry::entered();
         let e = &s.editor;
         let (slot, role, story) = match &s.played {
             Some((slot, role, story)) => (slot.to_string(), role.clone(), story.clone()),
@@ -488,11 +547,11 @@ pub fn status_keys(now: Instant) -> Vec<(&'static str, String)> {
         let locks = s.shacks.as_ref().map(|v| text(v, "locks")).unwrap_or_default();
         vec![
             ("slots", s.slots.max(1).to_string()),
-            ("slot_need", u8::from(s.pick_due.is_some()).to_string()),
+            ("slot_need", u8::from(s.pick && seen).to_string()),
             ("char_slot", slot),
             ("char_role", role),
             ("backstory", story.clone().unwrap_or_default()),
-            ("spawn_need", u8::from(story.is_none()).to_string()),
+            ("spawn_need", u8::from(story.is_none() && seen).to_string()),
             // Empty: no editor to show (a character is there and nobody began a new one).
             ("char_step", if shown(s) { e.step().to_string() } else { String::new() }),
             ("char_sex", e.sex.clone().unwrap_or_default()),
@@ -501,8 +560,8 @@ pub fn status_keys(now: Instant) -> Vec<(&'static str, String)> {
             ("char_try", e.trying.as_ref().map(|(id, b)| format!("{id}|{}", b.to_line())).unwrap_or_default()),
             ("char_model", s.model_answer.clone()),
             ("char_item", s.item_answer.clone()),
-            ("guide_seq", s.guide_seq.to_string()),
-            ("shack_seq", s.shack_seq.to_string()),
+            ("guide_seq", if seen { s.guide_seq } else { 0 }.to_string()),
+            ("shack_seq", if seen { s.shack_seq } else { 0 }.to_string()),
             ("char_tattoo", e.tattoo.clone().unwrap_or_default().join(",")),
             (
                 "char_clothes",
@@ -574,7 +633,7 @@ pub fn status_sections() -> String {
                 t.push_str(&format!("{id}={title}|{zone}\n"));
             }
         }
-        if let Some(g) = &s.guide {
+        if let Some(g) = s.guide.as_ref().filter(|_| crate::entry::entered()) {
             t.push_str(&format!("[rp_guide]\ntitle={}\nhello={}\nmark={}\n", text(g, "title"), text(g, "hello"), text(g, "mark")));
             t.push_str("[rp_guide_step]\n");
             for st in g.get("steps").and_then(Value::as_array).into_iter().flatten() {
@@ -661,12 +720,14 @@ fn step(s: &mut State, step: &str, value: &str) -> Result<Order, String> {
             let id = parts.next().unwrap_or_default().to_string();
             let rest: Vec<&str> = parts.collect();
             let trying = rest.iter().any(|p| p.replace(' ', "") == "try=1");
-            let Some(body) = crate::editor_body::Body::parse(rest.iter().copied().filter(|p| !p.starts_with("try"))) else {
+            let Some(mut body) = crate::editor_body::Body::parse(rest.iter().copied().filter(|p| !p.starts_with("try"))) else {
                 return refuse(s, "bad_body", "Внешность: шаги от -5 до +5.");
             };
             if !s.bases.iter().any(|b| b.id == id && b.sex == sex) {
                 return refuse(s, "bad_base", "Такой основы для этого пола нет.");
             }
+            let was = s.editor.trying.as_ref().map_or(s.editor.body.hair, |t| t.1.hair);
+            body.hair = hair_offered(&sex, was, body.hair);
             // Seen at once: the base is tried on.
             if let Some(key) = s.bases.iter().find(|b| b.id == id).and_then(|b| u64::from_str_radix(&b.model, 16).ok()) {
                 wear(s, key, 0);
@@ -805,7 +866,7 @@ pub fn editing() -> bool {
 }
 
 fn shown(s: &State) -> bool {
-    s.editor.sex.is_some() || (s.listed && s.list.is_empty() && s.played.is_none())
+    crate::entry::entered() && (s.editor.sex.is_some() || (s.listed && s.list.is_empty() && s.played.is_none()))
 }
 
 /// The fiber: the body to put on the base worn now (tried or confirmed), while the editor is
@@ -851,7 +912,7 @@ pub fn order(cmd: &str, get: &dyn Fn(&str) -> String, playing: bool) -> Option<R
             }
             let slot = get("slot").parse::<i64>().unwrap_or(0);
             let Some(c) = s.list.iter().find(|c| c.slot == slot) else { return Err("bad_slot".into()) };
-            s.pick_due = None;
+            (s.pick, s.pick_due) = (false, None);
             Ok(Order::Send("character_select", json!({ "id": c.id })))
         }
         "rp_char_step" => step(s, &get("step"), &get("value")),
@@ -972,7 +1033,7 @@ mod tests {
         r["editor"]["bases"][1]["looks"] = json!(1);
         welcome(Some(&r));
         let run = |cmd: &str, f: &[(&str, &str)]| order(cmd, &get(f), false).unwrap();
-        characters(&json!({ "list": [], "slots": 2 }), false, now);
+        characters(&json!({ "list": [], "slots": 2 }), false);
         // One look only: nothing to choose, not offered.
         assert!(!status_sections().contains("bare="));
         // A preset with one look is still offered (Artem).
@@ -1030,7 +1091,7 @@ mod tests {
         let now = Instant::now();
         welcome(Some(&rp()));
         let run = |cmd: &str, f: &[(&str, &str)]| order(cmd, &get(f), false).unwrap();
-        characters(&json!({ "list": [], "slots": 2 }), false, now);
+        characters(&json!({ "list": [], "slots": 2 }), false);
         assert_eq!(run("rp_char_step", &[("step", "sex"), ("value", "f")]), Ok(Order::Local));
         // A hairstyle tried with the base: on once the model is.
         assert_eq!(run("rp_char_step", &[("step", "base"), ("value", "mandy|hair=2|try=1")]), Ok(Order::Local));
@@ -1056,6 +1117,16 @@ mod tests {
         assert_eq!(take_item(), None);
         model_done(true, "");
         assert_eq!((take_item(), take_item()), (Some((0x5731_21BC, true)), Some((hair, true))));
+        // Back to the base's own hair, the tattoo kept: the look again, never just the hairstyle off
+        // (22.12: bald in the game), then the tattoo.
+        want_look(Some(&json!({ "m": "AA", "start": { "base": "mandy", "tattoo": ["f_rose"], "body": { "hair": 0 } } })));
+        assert_eq!(take_item(), None);
+        assert_eq!(take_model(), Some((0xAA, 0)));
+        model_done(true, "");
+        assert_eq!((take_item(), take_item()), (Some((0x5731_21BC, true)), None));
+        // A man's fourth is passed over both ways; a kept character's stays what it was.
+        assert_eq!((hair_offered("m", 3, 4), hair_offered("m", 5, 4), hair_offered("f", 3, 4)), (5, 3, 4));
+        assert_eq!((hair_item("m", 4), hair_item("f", 4)), (None, Some(HAIR[1].1[3])), "kept with the helmet: the base's own hair");
         // «Причёска» 0: the base's own; -1 the sixth.
         assert_eq!((hair_item("m", 0), hair_item("m", -1)), (None, Some(HAIR[0].1[5])));
         reset();
@@ -1067,7 +1138,7 @@ mod tests {
         let now = Instant::now();
         welcome(Some(&rp()));
         let run = |cmd: &str, f: &[(&str, &str)]| order(cmd, &get(f), false).unwrap();
-        characters(&json!({ "list": [], "slots": 2 }), false, now);
+        characters(&json!({ "list": [], "slots": 2 }), false);
         assert!(editing());
         assert_eq!(run("rp_char_step", &[("step", "sex"), ("value", "f")]), Ok(Order::Local));
         // Tried on: the step stays «base», the try is said, the model is asked for.
@@ -1108,7 +1179,7 @@ mod tests {
         let run = |cmd: &str, f: &[(&str, &str)]| order(cmd, &get(f), false).unwrap();
         // Before the server said who there is: no editor. Nobody there: the editor.
         assert_eq!(key("char_step", now), "");
-        characters(&json!({ "list": [], "slots": 2 }), false, now);
+        characters(&json!({ "list": [], "slots": 2 }), false);
         assert_eq!(key("char_step", now), "sex");
         // Ahead of the order: refused, and said.
         assert_eq!(run("rp_char_step", &[("step", "clothes"), ("value", "top:top_tee")]), Err("step_order".into()));
@@ -1152,19 +1223,20 @@ mod tests {
         let now = Instant::now();
         welcome(Some(&rp()));
         let one = json!({ "list": [{ "id": 7, "slot": 1, "name": "Анна Ли", "role": "crime" }], "slots": 2 });
-        assert_eq!(characters(&one, false, now), Some(7));
+        assert_eq!(characters(&one, false), Some(7));
         assert!(status_sections().contains("[rp_slots]\n1=Анна Ли|crime|used\n2=|state|free\n"));
         let two = json!({ "list": [
             { "id": 9, "slot": 2, "name": "Олег Ким", "role": "state" }, { "id": 7, "slot": 1, "name": "Анна Ли", "role": "crime" },
         ], "slots": 2 });
-        assert_eq!(characters(&two, false, now), None);
+        assert_eq!(characters(&two, false), None);
         assert_eq!(key("slot_need", now), "1");
         assert_eq!(due(now + Duration::from_secs(10)), None);
         assert_eq!(order("rp_slot_pick", &get(&[("slot", "3")]), false), Some(Err("bad_slot".into())));
         assert_eq!(order("rp_slot_pick", &get(&[("slot", "2")]), false), Some(Ok(Order::Send("character_select", json!({ "id": 9 })))));
         assert_eq!(key("slot_need", now), "0");
         // Nobody chose: the first, once.
-        assert_eq!(characters(&two, false, now), None);
+        assert_eq!(characters(&two, false), None);
+        assert_eq!(due(now), None);
         assert_eq!(due(now + PICK_WAIT), Some(7));
         assert_eq!(due(now + PICK_WAIT), None);
         // No swap while one is played.
@@ -1183,6 +1255,72 @@ mod tests {
         // An older server says nothing of it: no menu.
         character(&json!({ "first_name": "Анна" }));
         assert_eq!(key("spawn_need", now), "0");
+        reset();
+    }
+
+    /// 22.12: «почему начинает показывать когда даже в игру не загрузился?»
+    #[test]
+    fn nothing_of_the_start_opens_before_the_world_and_the_choice_is_timed_from_there() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let min = |n: u64| now + Duration::from_secs(n * 60);
+        let two = json!({ "list": [{ "id": 7, "slot": 1, "name": "Анна Ли" }, { "id": 9, "slot": 2, "name": "Олег Ким" }], "slots": 2 });
+        // The server first, the world ten minutes later.
+        crate::entry::set(false);
+        welcome(Some(&rp()));
+        assert_eq!(characters(&two, false), None);
+        for m in 0..10 {
+            assert_eq!((key("slot_need", min(m)), due(min(m))), ("0".into(), None), "minute {m}");
+        }
+        crate::entry::set(true);
+        assert_eq!(key("slot_need", min(10)), "1");
+        assert_eq!(due(min(10)), None, "not at once: the time to choose begins here");
+        assert_eq!(due(min(10) + PICK_WAIT - Duration::from_secs(1)), None);
+        assert_eq!(due(min(10) + PICK_WAIT), Some(7));
+        // «Откуда ты прибыл», the guide.
+        crate::entry::set(false);
+        character(&json!({ "id": 7, "slot": 1, "backstory": null, "spawn_need": true }));
+        message("guide", &json!({ "title": "Гид" }), now);
+        assert_eq!((key("spawn_need", now), key("guide_seq", now)), ("0".into(), "0".into()));
+        assert!(!status_sections().contains("[rp_guide]"));
+        crate::entry::set(true);
+        assert_eq!((key("spawn_need", now), key("guide_seq", now)), ("1".into(), "1".into()));
+        assert!(status_sections().contains("[rp_guide]\ntitle=Гид"));
+        // The world first (a server gone and back): at once.
+        welcome(Some(&rp()));
+        assert_eq!((characters(&two, false), key("slot_need", now)), (None, "1".into()));
+        // Nobody made yet: the editor waits too.
+        for on in [false, true] {
+            crate::entry::set(on);
+            welcome(Some(&rp()));
+            assert_eq!(characters(&json!({ "list": [], "slots": 1 }), false), None);
+            assert_eq!((editing(), key("char_step", now).is_empty()), (on, !on));
+        }
+        reset();
+    }
+
+    #[test]
+    fn the_player_is_kept_safe_until_the_last_choice_is_made() {
+        let _one = crate::rp::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        assert!(!choosing(), "no RP server");
+        welcome(Some(&rp()));
+        assert!(choosing(), "no character yet");
+        characters(&json!({ "list": [{ "id": 7, "slot": 1 }, { "id": 9, "slot": 2 }], "slots": 2 }), false);
+        assert!(choosing(), "two to choose between");
+        character(&json!({ "id": 7, "slot": 1, "backstory": null, "spawn_need": true }));
+        assert!(choosing(), "where it came from");
+        character(&json!({ "id": 7, "slot": 1, "backstory": "visa", "spawn_need": false }));
+        assert!(!choosing());
+        character(&json!({ "id": 7, "slot": 1 }));
+        assert!(!choosing(), "a server that knows no backstories asks for none");
+        // The line lost before the choice; the server back.
+        welcome(Some(&rp()));
+        assert!(choosing());
+        lost();
+        assert!(!choosing() && away());
+        welcome(Some(&rp()));
+        assert!(choosing() && !away());
         reset();
     }
 

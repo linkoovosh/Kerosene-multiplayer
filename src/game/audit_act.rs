@@ -19,7 +19,7 @@
 //! * `mode=verify` — for each point (with z and a heading): the player is put there as the
 //!   server's teleport would, let go, and after a moment what became of them is written to
 //!   `verify.tsv` (the feet, the ground, the water, the interior, the room).
-//! * `census=<n>` — before the points: interiors 0..n that the game says are valid, with where
+//! * `census=<n>` — before the points: the first n interior handles (1, 129, 257, ...) that the game says are valid, with where
 //!   they are and their names' hashes (`interiors.tsv`).
 //!
 //! A picture of each point: `log.txt` gets `shot <name>`; a script outside the game takes the
@@ -69,6 +69,34 @@ const THROUGH_CAR: u8 = 8;
 const LOW_CEILING: u8 = 16;
 /// The seed a cell was reached from, in the top bits: 1 the road node, 2 the safe spot, 3 the rim.
 const SEED_SHIFT: u8 = 5;
+/// A site of whose surfaces fewer than this many in a hundred were walked is measured again,
+/// `WIDE` times wider (not wider than `WIDE_MAX_M`).
+const LITTLE_PCT: usize = 15;
+/// Verify: the walk from the street's side is given this long, s.
+const WALK_S: u64 = 15;
+/// How far behind a player the camera's room is measured, m.
+const BEHIND_M: f32 = 3.5;
+const WIDE: f32 = 2.5;
+const WIDE_MAX_M: f32 = 110.0;
+/// A rim cell at least this high is dry land (the sea lies at zero, its bed below).
+const DRY_Z: f32 = 0.3;
+const GET_SCENARIO_POINTS_IN_AREA: u64 = 0x1421_E34A_CBA1_3C48;
+const GET_SCENARIO_POINT_TYPE: u64 = 0x5197_8550_56DB_AF4A;
+const GET_SCENARIO_POINT_COORDS: u64 = 0xDE9F_8FD6_57BA_D22C;
+const GET_SCENARIO_POINT_HEADING: u64 = 0xB455_7A3C_46C1_58E7;
+const GET_CLOSEST_OBJECT_OF_TYPE: u64 = 0xB6C9_BC96_1EBC_05DD;
+const IS_POINT_ON_ROAD: u64 = 0x03AC_94F6_EDA4_0B54;
+/// The survey's square: this many cells of 1 m each way from the point, row by row from the
+/// south-west; and a cell's bits: the game's road; a wall or an object within `TIGHT_M`; no straight
+/// way from the point; a car there.
+const SURVEY_N: i32 = 12;
+const S_ROAD: u8 = 1;
+const S_TIGHT: u8 = 2;
+const S_BLOCKED: u8 = 4;
+const S_CAR: u8 = 8;
+const TIGHT_M: f32 = 0.6;
+/// The ground is waited for this long at a point.
+const SURVEY_WAIT: Duration = Duration::from_secs(9);
 
 #[repr(C, align(16))]
 struct Cells([f32; 4]);
@@ -110,6 +138,23 @@ struct Params {
     cam: CamWay,
     redo: bool,
     stand_ms: u64,
+    /// Verify: after the picture, `use <id>` in the log and this long waited: a script outside the
+    /// game holds the place's key meanwhile (its prompt is there or not, the op is sent or not).
+    use_key: bool,
+    use_ms: u64,
+    /// Scan: the game's scenario points round each site to `audit/scenarios.tsv` (an ATM's
+    /// `prop_atm_withdrawal` among them): an experiment, off unless asked.
+    scen: bool,
+    /// Scan: the ATMs round each site to `audit/atms.tsv` (`atm_census`); `atm_only`: that and
+    /// nothing else (no grid), a quick pass over many sites.
+    atm: bool,
+    atm_only: bool,
+    /// Scan: the nearest road node of each point to `audit/roads.tsv` and nothing else (no grid).
+    road_only: bool,
+    /// Scan: round each point (with its z) where the road is, the kerb, walls, objects and cars, to
+    /// `audit/survey.jsonl`, and a picture of the player standing there (22.12, the coordinator: a
+    /// guide on the carriageway, an ATM's point at the kerb with no ATM by it). No grid of the site.
+    survey: bool,
 }
 
 impl Params {
@@ -134,6 +179,13 @@ impl Params {
             cam: CamWay::Point,
             redo: false,
             stand_ms: 1500,
+            use_key: false,
+            use_ms: 3500,
+            scen: false,
+            atm: false,
+            atm_only: false,
+            road_only: false,
+            survey: false,
         };
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
@@ -159,6 +211,13 @@ impl Params {
                 "settle_ms" => p.settle_ms = v.parse().unwrap_or(p.settle_ms).clamp(200, 20_000),
                 "stand_ms" => p.stand_ms = v.parse().unwrap_or(p.stand_ms).clamp(200, 20_000),
                 "redo" => p.redo = on,
+                "use" => p.use_key = on,
+                "scen" => p.scen = on,
+                "atm" => p.atm = on,
+                "atm_only" => p.atm_only = on,
+                "road_only" => p.road_only = on,
+                "survey" => p.survey = on,
+                "use_ms" => p.use_ms = v.parse().unwrap_or(p.use_ms).clamp(500, 20_000),
                 "cam" => {
                     p.cam = match v {
                         "off" | "0" => CamWay::Off,
@@ -182,9 +241,11 @@ struct Site {
     z: Option<f32>,
     h: Option<f32>,
     radius: Option<f32>,
+    /// Verify: where the player is put first, on the street's side, to walk to the point from.
+    from: Option<[f32; 3]>,
 }
 
-/// The points file: `id x y [z] [heading] [radius]`, `-` for none.
+/// The points file: `id x y [z] [heading] [radius] [from_x from_y from_z]`, `-` for none.
 fn sites_of(text: &str) -> Vec<Site> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -197,10 +258,19 @@ fn sites_of(text: &str) -> Vec<Site> {
         let mut num = || it.next().and_then(|s| s.replace(',', ".").parse::<f32>().ok()).filter(|n| n.is_finite());
         let (Some(x), Some(y)) = (num(), num()) else { continue };
         let (z, h, radius) = (num(), num(), num());
+        let from = match (num(), num(), num()) {
+            (Some(a), Some(b), Some(c)) => Some([a, b, c]),
+            _ => None,
+        };
         let id: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).take(80).collect();
-        out.push(Site { id, x, y, z, h, radius });
+        out.push(Site { id, x, y, z, h, radius, from });
     }
     out
+}
+
+/// The ids `verify.tsv` has a row of (its first column; the head row's `id` is no place's).
+fn verified_ids(text: &str) -> std::collections::HashSet<String> {
+    text.lines().skip(1).filter_map(|l| l.split('\t').next()).filter(|id| !id.is_empty()).map(str::to_owned).collect()
 }
 
 /// The grid round a point: cell `(i, j)` is `step * (i, j)` from its middle, `i, j` in `-n..=n`.
@@ -317,6 +387,8 @@ impl Grid {
 }
 
 enum Phase {
+    /// `good`: since when the ground is in all round; then the cells, from `k` on: (height, bits).
+    Survey { since: Instant, good: Option<Instant>, k: usize, cells: Vec<(Option<f32>, u8)> },
     Census { next: u32, rows: Vec<String> },
     Begin,
     Find { step: usize, step_since: Instant, since: Instant },
@@ -326,7 +398,9 @@ enum Phase {
     Walk { g: Box<Grid>, meta: serde_json::Value, since: Instant },
     Shot { since: Instant, asked: Option<Instant>, name: String },
     VPlace { since: Instant, probe_since: Option<Instant> },
+    VWalk { since: Instant },
     VStand { since: Instant },
+    Use { since: Instant },
     Next,
     Done,
 }
@@ -349,7 +423,12 @@ struct Run {
     cam: Cam,
     home: Option<[f32; 3]>,
     started: Instant,
+    /// Verify: the walk from the street's side, (metres left to the point, ms it took).
+    walked: Option<(f32, u64)>,
     site_since: Instant,
+    /// The site's grid is this many times wider than asked: a second go at a site little of which
+    /// was walked (a pier whose way ashore lies beyond the grid).
+    wide: f32,
     next_stop_look: Instant,
     done: usize,
 }
@@ -388,6 +467,110 @@ unsafe fn face(hook: &Hook, e: Entity, h: f32) {
 }
 
 /// Where a line first hits something of `flags`, and what entity that is (none: the map).
+/// The game's scenario points within `r` of `at`: (type, where, heading). The natives are those of
+/// the game's own list (`natives.h`: `GET_SCENARIO_POINTS_IN_AREA`, `_GET_SCENARIO_POINT_TYPE`,
+/// `_COORDS`, `_HEADING`); the area's points come in a buffer of 8-byte cells, its size passed after it.
+unsafe fn scenario_points(hook: &Hook, at: [f32; 3], r: f32) -> Vec<(u32, [f32; 3], f32)> {
+    const MOST: usize = 96;
+    let mut buf = [0u64; MOST + 2];
+    let [xy, z] = pack(at);
+    let n = unsafe { cell(hook, GET_SCENARIO_POINTS_IN_AREA, &[xy, z, u64::from(r.to_bits()), buf.as_mut_ptr() as u64, MOST as u64]) } as u32 as i32;
+    let n = n.clamp(0, MOST as i32) as usize;
+    let mut out = Vec::new();
+    for &h in &buf[..n] {
+        let point = h & 0xFFFF_FFFF;
+        if point == 0 {
+            continue;
+        }
+        let t = unsafe { cell(hook, GET_SCENARIO_POINT_TYPE, &[point, 0]) } as u32;
+        let ret = unsafe { call(hook, GET_SCENARIO_POINT_COORDS, &[point, 1]) };
+        if ret.is_null() {
+            continue;
+        }
+        let (xy, z) = unsafe { (*ret, *ret.add(1)) };
+        let p = [f32::from_bits(xy as u32), f32::from_bits((xy >> 32) as u32), f32::from_bits(z as u32)];
+        let hd = f32::from_bits(unsafe { cell(hook, GET_SCENARIO_POINT_HEADING, &[point, 1]) } as u32);
+        out.push((t, p, hd));
+    }
+    out
+}
+
+/// The game's ATMs by model (the coordinator, 21.12, from the game's own list of names; the
+/// receipt box is no ATM): outside on the street, the drive-through, the convenience stores', the
+/// banks' halls (`int_`).
+const ATM_MODELS: [&str; 25] = [
+    "prop_am_atm_03a",
+    "prop_am_atm_05a",
+    "prop_am_atm_05b",
+    "prop_am_atm_bankofliberty_01a",
+    "prop_am_atm_bluecourt_01a",
+    "prop_am_atm_conv_01a",
+    "prop_am_atm_drivethru_03a",
+    "prop_am_atm_fircroft_01a",
+    "prop_am_atm_fleeca_01a",
+    "prop_am_atm_fleeca_02a",
+    "prop_am_atm_generic_01a",
+    "prop_am_atm_generic_02a",
+    "prop_am_atm_heath_01a",
+    "prop_am_atm_hobbsmilford_01a",
+    "prop_am_atm_int_06a",
+    "prop_am_atm_int_bankofliberty_01a",
+    "prop_am_atm_int_fleeca_01a",
+    "prop_am_atm_int_lombank_01a",
+    "prop_am_atm_int_mazebank_01a",
+    "prop_am_atm_int_shorefront_01a",
+    "prop_am_atm_int_snb_01a",
+    "prop_am_atm_leonida_01a",
+    "prop_am_atm_lombank_01a",
+    "prop_am_atm_mazebank_01a",
+    "prop_am_atm_shorefront_01a",
+];
+
+/// The ATMs within `r` of the site, to `audit/atms.tsv` (`site model x y z heading`, an ATM seen from
+/// two sites twice: merged outside the game): the game's nearest object of each model, from the
+/// site's middle and from four points half `r` off it (the nearest only is told, so two of one
+/// model side by side need two places to be asked from).
+unsafe fn atm_census(hook: &Hook, dir: &std::path::Path, s: &Site, ground: f32, r: f32) -> usize {
+    let mut seen: Vec<(String, [f32; 3], f32)> = Vec::new();
+    let half = r * 0.5;
+    let from = [[s.x, s.y], [s.x + half, s.y], [s.x - half, s.y], [s.x, s.y + half], [s.x, s.y - half]];
+    for name in ATM_MODELS {
+        let model = u64::from(joaat(name));
+        for f in from {
+            let [xy, z] = pack([f[0], f[1], ground]);
+            let e = unsafe { entity_of(hook, GET_CLOSEST_OBJECT_OF_TYPE, &[xy, z, u64::from(r.to_bits()), model, 0, 0, 0]) };
+            if !e.valid() {
+                continue;
+            }
+            let [a, b] = e.cells();
+            if unsafe { cell(hook, id::DOES_ENTITY_EXIST, &[a, b]) } & 0xFF == 0 {
+                continue;
+            }
+            let p = unsafe { coords(hook, e) };
+            if seen.iter().any(|(_, q, _)| flat(*q, p) < 0.5 && (q[2] - p[2]).abs() < 1.0) {
+                continue;
+            }
+            let h = f32::from_bits(unsafe { cell(hook, id::GET_ENTITY_HEADING, &[a, b]) } as u32);
+            seen.push((name.to_string(), p, h));
+        }
+    }
+    // The site is done whatever was found (a chunked pass goes on after it).
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("atm-sites.txt")) {
+        let _ = writeln!(f, "{}\t{}", s.id, seen.len());
+    }
+    let file = dir.join("atms.tsv");
+    let head = !file.exists();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
+        if head {
+            let _ = writeln!(f, "site\tmodel\tx\ty\tz\theading");
+        }
+        for (m, p, h) in &seen {
+            let _ = writeln!(f, "{}\t{m}\t{:.2}\t{:.2}\t{:.2}\t{h:.1}", s.id, p[0], p[1], p[2]);
+        }
+    }
+    seen.len()
+}
+
 unsafe fn los(hook: &Hook, from: [f32; 3], to: [f32; 3], flags: i64, ignore: Entity) -> Option<([f32; 3], Entity)> {
     let [fxy, fz] = pack(from);
     let [txy, tz] = pack(to);
@@ -468,6 +651,11 @@ unsafe fn interior_info(hook: &Hook, id: i32) -> ([f32; 3], u64, bool) {
 
 /// The nearest road node and the way the road runs there (Kerosene's call).
 unsafe fn road_node(hook: &Hook, at: [f32; 3]) -> Option<([f32; 3], f32)> {
+    unsafe { road_node_of(hook, at, 1) }
+}
+
+/// The nearest node of the game's road net to `at` of `node_type` (0: main roads only, 1: any).
+unsafe fn road_node_of(hook: &Hook, at: [f32; 3], node_type: u64) -> Option<([f32; 3], f32)> {
     #[repr(C, align(16))]
     struct Pos([f32; 8]);
     let mut pos = Pos([f32::NAN; 8]);
@@ -477,7 +665,7 @@ unsafe fn road_node(hook: &Hook, at: [f32; 3]) -> Option<([f32; 3], f32)> {
         cell(
             hook,
             GET_CLOSEST_VEHICLE_NODE_WITH_HEADING,
-            &[xy, z, &mut pos as *mut Pos as u64, &mut hdg as *mut Cells as u64, 1, u64::from(3.0f32.to_bits()), 0],
+            &[xy, z, &mut pos as *mut Pos as u64, &mut hdg as *mut Cells as u64, node_type, u64::from(3.0f32.to_bits()), 0],
         )
     } & 0xFF
         != 0;
@@ -654,8 +842,20 @@ impl Run {
         if !p.only.is_empty() {
             sites.retain(|s| p.only.contains(&s.id));
         }
+        // The ATMs' and the roads' passes in chunks too: the points their files have are done.
+        if p.mode == Mode::Scan && !p.redo && (p.atm_only || p.road_only || p.survey) {
+            let file = if p.survey { "survey-done.txt" } else if p.atm_only { "atm-sites.txt" } else { "roads.tsv" };
+            let done = verified_ids(&format!("id\n{}", std::fs::read_to_string(dir.join(file)).unwrap_or_default()));
+            sites.retain(|s| !done.contains(&s.id) && (!p.survey || s.z.is_some()));
+        }
         if p.mode == Mode::Verify {
             sites.retain(|s| s.z.is_some());
+            // A run in chunks (a fresh game every 40 points): the points `verify.tsv` has are done.
+            if !p.redo {
+                let done = std::fs::read_to_string(dir.join("verify.tsv")).unwrap_or_default();
+                let done = verified_ids(&done);
+                sites.retain(|s| !done.contains(&s.id));
+            }
         }
         let _ = std::fs::create_dir_all(dir.join("out"));
         let _ = std::fs::create_dir_all(dir.join("shots"));
@@ -670,7 +870,9 @@ impl Run {
             cam: Cam::default(),
             home: None,
             started: now,
+            walked: None,
             site_since: now,
+            wide: 1.0,
             next_stop_look: now,
             done: 0,
         };
@@ -713,9 +915,18 @@ impl Run {
                 if now >= until { Phase::Walk { g, meta, since: now } } else { Phase::Warm { g, meta, until, hold } }
             }
             Phase::Walk { g, meta, since } => unsafe { self.walk(hook, me, now, g, meta, since) },
+            Phase::Survey { since, good, k, cells } => unsafe { self.survey(hook, me, now, since, good, k, cells) },
             Phase::Shot { since, asked, name } => self.shot(hook, now, since, asked, name),
             Phase::VPlace { since, probe_since } => unsafe { self.vplace(hook, me, now, since, probe_since) },
+            Phase::VWalk { since } => unsafe { self.vwalk(hook, me, now, since) },
             Phase::VStand { since } => unsafe { self.vstand(hook, me, now, since) },
+            Phase::Use { since } => {
+                if now.duration_since(since) >= Duration::from_millis(self.p.use_ms) {
+                    Phase::Next
+                } else {
+                    Phase::Use { since }
+                }
+            }
             Phase::Done => {
                 unsafe {
                     self.cam.drop_cam(hook);
@@ -735,10 +946,111 @@ impl Run {
         false
     }
 
+    /// The survey of one point: the player held there till the ground is in, the cells round it, the
+    /// road, the ATMs of an `atm…` point; then the camera behind the player and the picture.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn survey(&mut self, hook: &Hook, me: Entity, now: Instant, since: Instant, mut good: Option<Instant>, mut k: usize, mut cells: Vec<(Option<f32>, u8)>) -> Phase {
+        let s = self.site().clone();
+        let z = s.z.unwrap_or(0.0);
+        let from = z + 1.5;
+        let under = |x: f32, y: f32| unsafe { ground_from(hook, [x, y, 0.0], from) }.filter(|g| *g > z - 8.0);
+        let ground = under(s.x, s.y);
+        if k == 0 {
+            let feet = ground.filter(|g| (g - z).abs() < 2.5).unwrap_or(z);
+            unsafe {
+                place(hook, me, [s.x, s.y, feet + 1.0]);
+                face(hook, me, s.h.unwrap_or(0.0).to_radians());
+                request_collision(hook, [s.x, s.y, z]);
+            }
+            let rim = (0..8)
+                .filter(|a| {
+                    let a = *a as f32 * std::f32::consts::FRAC_PI_4;
+                    under(s.x + a.cos() * 9.0, s.y + a.sin() * 9.0).is_some()
+                })
+                .count();
+            let waited = now.duration_since(since);
+            if ground.is_some() && (rim >= 6 || waited > SURVEY_WAIT / 2) && unsafe { collision_loaded(hook, me) } {
+                good.get_or_insert(now);
+            }
+            if waited < SURVEY_WAIT && good.is_none_or(|g| now.duration_since(g) < Duration::from_millis(self.p.settle_ms)) {
+                return Phase::Survey { since, good, k, cells };
+            }
+        }
+        let feet = ground.unwrap_or(z);
+        let side = (2 * SURVEY_N + 1) as usize;
+        let until = Instant::now() + Duration::from_millis(self.p.budget_ms);
+        // What a line meets that stays: the map or an object; a car apart.
+        let meets = |a: [f32; 3], b: [f32; 3], bits: &mut u8, bit: u8| {
+            if let Some((_, e)) = unsafe { los(hook, a, b, -1, me) } {
+                match unsafe { kind_of(hook, e) } {
+                    1 => {}
+                    2 => *bits |= S_CAR,
+                    _ => *bits |= bit,
+                }
+            }
+        };
+        while k < side * side {
+            let (x, y) = (s.x + (k % side) as f32 - SURVEY_N as f32, s.y + (k / side) as f32 - SURVEY_N as f32);
+            let g = under(x, y);
+            let mut bits = 0u8;
+            if let Some(g) = g {
+                let [xy, zc] = pack([x, y, g]);
+                if unsafe { cell(hook, IS_POINT_ON_ROAD, &[xy, zc, 0, 0]) } & 0xFF != 0 {
+                    bits |= S_ROAD;
+                }
+                for up in [0.45, 1.4] {
+                    let c = [x, y, g + up];
+                    for (dx, dy) in [(TIGHT_M, 0.0), (-TIGHT_M, 0.0), (0.0, TIGHT_M), (0.0, -TIGHT_M)] {
+                        meets(c, [x + dx, y + dy, g + up], &mut bits, S_TIGHT);
+                    }
+                }
+                meets([s.x, s.y, feet + 1.2], [x, y, g + 1.2], &mut bits, S_BLOCKED);
+            }
+            cells.push((g, bits));
+            k += 1;
+            if Instant::now() >= until {
+                return Phase::Survey { since, good, k, cells };
+            }
+        }
+        let node = unsafe { road_node(hook, [s.x, s.y, feet]) };
+        let safe = unsafe { safe_spot(hook, [s.x, s.y, feet]) };
+        let water = unsafe { perks_act::water_at(hook, s.x, s.y, feet) };
+        let row = serde_json::json!({
+            "id": s.id, "x": s.x, "y": s.y, "z": z, "h": s.h, "ground": ground.map(r2), "in_time": good.is_some(),
+            "ms": now.duration_since(since).as_millis() as u64, "n": SURVEY_N,
+            "node": node.map(|(p, h)| serde_json::json!({ "pos": p3(p), "heading": r2(h) })), "safe": safe.map(p3), "water": water.map(r2),
+            "column": unsafe { ground_column(hook, s.x, s.y) }.iter().map(|z| r2(*z)).collect::<Vec<_>>(),
+            "inside": !unsafe { marked_outside(hook, [s.x, s.y, feet + 1.0]) },
+            "cells_z": cells.iter().map(|c| c.0.map(r2)).collect::<Vec<_>>(),
+            "cells": cells.iter().map(|c| c.1).collect::<Vec<_>>(),
+        });
+        if s.id.starts_with("atm") {
+            unsafe { atm_census(hook, &self.dir, &s, feet, s.radius.unwrap_or(60.0)) };
+        }
+        for (file, line) in [("survey.jsonl", row.to_string()), ("survey-done.txt", s.id.clone())] {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join(file)) {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+        self.done += 1;
+        if !self.p.shots {
+            return Phase::Next;
+        }
+        // Behind the player, over the head, before whatever is there.
+        let (h, eye) = (s.h.unwrap_or(0.0).to_radians(), [s.x, s.y, feet + 1.7]);
+        let mut back = [s.x + h.sin() * 5.5, s.y - h.cos() * 5.5, feet + 3.0];
+        if let Some((p, _)) = unsafe { los(hook, eye, back, -1, me) } {
+            back = std::array::from_fn(|i| eye[i] + (p[i] - eye[i]) * 0.85);
+        }
+        let look = [s.x - h.sin() * 3.0, s.y + h.cos() * 3.0, feet + 0.8];
+        unsafe { self.cam.aim(hook, self.p.cam, back, look, now) };
+        Phase::Shot { since: now, asked: None, name: format!("s-{}", s.id) }
+    }
+
     /// Interiors `next..` the game says are valid, a few thousand a frame.
     unsafe fn census(&mut self, hook: &Hook, mut next: u32, mut rows: Vec<String>) -> Phase {
         if next == 0 {
-            self.say(hook, &format!("census: interiors 0..{}", self.p.census));
+            self.say(hook, &format!("census: interior handles 1, 129, ... {} of them", self.p.census));
         }
         let until = Instant::now() + Duration::from_millis(self.p.budget_ms);
         while next < self.p.census {
@@ -746,9 +1058,15 @@ impl Run {
                 if next >= self.p.census {
                     break;
                 }
-                if unsafe { interior_valid(hook, next as i32) } && rows.len() < 20_000 {
-                    let (pos, name, ready) = unsafe { interior_info(hook, next as i32) };
-                    rows.push(format!("{next}\t{:.2}\t{:.2}\t{:.2}\t{name:016X}\t{}", pos[0], pos[1], pos[2], u8::from(ready)));
+                // The game's interior handles run 1, 129, 257, ... (seen in a scan: every one met was
+                // 128 k + 1); the numbers between answer "valid" with no name and no place.
+                let id = (next * 128 + 1) as i32;
+                if unsafe { interior_valid(hook, id) } && rows.len() < 20_000 {
+                    let (pos, name, ready) = unsafe { interior_info(hook, id) };
+                    let row = format!("{:.2}\t{:.2}\t{:.2}\t{name:016X}\t{}", pos[0], pos[1], pos[2], u8::from(ready));
+                    if name != 0 && rows.last().is_none_or(|l: &String| l.split_once('\t').map(|x| x.1) != Some(row.as_str())) {
+                        rows.push(format!("{id}\t{row}"));
+                    }
                 }
                 next += 1;
             }
@@ -769,12 +1087,14 @@ impl Run {
                 return Phase::Done;
             }
             let out = self.dir.join("out").join(format!("{}.json", self.site().id));
-            if self.p.mode == Mode::Scan && !self.p.redo && out.exists() {
+            // (the ATMs' and the roads' passes go by their own lists, not by the scan's files)
+            if self.p.mode == Mode::Scan && !self.p.redo && !self.p.atm_only && !self.p.road_only && !self.p.survey && out.exists() {
                 continue;
             }
             break;
         }
         self.site_since = now;
+        self.wide = 1.0;
         Phase::Begin
     }
 
@@ -789,6 +1109,7 @@ impl Run {
             call(hook, id::SET_ENTITY_INVINCIBLE, &[me.a, me.b, 1]);
         }
         match self.p.mode {
+            Mode::Scan if self.p.survey => Phase::Survey { since: now, good: None, k: 0, cells: Vec::new() },
             Mode::Scan => Phase::Find { step: 0, step_since: now, since: now },
             Mode::Verify => Phase::VPlace { since: now, probe_since: None },
         }
@@ -835,7 +1156,7 @@ impl Run {
             same_since = now;
         }
         let total = now.duration_since(since);
-        let radius = s.radius.unwrap_or(self.p.radius);
+        let radius = (s.radius.unwrap_or(self.p.radius) * self.wide).min(WIDE_MAX_M.max(s.radius.unwrap_or(self.p.radius)));
         // The rim has ground too: the collision is in out to the grid's edge.
         let rim = (0..8)
             .filter(|k| {
@@ -849,6 +1170,50 @@ impl Run {
             && (loaded && rim >= 6 || total >= Duration::from_millis(self.p.settle_ms * 3));
         if !enough {
             return Phase::Settle { ground, since, same_since };
+        }
+        // The ATMs round the site, by their models (the census of 21.12); with `atm_only` nothing else.
+        if self.p.atm || self.p.atm_only {
+            let n = unsafe { atm_census(hook, &self.dir, &s, ground, radius.max(40.0)) };
+            self.say(hook, &format!("{}: {n} ATMs", s.id));
+            if self.p.atm_only {
+                self.done += 1;
+                return Phase::Next;
+            }
+        }
+        // `road_only` (21.12, Старт РП: a courier's van stood 70 m off its drop, behind a wall): the road
+        // a vehicle reaches the point by, its nearest node asked of any road and of the main ones,
+        // from the point and from where the player stands, again each frame until one answers or
+        // the settle's time runs out thrice more; to `audit/roads.tsv`.
+        if self.p.road_only {
+            let at = [s.x, s.y, s.z.unwrap_or(ground)];
+            let feet = unsafe { coords(hook, me) };
+            let found = unsafe { road_node_of(hook, at, 1) }
+                .map(|n| (n, "any"))
+                .or_else(|| unsafe { road_node_of(hook, at, 0) }.map(|n| (n, "main")))
+                .or_else(|| unsafe { road_node_of(hook, feet, 1) }.map(|n| (n, "feet")));
+            if found.is_none() && total < Duration::from_millis(self.p.settle_ms * 6) {
+                return Phase::Settle { ground, since, same_since };
+            }
+            let file = self.dir.join("roads.tsv");
+            let head = !file.exists();
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
+                if head {
+                    let _ = writeln!(f, "id\tx\ty\tz\tnode_x\tnode_y\tnode_z\theading\tdist\tasked\tms");
+                }
+                let ms = total.as_millis();
+                match found {
+                    Some(((p, h), how)) => {
+                        let d = flat(p, at);
+                        let _ = writeln!(f, "{}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{h:.2}\t{d:.1}\t{how}\t{ms}", s.id, at[0], at[1], at[2], p[0], p[1], p[2]);
+                    }
+                    None => {
+                        let _ = writeln!(f, "{}\t{:.2}\t{:.2}\t{:.2}\t-\t-\t-\t-\t-\tnone\t{ms}", s.id, at[0], at[1], at[2]);
+                    }
+                }
+            }
+            self.say(hook, &format!("{}: road {}", s.id, found.map_or("none".to_string(), |((p, _), how)| format!("{:.1} m ({how})", flat(p, at)))));
+            self.done += 1;
+            return Phase::Next;
         }
         // The point itself: the surfaces under it, the road, the water.
         let col_all = unsafe { column(hook, me, s.x, s.y, ground + 3.0, -1) };
@@ -926,15 +1291,25 @@ impl Run {
         if let Some(p) = pos_of(&meta["safe"]) {
             wanted.push((2, p));
         }
-        let mut low: Option<(f32, i32, i32)> = None;
+        // The rim: the lowest dry cell of each quarter (on an island the lowest of all is the sea bed,
+        // and the walk from there may never climb ashore); the lowest of all only when none is dry.
+        let mut low: [Option<(f32, i32, i32)>; 4] = [None; 4];
+        let mut lowest: Option<(f32, i32, i32)> = None;
         for k in 0..cells {
             let (i, j) = g.nth(k);
             let d2 = i * i + j * j;
-            if d2 <= g.n * g.n && d2 >= (g.n - 3).max(0).pow(2) && g.top[k].is_finite() && low.is_none_or(|l| g.top[k] < l.0) {
-                low = Some((g.top[k], i, j));
+            if d2 <= g.n * g.n && d2 >= (g.n - 3).max(0).pow(2) && g.top[k].is_finite() {
+                if lowest.is_none_or(|l| g.top[k] < l.0) {
+                    lowest = Some((g.top[k], i, j));
+                }
+                let q = usize::from(i >= 0) + 2 * usize::from(j >= 0);
+                if g.top[k] >= DRY_Z && low[q].is_none_or(|l| g.top[k] < l.0) {
+                    low[q] = Some((g.top[k], i, j));
+                }
             }
         }
-        if let Some((z, i, j)) = low {
+        let dry: Vec<(f32, i32, i32)> = low.iter().flatten().copied().collect();
+        for (z, i, j) in if dry.is_empty() { lowest.into_iter().collect() } else { dry } {
             let [x, y] = g.at(i, j);
             wanted.push((3, [x, y, z]));
         }
@@ -1031,6 +1406,12 @@ impl Run {
         }
         // Done: what was met, and the files.
         let s = self.site().clone();
+        let surfaces = g.top.iter().filter(|v| v.is_finite()).count();
+        if self.wide == 1.0 && g.reached * 100 < surfaces * LITTLE_PCT {
+            self.say(hook, &format!("{}: reached {} of {surfaces} cells, again {WIDE}x wider", s.id, g.reached));
+            self.wide = WIDE;
+            return Phase::Find { step: 0, step_since: now, since: now };
+        }
         let mut met: Vec<i32> = g.inter.iter().copied().filter(|v| *v != 0).collect();
         met.sort_unstable();
         met.dedup();
@@ -1046,6 +1427,7 @@ impl Run {
         let best = g.nearest_reached();
         meta["interiors"] = serde_json::json!(interiors);
         meta["reached"] = serde_json::json!(g.reached);
+        meta["wide"] = serde_json::json!(self.wide);
         meta["probes"] = serde_json::json!(g.probes);
         meta["walk_ms"] = serde_json::json!(now.duration_since(since).as_millis() as u64);
         meta["total_ms"] = serde_json::json!(now.duration_since(self.site_since).as_millis() as u64);
@@ -1085,6 +1467,20 @@ impl Run {
                 face(hook, me, (-(s.x - x)).atan2(s.y - y));
             }
         }
+        if self.p.scen {
+            let found = unsafe { scenario_points(hook, [s.x, s.y, ground], (g.n as f32 * g.step).max(30.0)) };
+            let file = self.dir.join("scenarios.tsv");
+            let head = !file.exists();
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
+                if head {
+                    let _ = writeln!(f, "site\ttype\tx\ty\tz\theading");
+                }
+                for (t, p, h) in &found {
+                    let _ = writeln!(f, "{}\t{t:08X}\t{:.2}\t{:.2}\t{:.2}\t{h:.1}", s.id, p[0], p[1], p[2]);
+                }
+            }
+            self.say(hook, &format!("{}: {} scenario points", s.id, found.len()));
+        }
         let back = (g.n as f32 * g.step * 0.55).clamp(10.0, 40.0);
         let at = [s.x - back, s.y - back, ground + back * 1.5];
         unsafe { self.cam.aim(hook, self.p.cam, at, [s.x, s.y, ground], now) };
@@ -1107,6 +1503,25 @@ impl Run {
             Some(when) => {
                 let there = self.dir.join("shots").join(format!("{name}.jpg")).exists();
                 if there || now.duration_since(when) >= Duration::from_millis(2500) {
+                    if self.p.mode == Mode::Verify && self.p.use_key {
+                        let id = self.site().id.clone();
+                        // The place whose prompt is shown where the walk ended, and its key done as the
+                        // build's «Взаимодействие» does (`use_here`): no key pressed, so the owner's
+                        // own window keeps the keyboard (the game runs on display 2 meanwhile).
+                        // (The branch of 21.12 has the prompt's place told by `places`; not here.)
+                        let (here, done) = (None::<String>, "not_in_this_build");
+                        let file = self.dir.join("use.tsv");
+                        let head = !file.exists();
+                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
+                            if head {
+                                let _ = writeln!(f, "id\there\tsame\tdone");
+                            }
+                            let here = here.unwrap_or_default();
+                            let _ = writeln!(f, "{id}\t{here}\t{}\t{done}", here == id);
+                        }
+                        self.say(hook, &format!("use {id}"));
+                        return Phase::Use { since: now };
+                    }
                     return Phase::Next;
                 }
                 Phase::Shot { since, asked, name }
@@ -1118,10 +1533,18 @@ impl Run {
     unsafe fn vplace(&mut self, hook: &Hook, me: Entity, now: Instant, since: Instant, mut probe_since: Option<Instant>) -> Phase {
         let s = self.site().clone();
         let z = s.z.unwrap_or(0.0);
-        let at = [s.x, s.y, z + 1.0];
+        // From the street's side when the point has it (the walk to it is then measured), else on it.
+        let (at, z) = match s.from {
+            Some(f) => ([f[0], f[1], f[2] + 1.0], f[2]),
+            None => ([s.x, s.y, z + 1.0], z),
+        };
+        if now == since {
+            self.walked = None;
+        }
         unsafe {
             place(hook, me, at);
             request_collision(hook, at);
+            request_collision(hook, [s.x, s.y, s.z.unwrap_or(z) + 1.0]);
         }
         if unsafe { ground_from(hook, at, z + 1.5) }.is_some() {
             probe_since.get_or_insert(now);
@@ -1133,15 +1556,46 @@ impl Run {
         let total = now.duration_since(since);
         if (total >= Duration::from_millis(400) && loaded && probed) || total >= Duration::from_secs(6) {
             unsafe {
-                if let Some(h) = s.h {
-                    face(hook, me, h);
+                match s.from {
+                    Some(f) => face(hook, me, (-(s.x - f[0])).atan2(s.y - f[1])),
+                    None => {
+                        if let Some(h) = s.h {
+                            face(hook, me, h);
+                        }
+                    }
                 }
                 freeze(hook, me, false);
                 call(hook, id::SET_ENTITY_VELOCITY, &[me.a, me.b, 0, 0]);
             }
+            if s.from.is_some() {
+                let to = [s.x, s.y, s.z.unwrap_or(z)];
+                unsafe { task_stride(hook, me, to, 1.0, walk_cells(7)) };
+                return Phase::VWalk { since: now };
+            }
             return Phase::VStand { since: now };
         }
         Phase::VPlace { since, probe_since }
+    }
+
+    /// Verify: the walk from the street's side to the point, the game's own walk on its own feet.
+    unsafe fn vwalk(&mut self, hook: &Hook, me: Entity, now: Instant, since: Instant) -> Phase {
+        let s = self.site().clone();
+        let p = unsafe { coords(hook, me) };
+        let left = flat(p, [s.x, s.y, 0.0]);
+        let took = now.duration_since(since);
+        // Arrived, or it stopped (a wall, a fence, a step too high), or the time is out.
+        let still = took >= Duration::from_millis(1500) && unsafe { walk_status(hook, me) } == 7;
+        if left <= 0.7 || still || took >= Duration::from_secs(WALK_S) {
+            self.walked = Some((left, took.as_millis() as u64));
+            unsafe {
+                call(hook, id::CLEAR_PED_TASKS_IMMEDIATELY, &[me.a, me.b, 0, 0]);
+                if let Some(h) = s.h {
+                    face(hook, me, h);
+                }
+            }
+            return Phase::VStand { since: now };
+        }
+        Phase::VWalk { since }
     }
 
     unsafe fn vstand(&mut self, hook: &Hook, me: Entity, now: Instant, since: Instant) -> Phase {
@@ -1159,7 +1613,23 @@ impl Run {
         let room = unsafe { cell(hook, GET_ROOM_KEY_FROM_ENTITY, &me.cells()) } as u32;
         let stands = unsafe { standing(hook, me) };
         let moved = flat(p, [s.x, s.y, 0.0]);
-        let verdict = if (feet - z).abs() <= 0.6 && moved <= 1.5 && stands && !wet {
+        // Room for the camera behind the player (the F10 run of 19.12: after a hospital the camera
+        // was in a wall): the free metres back from the head along the heading, up to BEHIND_M;
+        // the least of three lines (straight back and 30 degrees to either side).
+        let h = s.h.unwrap_or_else(|| unsafe { heading(hook, me) }); // radians on this build (hold 90 read back 1.57)
+        let head = [p[0], p[1], p[2] + 0.6];
+        let behind = [-0.52f32, 0.0, 0.52]
+            .iter()
+            .map(|da| {
+                let a = h + da;
+                let to = [head[0] + a.sin() * BEHIND_M, head[1] - a.cos() * BEHIND_M, head[2] + 0.8];
+                unsafe { los(hook, head, to, -1, me) }.map_or(BEHIND_M, |(hit, _)| flat(hit, head))
+            })
+            .fold(BEHIND_M, f32::min);
+        let walk_left = self.walked.map(|w| w.0);
+        let verdict = if walk_left.is_some_and(|l| l > 1.5) {
+            "no_walk"
+        } else if (feet - z).abs() <= 0.6 && moved <= 1.5 && stands && !wet {
             "ok"
         } else if feet < z - 0.6 {
             "fell"
@@ -1172,28 +1642,29 @@ impl Run {
         let head = !file.exists();
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
             if head {
-                let _ = writeln!(f, "id\tverdict\tx\ty\tz\tfeet\tmoved\tunder\ttop\twater\tstands\tinterior\troom");
+                let _ = writeln!(f, "id\tverdict\tx\ty\tz\tfeet\tmoved\tunder\ttop\twater\tstands\tinterior\troom\tbehind\twalk_left\twalk_ms");
             }
             let n = |v: Option<f32>| v.map_or("-".to_string(), |v| format!("{v:.2}"));
             let _ = writeln!(
                 f,
-                "{}\t{verdict}\t{:.2}\t{:.2}\t{z:.2}\t{feet:.2}\t{moved:.2}\t{}\t{}\t{}\t{}\t{interior}\t{room:08X}",
+                "{}\t{verdict}\t{:.2}\t{:.2}\t{z:.2}\t{feet:.2}\t{moved:.2}\t{}\t{}\t{}\t{}\t{interior}\t{room:08X}\t{behind:.2}\t{}\t{}",
                 s.id,
                 s.x,
                 s.y,
                 n(under),
                 n(top),
                 u8::from(wet),
-                u8::from(stands)
+                u8::from(stands),
+                n(walk_left),
+                self.walked.map_or("-".to_string(), |w| w.1.to_string())
             );
         }
-        self.say(hook, &format!("{}: {verdict} (feet {feet:.2}, asked {z:.2}, moved {moved:.2}, interior {interior})", s.id));
+        self.say(hook, &format!("{}: {verdict} (feet {feet:.2}, asked {z:.2}, moved {moved:.2}, interior {interior}, behind {behind:.1} m)", s.id));
         self.done += 1;
         if !self.p.shots {
             return Phase::Next;
         }
         // The picture: from behind the player and a little up, looking where they face.
-        let h = s.h.unwrap_or(0.0);
         let (fx, fy) = (-h.sin(), h.cos());
         let at = [p[0] - fx * 5.5, p[1] - fy * 5.5, p[2] + 2.2];
         let look = [p[0] + fx * 4.0, p[1] + fy * 4.0, p[2] + 0.3];
@@ -1253,10 +1724,19 @@ mod tests {
         assert_eq!(p.only, ["a", "b"]);
         // A path is not a name of a file beside the order.
         assert_eq!(p.points, "points.tsv");
-        let s = sites_of("# c\nhouse_d -2302.7 -5468.0\nx/y 1 2 3,5 - 40\nbad one\n");
+        let s = sites_of("# c\nhouse_d -2302.7 -5468.0\nx/y 1 2 3,5 - 40 7 8 3\nbad one\n");
         assert_eq!(s.len(), 2);
-        assert_eq!(s[0], Site { id: "house_d".into(), x: -2302.7, y: -5468.0, z: None, h: None, radius: None });
+        assert_eq!(s[0], Site { id: "house_d".into(), x: -2302.7, y: -5468.0, z: None, h: None, radius: None, from: None });
         assert_eq!((s[1].id.as_str(), s[1].z, s[1].h, s[1].radius), ("x_y", Some(3.5), None, Some(40.0)));
+        assert_eq!(s[1].from, Some([7.0, 8.0, 3.0]));
+        assert!(Params::parse("mode=verify\nuse=1\n").use_key);
+        let atm = Params::parse("mode=scan\natm_only=1\n");
+        assert!(atm.atm_only && !atm.atm && Params::parse("atm=1\n").atm);
+        assert!(Params::parse("road_only=1\n").road_only && !atm.road_only);
+        assert!(Params::parse("survey=1\n").survey && !atm.survey);
+        assert_eq!(super::joaat("prop_am_atm_fleeca_01a"), super::joaat("PROP_AM_ATM_FLEECA_01A"));
+        let done = verified_ids("id\tverdict\tx\nbus_0\tok\t1\ncourier_17\tmoved\t2\n\n");
+        assert!(done.contains("bus_0") && done.contains("courier_17") && !done.contains("id") && done.len() == 2);
     }
 
     #[test]

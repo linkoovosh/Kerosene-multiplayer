@@ -9,6 +9,10 @@
 //!   and jump off); a broken arm — the aim shakes; blood lost or a concussion — the view blurs (the
 //!   camera's motion blur each frame and the drunk shake). All of RDR2's and GTA V's names on
 //!   1.0.2.1, their layouts to check in game: one that does nothing hurts nothing.
+//! * **The one key** (22.12): what the server says can be done for the one hurt beside this player, on
+//!   a plate over the places' prompt, with the key to hold (Y, or `aid_key`; not E, the places'
+//!   and the cars', nor H, the headlights); the work under way with its bar; lying, what is wrong, who comes and how long till the
+//!   hospital, at the top (larp's window of the knocked out is in the middle).
 //! * The server's lines (`ems_treating`, a heavy bleeding) in the corner of the screen.
 
 use super::*;
@@ -41,6 +45,59 @@ const MIN_DROP: i32 = 2;
 /// Lines in the corner at most this often.
 const LINE_EVERY: Duration = Duration::from_secs(2);
 
+const GET_GAME_TIMER: u64 = 0x582C_0998_B098_1713;
+/// Where the plate is: over the places' prompt (0.735), or at the top for the one lying.
+const OVER_PROMPT: f32 = 0.67;
+const TOP: f32 = 0.05;
+const PLATE: f32 = 0.05;
+/// What the key is held for over one's own work, and how long.
+const STOP: &str = "stop";
+const STOP_HOLD: Duration = Duration::from_millis(700);
+/// A line longer than this is broken in two.
+const LINE_MOST: usize = 62;
+
+/// A text in one line, or two broken at the space nearest its middle (a sentence's end first).
+fn halves(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= LINE_MOST {
+        return vec![text.to_string()];
+    }
+    let mid = chars.len() / 2;
+    let near = |ends: bool| {
+        (1..chars.len() - 1)
+            .filter(|i| chars[*i] == ' ' && (!ends || matches!(chars[*i - 1], '.' | ':')))
+            .min_by_key(|i| i.abs_diff(mid))
+            .filter(|i| !ends || i.abs_diff(mid) <= chars.len() / 4)
+    };
+    match near(true).or_else(|| near(false)) {
+        Some(i) => vec![chars[..i].iter().collect(), chars[i + 1..].iter().collect()],
+        None => vec![text.to_string()],
+    }
+}
+
+/// A plate in the RP banner's look, as the places' prompt: the key's cap (if any), the line, a bar.
+unsafe fn plate(hook: &Hook, top: f32, key: Option<&str>, line: &str, done: Option<f32>) {
+    // As wide as the line needs, about, in the middle.
+    let width = (0.07 + line.chars().count() as f32 * 0.0072).clamp(0.24, 0.62);
+    let left = 0.5 - width * 0.5;
+    unsafe {
+        rect(hook, left, top, width, PLATE - 0.004, ink::glass());
+        rect(hook, left, top, 0.0048, PLATE - 0.004, ink::accent());
+        let mut x = left + 0.014;
+        if let Some(key) = key {
+            rect(hook, x, top + 0.007, 0.022, 0.030, ink::RP_ACCENT);
+            text(hook, key, x + 0.011, top + 0.009, 0.021, ink::RP_INK, 1);
+            x += 0.032;
+        }
+        text(hook, line, x, top + 0.012, 0.0168, ink::TEXT, 0);
+        if let Some(done) = done {
+            let (bx, by, bw) = (left + 0.014, top + PLATE - 0.010, width - 0.028);
+            rect(hook, bx, by, bw, 0.003, ink::LINE);
+            rect(hook, bx, by, bw * done, 0.003, ink::accent());
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct EmsAct {
     last_hp: Option<i32>,
@@ -50,12 +107,19 @@ pub(super) struct EmsAct {
     controls: Vec<u64>,
     next_line: Option<Instant>,
     logged_bone: bool,
+    /// The key held since, for whom; let go first after a press.
+    hold: Option<(String, Instant)>,
+    let_go: bool,
+    /// The last hint logged.
+    told: String,
+    /// The game's clock and since when it stands (paused).
+    clock: Option<(i64, Instant)>,
     /// Falling or in a ragdoll lately (a fall's hurt comes on landing).
     fell_at: Option<Instant>,
 }
 
 impl EmsAct {
-    pub(super) unsafe fn tick(&mut self, hook: &Hook, ped: Entity, now: Instant) {
+    pub(super) unsafe fn tick(&mut self, hook: &Hook, cfg: &Config, ped: Entity, now: Instant) {
         if !ped.valid() || !crate::rp::is_rp() {
             unsafe { self.off(hook, ped) };
             self.last_hp = None;
@@ -68,6 +132,7 @@ impl EmsAct {
             self.next_line = Some(now + LINE_EVERY);
             unsafe { tell(hook, &line) };
         }
+        unsafe { self.aid(hook, cfg, now) };
         let e = crate::rpems::effects();
         if crate::rp::is_down() {
             unsafe { self.off(hook, ped) };
@@ -103,6 +168,106 @@ impl EmsAct {
         }
     }
 
+    /// The plate: the work under way, else what the key does now; lying, what is going on.
+    unsafe fn aid(&mut self, hook: &Hook, cfg: &Config, now: Instant) {
+        let hint = crate::rpems::hint(now);
+        let (vk, name) = crate::rpems::key_of(&cfg.aid_key, hint.as_ref());
+        let line = hint.as_ref().map_or(String::new(), |h| h.text.split('{').next().unwrap_or_default().chars().filter(|c| !c.is_ascii_digit()).collect());
+        if line != self.told {
+            if !line.is_empty() {
+                log_line(hook, &format!("ems: hint: {}", hint.as_ref().map_or("", |h| h.text.as_str())));
+            }
+            self.told = line;
+        }
+        let timer = unsafe { cell(hook, GET_GAME_TIMER, &[]) } as u32 as i32 as i64;
+        let paused = match self.clock {
+            Some((was, since)) if was == timer => now.duration_since(since) > Duration::from_millis(150),
+            _ => {
+                self.clock = Some((timer, now));
+                false
+            }
+        };
+        let down = crate::rp::is_down();
+        if paused || (if down { crate::cover::bits() & crate::cover::MAP != 0 } else { crate::cover::covered() }) {
+            self.hold = None;
+            return;
+        }
+        // Lying: larp's window says who is at work and what to wait for; one place for it.
+        if down && crate::cover::bits() & crate::cover::DOWNED != 0 {
+            self.hold = None;
+            return;
+        }
+        if let Some((title, left, done, mine)) = crate::rpems::work(now) {
+            // One's own work: the same key, held, stops it (let go first after the press that began it).
+            let key = mine && !down;
+            if key {
+                if (unsafe { GetAsyncKeyState(vk as i32) } as u16) & 0x8000 == 0 {
+                    self.let_go = false;
+                    self.hold = None;
+                } else if !self.let_go {
+                    let since = match &self.hold {
+                        Some((to, t)) if to == STOP => *t,
+                        _ => {
+                            self.hold = Some((STOP.into(), now));
+                            now
+                        }
+                    };
+                    if now.duration_since(since) >= STOP_HOLD {
+                        crate::rpems::stop(now);
+                        log_line(hook, &format!("ems: stopped by the key: {title}"));
+                        self.hold = None;
+                        self.let_go = true;
+                    }
+                }
+            } else {
+                self.hold = None;
+            }
+            let line = if key { format!("{title}, {left} с. {name} — прервать") } else { format!("{title}, {left} с") };
+            unsafe { plate(hook, if down { TOP } else { OVER_PROMPT }, None, &line, Some(done)) };
+            if !down {
+                return;
+            }
+        }
+        let Some(h) = hint else {
+            self.hold = None;
+            self.let_go = false;
+            return;
+        };
+        if down || !h.act {
+            self.hold = None;
+            // Two lines at most: the sentences broken near the middle.
+            for (i, part) in halves(&h.text).into_iter().enumerate() {
+                let top = if down { TOP + PLATE * (i as f32 + 1.0) } else { OVER_PROMPT - PLATE * (1.0 - i as f32) };
+                unsafe { plate(hook, top, None, &part, None) };
+            }
+            return;
+        }
+        let pressed = (unsafe { GetAsyncKeyState(vk as i32) } as u16) & 0x8000 != 0;
+        if !pressed {
+            self.let_go = false;
+        }
+        let mut done = 0.0;
+        if pressed && !self.let_go {
+            let since = match &self.hold {
+                Some((to, t)) if *to == h.to => *t,
+                _ => {
+                    self.hold = Some((h.to.clone(), now));
+                    now
+                }
+            };
+            done = (now.duration_since(since).as_millis() as f32 / h.hold_ms.max(1) as f32).min(1.0);
+            if done >= 1.0 {
+                crate::rpems::press(now);
+                log_line(hook, &format!("ems: {name} held: {}", h.text));
+                self.hold = None;
+                self.let_go = true;
+            }
+        } else {
+            self.hold = None;
+        }
+        unsafe { plate(hook, OVER_PROMPT, Some(&name), &h.text, Some(done)) };
+    }
+
     /// The health watched: a drop is a hurt.
     unsafe fn watch(&mut self, hook: &Hook, ped: Entity, now: Instant) {
         if self.next_watch.is_some_and(|t| now < t) {
@@ -115,11 +280,8 @@ impl EmsAct {
             self.fell_at = Some(now);
         }
         let hp = unsafe { health(hook, ped) };
-        let Some(was) = self.last_hp.replace(hp) else { return };
-        let lost = was - hp;
-        if lost < MIN_DROP || crate::rp::is_down() {
-            return;
-        }
+        let Some(lost) = crate::rpems::lost(&mut self.last_hp, hp, crate::rp::is_down()).filter(|n| *n >= MIN_DROP) else { return };
+        let was = hp + lost;
         let max = unsafe { cell(hook, GET_PED_MAX_HEALTH, &[a, b]) } as u32 as i32;
         let max = if max > 0 { max } else { 200 };
         let pct = (lost as f32 * 100.0 / max as f32).min(100.0);
@@ -193,5 +355,19 @@ impl EmsAct {
         if self.shake.take().is_some() {
             unsafe { call(hook, STOP_GAMEPLAY_CAM_SHAKING, &[1]) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_line_is_broken_at_a_sentence_near_its_middle() {
+        assert_eq!(halves("Вера Раненая: осмотреть").len(), 1);
+        let two = halves("Перелом ноги (огнестрельное ранение), сильное кровотечение. Медик Борис Врач едет к вам, 300 м. Больница по кнопке: 1 мин 35 с.");
+        assert_eq!(two.len(), 2);
+        assert!(two[0].ends_with("кровотечение.") && two[1].starts_with("Медик"), "{two:?}");
+        assert_eq!(halves(&"а".repeat(90)).len(), 1);
     }
 }

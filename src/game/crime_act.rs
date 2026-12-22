@@ -31,7 +31,8 @@ impl CrimeAct {
             return;
         }
         self.rp = true;
-        if !ped.valid() {
+        // LinkoArts: not while the save's own weapons are taken off (`crate::progress`).
+        if !ped.valid() || crate::progress::cleaning() {
             return;
         }
         let [a, b] = ped.cells();

@@ -143,6 +143,7 @@ impl VeilAct {
         }
         match dark {
             Some(d) => {
+                crate::entry::veiled(now);
                 let alpha = (d.clamp(0.0, 1.0) * 255.0) as u32;
                 unsafe {
                     rect(hook, 0.0, 0.0, 1.0, 1.0, alpha);

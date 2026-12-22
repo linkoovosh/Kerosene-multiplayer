@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
-use crate::glide::{Glide, shortest_angle};
+use crate::glide::{CarAt, Drawn, Drive, Move, Playback, shortest_angle};
 use crate::entities;
 use crate::legs::{self, Pace, Pacer};
 use crate::live::Live;
@@ -26,32 +26,44 @@ use crate::share::{Local, Peer, Shared, Status};
 // LinkoArts: cars, stars, police and grenades the same on every screen.
 mod world_sync;
 mod perks_act;
+mod pockets_act;
 mod progress_act;
 mod wallet;
 mod story_debug;
 mod story_off;
 mod rp_act;
+mod garage_act;
 mod nitro_act;
 mod police_act;
+mod cuffs_act;
+mod colleagues_act;
 mod crime_act;
 mod jobcar_act;
 mod taxi_act;
+mod badge_act;
+mod pad;
 mod places_act;
 mod ranks_act;
+mod tags_act;
 mod convoy_act;
 mod fire_act;
 mod ems_act;
 mod look_act;
 mod hook_keys;
 mod biz_act;
-mod host_act;
+mod npc_act;
 // LinkoArts: the car's radio as it was across a character swap (`crate::radio`).
 mod radio_act;
 mod enter_act;
+mod halls_act;
 mod veil_act;
+mod street_act;
+mod voice_act;
 // LinkoArts: the RP places measured in the game (a research build only: `--features audit`).
 #[cfg(feature = "audit")]
 mod audit_act;
+mod traffic_act;
+mod emote_act;
 
 // ---- Win32 -----------------------------------------------------------------
 
@@ -106,9 +118,11 @@ struct LocalTime {
     millis: u16,
 }
 
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn GetAsyncKeyState(key: i32) -> i16;
+/// LinkoArts: under the system's own name, so that whatever asks for a key here, a new part too, asks
+/// `crate::keys`: only with the game's window in front, or by a test order.
+#[allow(non_snake_case)]
+unsafe fn GetAsyncKeyState(key: i32) -> i16 {
+    crate::keys::state(key)
 }
 
 // ---- ViceHook's exports ----------------------------------------------------
@@ -122,6 +136,8 @@ type FnNativePush = unsafe extern "system" fn(u64);
 type FnNativeCall = unsafe extern "system" fn() -> *mut u64;
 type FnDrawText = unsafe extern "system" fn(*const u8, f32, f32, f32, u32, i32);
 type FnDrawRect = unsafe extern "system" fn(f32, f32, f32, f32, u32);
+type FnCreateTexture = unsafe extern "system" fn(*const u8) -> i32;
+type FnDrawImage = unsafe extern "system" fn(i32, f32, f32, f32, f32, f32);
 type FnNotify = unsafe extern "system" fn(*const u8);
 type FnLog = unsafe extern "system" fn(*const u8);
 type FnSpawnPed = unsafe extern "system" fn(u64, Vec3, f32, *mut Entity) -> i32;
@@ -138,6 +154,8 @@ struct Hook {
     spawn_ped: FnSpawnPed,
     draw_text: FnDrawText,
     draw_rect: Option<FnDrawRect>,
+    create_texture: Option<FnCreateTexture>,
+    draw_image: Option<FnDrawImage>,
     notify: Option<FnNotify>,
     log: Option<FnLog>,
     keyboard_register: Option<FnKeyboardRegister>,
@@ -171,6 +189,8 @@ impl Hook {
             spawn_ped: unsafe { symbol(module, "spawnPed") }?,
             draw_text: unsafe { symbol(module, "drawText") }?,
             draw_rect: unsafe { symbol(module, "drawRect") },
+            create_texture: unsafe { symbol(module, "createTexture") },
+            draw_image: unsafe { symbol(module, "drawImage") },
             notify: unsafe { symbol(module, "showNotification") },
             log: unsafe { symbol(module, "logLine") },
             keyboard_register: unsafe { symbol(module, "keyboardHandlerRegister") },
@@ -343,6 +363,7 @@ mod id {
     pub const GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS: u64 = 0xEA19_D1F9_563A_A0E3;
     pub const TASK_ENTER_VEHICLE: u64 = 0xB92F_6357_3DF1_AF55;
     pub const REQUEST_MODEL: u64 = 0x9DB9_03CF_05D7_01C5;
+    pub const IS_MODEL_VALID: u64 = 0xF848_F103_C6D3_7271;
     pub const HAS_MODEL_LOADED: u64 = 0x622A_2E49_ED7C_4747;
     // Guns: what is in a hand, where a shot goes, and who it hurts.  Each of
     // these is a native Kerosene calls in game (see its `weapons.cpp`).
@@ -551,6 +572,12 @@ unsafe fn place_walking(hook: &Hook, e: Entity, p: [f32; 3]) {
     unsafe {
         call(hook, id::SET_ENTITY_COORDS_NO_OFFSET, &[a, b, xy, zw, 1, 1, 0, NO_RADIUS]);
     }
+}
+
+/// LinkoArts: held where it is, or let go.
+unsafe fn freeze(hook: &Hook, e: Entity, on: bool) {
+    let [a, b] = e.cells();
+    unsafe { call(hook, id::FREEZE_ENTITY_POSITION, &[a, b, u64::from(on)]) };
 }
 
 /// Ends the ped's tasks, so a peer who stopped is left standing.
@@ -969,11 +996,28 @@ unsafe fn guided_frame(
 ) {
     let Order { mode, going, goal, goal_h, velocity, push, moved, settle } = order;
     let say = |line: &str| if note { legs_note(hook, line) } else { log_line(hook, line) };
-    if puppet.guide.is_none() && now >= puppet.guide_retry {
-        let key = model::key_of(GUIDE_MODEL).unwrap_or(0);
-        if unsafe { stream.ready(hook, key, now) } {
-            puppet.guide_retry = now + Duration::from_secs(3);
-            match spawner.ped(hook, key, goal, goal_h) {
+    if puppet.guide.is_none() {
+        // LinkoArts: the create runs over the next passes, as the double's own. Waited for in this one
+        // it held the whole mod for 16-29 s in a crowded street, and again 3 s later (the medics'
+        // run, 22.12): hints, plates and a knockout stood still.
+        let mut made = None;
+        if let Some(mut coming) = puppet.guide_coming.take() {
+            made = spawner.poll(&mut coming);
+            if made.is_none() {
+                puppet.guide_coming = Some(coming);
+            }
+        } else if now >= puppet.guide_retry {
+            let key = model::key_of(GUIDE_MODEL).unwrap_or(0);
+            if unsafe { stream.ready(hook, key, now) } {
+                puppet.guide_retry = now + Duration::from_secs(3);
+                match spawner.start_ped(hook, key, goal, goal_h) {
+                    Ok(coming) => puppet.guide_coming = Some(coming),
+                    Err(why) => made = Some(Err(why)),
+                }
+            }
+        }
+        if let Some(made) = made {
+            match made {
                 Ok(ped) => {
                     unsafe { hide_guide(hook, ped) };
                     let group = if mode == 10 { unsafe { make_group(hook, ped, puppet.entity) } } else { None };
@@ -1402,6 +1446,14 @@ unsafe fn drop_guide(hook: &Hook, double: Entity, guide: Option<Guide>) {
     }
 }
 
+/// LinkoArts: a double no longer in need of a guide: the one it has goes, the one being made as soon as it is.
+unsafe fn leave_guide(hook: &Hook, double: Entity, puppet: &mut Puppet) {
+    unsafe { drop_guide(hook, double, puppet.guide.take()) };
+    if let Some(coming) = puppet.guide_coming.take() {
+        leave_create(coming);
+    }
+}
+
 unsafe fn set_heading(hook: &Hook, e: Entity, h: f32) {
     let [a, b] = e.cells();
     unsafe { call(hook, id::SET_ENTITY_HEADING, &[a, b, h.to_bits() as u64]) };
@@ -1565,7 +1617,46 @@ unsafe fn ride_of(hook: &Hook, ped: Entity) -> Option<Ride> {
     if m == 0 {
         return None;
     }
-    Some(Ride::at(m, unsafe { coords(hook, car) }, unsafe { heading(hook, car) }))
+    // LinkoArts: with its pitch and roll (a hill, a bank, a jump).
+    let rt = unsafe { tilt_of(hook, car) }.map(|t| t.map(|x| (x * 1000.0).round() as i16));
+    Some(Ride { rt, ..Ride::at(m, unsafe { coords(hook, car) }, unsafe { heading(hook, car) }) })
+}
+
+/// LinkoArts: `GET_ENTITY_ROTATION` and `SET_ENTITY_ROTATION` (order 2: pitch, roll, yaw).
+const GET_ENTITY_ROTATION: u64 = 0x3CD3_4B70_1F63_5079;
+const SET_ENTITY_ROTATION: u64 = 0x0121_BBE1_6337_CEB2;
+/// Whether this game's rotations are what they are taken for ([`crate::sync::Turns`]).
+static TURNS: Mutex<crate::sync::Turns> = Mutex::new(crate::sync::Turns::new());
+
+/// A car's pitch and roll, radians, once its rotations have been seen to agree with its heading.
+unsafe fn tilt_of(hook: &Hook, car: Entity) -> Option<[f32; 2]> {
+    let [a, b] = car.cells();
+    let h = unsafe { heading(hook, car) };
+    let ret = unsafe { call(hook, GET_ENTITY_ROTATION, &[a, b, 2]) };
+    if ret.is_null() {
+        return None;
+    }
+    let r = unsafe { unpack([*ret, *ret.add(1)]) };
+    TURNS.lock().ok()?.seen(r, h)
+}
+
+/// Turns a car the way `d` faces, with its pitch and roll when both games know them; left alone
+/// when it is that way already.
+unsafe fn turn_car(hook: &Hook, car: Entity, d: &Drawn) {
+    let off = shortest_angle(d.h - unsafe { heading(hook, car) }).abs();
+    if let Some([pitch, roll]) = d.tilt
+        && let Some(own) = unsafe { tilt_of(hook, car) }
+    {
+        if off > 0.01 || (pitch - own[0]).abs() > 0.02 || (roll - own[1]).abs() > 0.02 {
+            let [a, b] = car.cells();
+            let [xy, z] = pack([pitch, roll, shortest_angle(d.h)]);
+            unsafe { call(hook, SET_ENTITY_ROTATION, &[a, b, xy, z, 2, 1]) };
+        }
+        return;
+    }
+    if off > 0.01 {
+        unsafe { set_heading(hook, car, d.h) };
+    }
 }
 
 /// Turns a replicated car's engine over, so it idles, revs and sounds like the
@@ -2017,6 +2108,10 @@ mod create {
     const CREATE_VEHICLE: u64 = 0xE964_9529_58DE_F7B3;
     /// A create still running after this is left held, never released.
     const MAX_FRAMES: u32 = 300;
+    /// LinkoArts: and one looked at once a pass, after this long: while the world was still coming
+    /// off a slow disk a double took minutes, and giving up after 300 passes began another beside
+    /// it (22.12).
+    const LONGEST: Duration = Duration::from_secs(90);
 
     type FnStrong = unsafe extern "system" fn(*mut u64, *mut c_void);
     type FnGameBase = unsafe extern "system" fn() -> *mut c_void;
@@ -2060,7 +2155,7 @@ mod create {
 
     /// LinkoArts: a create under way (the game's task held), or one already done.
     pub enum Pending {
-        Task { holder: [u64; 4], handle: u32, frames: u32 },
+        Task { holder: [u64; 4], handle: u32, since: Instant },
         Ready(Entity),
     }
 
@@ -2129,21 +2224,23 @@ mod create {
             unsafe { self.hold(task) }
         }
 
+        /// LinkoArts: a started create looked at once, however long it has run: `None` while it does.
+        pub fn look(&mut self, pending: &mut Pending) -> Option<Result<Entity, String>> {
+            match pending {
+                Pending::Ready(entity) => Some(Ok(*entity)),
+                Pending::Task { .. } => unsafe { self.check(pending) },
+            }
+        }
+
         /// LinkoArts: a started create looked at once: `None` while it runs.
         pub fn poll(&mut self, pending: &mut Pending) -> Option<Result<Entity, String>> {
             match pending {
                 Pending::Ready(entity) => Some(Ok(*entity)),
-                Pending::Task { frames, .. } if *frames >= MAX_FRAMES => {
+                Pending::Task { since, .. } if since.elapsed() >= LONGEST => {
                     // Releasing a running task corrupted the heap in ViceHook's tests: left held.
-                    Some(Err(format!("not done after {MAX_FRAMES} passes")))
+                    Some(Err(format!("not done after {} s", LONGEST.as_secs())))
                 }
-                Pending::Task { .. } => {
-                    let done = unsafe { self.check(pending) };
-                    if let Pending::Task { frames, .. } = pending {
-                        *frames += 1;
-                    }
-                    done
-                }
+                Pending::Task { .. } => unsafe { self.check(pending) },
             }
         }
 
@@ -2214,7 +2311,7 @@ mod create {
             if handle == 0 {
                 return Err("the task could not be held".into());
             }
-            Ok(Pending::Task { holder, handle, frames: 0 })
+            Ok(Pending::Task { holder, handle, since: Instant::now() })
         }
 
         /// The held task looked at once: its entity (and the task let go) when it is done.
@@ -2756,6 +2853,11 @@ unsafe fn forward(hook: &Hook, e: Entity) -> [f32; 3] {
 
 /// Where a line from `from` to `to` first hits something, ignoring `ignore`.
 unsafe fn probe(hook: &Hook, from: [f32; 3], to: [f32; 3], ignore: Entity) -> Option<[f32; 3]> {
+    unsafe { probe_what(hook, from, to, ignore) }.map(|(p, _)| p)
+}
+
+/// [`probe`], and what was hit: no entity for the map.
+unsafe fn probe_what(hook: &Hook, from: [f32; 3], to: [f32; 3], ignore: Entity) -> Option<([f32; 3], Entity)> {
     let [fxy, fz] = pack(from);
     let [txy, tz] = pack(to);
     let [ia, ib] = ignore.cells();
@@ -2791,7 +2893,7 @@ unsafe fn probe(hook: &Hook, from: [f32; 3], to: [f32; 3], ignore: Entity) -> Op
     if status != 2 || hit[0] & 0xFF == 0 {
         return None;
     }
-    Some(unpack(end))
+    Some((unpack(end), Entity { a: entity[0], b: entity[1] }))
 }
 
 /// What one round of `weapon` takes off, from the game's own weapon group.
@@ -2897,14 +2999,26 @@ unsafe fn replay_shots(hook: &Hook, shared: &Shared, puppets: &HashMap<String, P
 static FIGHT: Mutex<Option<Fight>> = Mutex::new(None);
 /// LinkoArts: the RP places in the world (`places_act`).
 static PLACES: Mutex<Option<places_act::PlacesAct>> = Mutex::new(None);
+/// LinkoArts: the players' names over their heads (`tags_act`).
+static TAGS: Mutex<Option<tags_act::TagsAct>> = Mutex::new(None);
 /// LinkoArts: RP ranks seen in the world: over cars, and the service cars' look (`ranks_act`).
 static RANKS: Mutex<Option<ranks_act::RanksAct>> = Mutex::new(None);
 /// LinkoArts: the RP convoy, led and seated by the police (`convoy_act`).
 static CONVOY: Mutex<Option<convoy_act::ConvoyAct>> = Mutex::new(None);
 /// LinkoArts: a car's nitro (`nitro_act`).
 static NITRO: Mutex<Option<nitro_act::NitroAct>> = Mutex::new(None);
+/// LinkoArts: the RP's public buildings (`halls_act`).
+static HALLS: Mutex<Option<halls_act::HallsAct>> = Mutex::new(None);
+/// LinkoArts: a garage's car, its look and place (`garage_act`).
+static GARAGE: Mutex<Option<garage_act::GarageAct>> = Mutex::new(None);
 /// LinkoArts: the police's tools: the kit, a service car's light bar and spotlight (`police_act`).
 static POLICE: Mutex<Option<police_act::PoliceAct>> = Mutex::new(None);
+/// LinkoArts: handcuffs by hand (`cuffs_act`).
+static CUFFS: Mutex<Option<cuffs_act::CuffsAct>> = Mutex::new(None);
+/// LinkoArts: the police on duty on the map (`colleagues_act`).
+static COLLEAGUES: Mutex<Option<colleagues_act::ColleaguesAct>> = Mutex::new(None);
+/// LinkoArts: the RP's emotes (`emote_act`).
+static EMOTES: Mutex<Option<emote_act::EmoteAct>> = Mutex::new(None);
 /// LinkoArts: the RP server's fires, burning for real (`fire_act`).
 static FIRES: Mutex<Option<fire_act::FireAct>> = Mutex::new(None);
 /// LinkoArts: EMS deeper: hurts told, injuries shown (`ems_act`).
@@ -2912,11 +3026,13 @@ static EMS: Mutex<Option<ems_act::EmsAct>> = Mutex::new(None);
 /// LinkoArts: the black market's weapons on an RP server (`crime_act`).
 static CRIME: Mutex<Option<crime_act::CrimeAct>> = Mutex::new(None);
 /// LinkoArts: who stands at RP places (the arrival guide).
-static HOST: Mutex<Option<host_act::HostAct>> = Mutex::new(None);
+static NPCS: Mutex<Option<npc_act::NpcAct>> = Mutex::new(None);
 /// LinkoArts: a civil job's work vehicle and repairs (`jobcar_act`).
 static JOBCAR: Mutex<Option<jobcar_act::JobCarAct>> = Mutex::new(None);
 /// LinkoArts: the city's taxi passenger (`taxi_act`).
 static TAXI: Mutex<Option<taxi_act::TaxiAct>> = Mutex::new(None);
+/// LinkoArts: the RP voice's places, its line and a call (`voice_act`).
+static VOICE: Mutex<Option<voice_act::VoiceAct>> = Mutex::new(None);
 
 /// The copies made hurtable, the last hit on us (who, when), whether we were dead.
 #[derive(Default)]
@@ -3130,6 +3246,13 @@ static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static LIVE: OnceLock<Arc<Live>> = OnceLock::new();
 static HUD: AtomicBool = AtomicBool::new(true);
+/// LinkoArts: the same on an RP server, where the line is hidden till its key is pressed (the owner, 22.12).
+static HUD_RP: AtomicBool = AtomicBool::new(false);
+
+/// The status line's switch here.
+fn hud_switch() -> &'static AtomicBool {
+    if crate::rp::is_rp() { &HUD_RP } else { &HUD }
+}
 /// LinkoArts: draw each player's name above their head (`names` in settings.ini, read again
 /// whenever the file changes).
 static NAMES: AtomicBool = AtomicBool::new(true);
@@ -3959,10 +4082,6 @@ unsafe fn legs_banner(hook: &Hook, banner: &Banner) {
 /// How long a ped may make no progress before it is put where it should be.
 const WALK_STUCK: Duration = Duration::from_millis(1600);
 /// The same, for a car that is no longer on its way.
-const DRIVE_RESYNC: f32 = 20.0;
-const DRIVE_STEP: f32 = 6.0;
-const DRIVE_COMMAND: Duration = Duration::from_millis(1000);
-const DRIVE_STUCK: Duration = Duration::from_millis(3000);
 /// The driver's seat of a vehicle.
 const DRIVER_SEAT: i32 = -1;
 /// The ped a replicated car is driven by: an ambient one, so a street full of
@@ -4095,87 +4214,31 @@ unsafe fn seat_made_driver(hook: &Hook, remote: &mut Remote, ped: Entity) {
     log_line(hook, &format!("driver {DRIVER_MODEL} seated in a copy of the host's car"));
 }
 
-/// Drives, or carries, one of the host's cars: the driver follows the packets
-/// until the two worlds have drifted further than a car can make up.
-unsafe fn drive_to(hook: &Hook, remote: &mut Remote, dt: f32, now: Instant, fresh: bool) {
+/// LinkoArts: takes the copy of one of the host's cars (or of a player's spawned ones) along the
+/// line its packets are played back on, as a player's car is. It was driven there by its driver's
+/// task, to where the packet said, once a second: it braked at that spot, fell behind, and was put
+/// 20 m on when it had fallen that far; its speed was read off the packets' arrivals too.
+unsafe fn drive_copy(hook: &Hook, remote: &Remote) {
+    let Some(d) = remote.play.car() else { return };
     let car = remote.entity;
-    let Some(driver) = remote.driver else {
-        // No driver, so nothing animates it: ease it along, and leave it alone
-        // once it sits where the packets put it.
-        let before = remote.p;
-        let before_h = remote.h;
-        let k = (dt * 12.0).min(1.0);
-        for i in 0..3 {
-            remote.p[i] += (remote.seen.p[i] - remote.p[i]) * k;
-        }
-        let delta = shortest_angle(remote.seen.h - remote.h);
-        remote.h = (remote.h + delta * k).rem_euclid(std::f32::consts::TAU);
-        if apart(before, remote.p) > 0.001 || shortest_angle(remote.h - before_h).abs() > 0.001 {
-            unsafe {
-                place(hook, car, remote.p);
-                set_heading(hook, car, remote.h);
+    unsafe {
+        match crate::glide::drive(coords(hook, car), &d) {
+            Drive::Leave => {}
+            Drive::Push(v) => {
+                turn_car(hook, car, &d);
+                push(hook, car, v);
+            }
+            Drive::Place => {
+                place(hook, car, d.p);
+                turn_car(hook, car, &d);
+                push(hook, car, d.v);
             }
         }
-        return;
-    };
-    // A driver keeps the car on its way between two packets: there is nothing
-    // to do until one arrives, and re-tasking it here is what made it stutter.
-    if !fresh {
-        return;
     }
-    let here = unsafe { coords(hook, car) };
-    let gap = apart(here, remote.seen.p);
-    let stuck = gap > 6.0 && now.duration_since(remote.walk.since) > DRIVE_STUCK;
-    if gap > DRIVE_RESYNC || stuck {
-        unsafe {
-            place(hook, car, remote.seen.p);
-            set_heading(hook, car, remote.seen.h);
-        }
-        remote.walk.commanded(remote.seen.p, gap, now);
-        return;
-    }
-    if gap + 0.5 < remote.walk.gap {
-        remote.walk.gap = gap;
-        remote.walk.since = now;
-    }
-    if apart(remote.walk.to, remote.seen.p) > DRIVE_STEP
-        && now.duration_since(remote.walk.at) > DRIVE_COMMAND
-    {
-        unsafe { task_drive(hook, driver, car, remote.seen.p, remote.speed) };
-        // Same as for a walker: a moving car's gap does not shrink either.
-        remote.walk.commanded(remote.seen.p, gap, now);
-    }
-}
-
-/// How hard a peer's car is pulled onto the packets' position each second, and
-/// how far ahead of the last packet the car is aimed.  The pull is near-total
-/// and the aim is short, so the car is drawn where the packets put it, between
-/// two of them, instead of four times a second.
-const RIDE_EASE: f32 = 16.0;
-const RIDE_LOOK: f32 = 0.25;
-/// LinkoArts: a peer's car is driven by its velocity toward where its packets say it is going
-/// (the wheels turn, the springs work), and placed only when it is this far off (a crash, a
-/// teleport, a packet after a long gap).
-const RIDE_SNAP: f32 = 8.0;
-/// How hard the velocity pulls the car back onto its track, per second of error.
-const RIDE_PULL: f32 = 3.0;
-/// The fastest a correction makes it go, m/s, on top of the packets' own speed.
-const RIDE_PULL_MAX: f32 = 12.0;
-
-/// The velocity that drives a car from `at` along `vel` toward `goal`: the packets' speed plus a
-/// pull onto the track that grows with the error and is capped ([`RIDE_PULL`], [`RIDE_PULL_MAX`]).
-fn ride_velocity(at: [f32; 3], goal: [f32; 3], vel: [f32; 3]) -> [f32; 3] {
-    let mut v = [0.0; 3];
-    for i in 0..3 {
-        let pull = ((goal[i] - at[i]) * RIDE_PULL).clamp(-RIDE_PULL_MAX, RIDE_PULL_MAX);
-        v[i] = vel[i] + pull;
-    }
-    v
 }
 
 /// A peer in a car: makes the car once, sits the puppet in it, and drives the
-/// car to where the packets say -- aimed at where it is going, not where it
-/// was, so four packets a second do not read as four jumps.
+/// car along the line its packets are played back on (`crate::glide`).
 #[allow(clippy::too_many_arguments)]
 unsafe fn ride_along(
     hook: &Hook,
@@ -4184,17 +4247,15 @@ unsafe fn ride_along(
     spawner: &mut create::Spawner,
     puppet: &mut Puppet,
     ride: Ride,
-    dt: f32,
     now: Instant,
 ) -> bool {
+    let drawn = puppet.play.car().unwrap_or(Drawn { p: ride.p, h: ride.h, cut: true, ..Drawn::default() });
     // FALSE while the car's model is not in memory: the caller then draws the
     // player on foot, because a double left frozen beside a car that never
     // streamed is worse than one walking where the packets put them.
     if puppet.ride_model != 0 && puppet.ride_model != ride.m {
         // Another car: the old one is not this player's any more.
-        if let Some(car) = puppet.ride.take() {
-            unsafe { delete(hook, car) };
-        }
+        unsafe { out_of_ride(hook, puppet) };
     }
     puppet.ride_model = ride.m;
     // The game forgets what it streams out: a car that is gone is made again.
@@ -4214,7 +4275,32 @@ unsafe fn ride_along(
             );
             return false;
         }
-        match spawner.vehicle(hook, ride.m, ride.p, ride.h) {
+        // LinkoArts: the create runs over the next passes: waited for in this one it held every
+        // other player still for 7 s (`players 6908.6 ms`, in game 22.12).
+        if puppet.ride_pending.as_ref().is_some_and(|(_, m, _)| *m != ride.m) {
+            leave_ride(puppet);
+        }
+        let started = match puppet.ride_pending.take() {
+            Some((mut pending, m, since)) => match spawner.poll(&mut pending) {
+                None => {
+                    puppet.ride_pending = Some((pending, m, since));
+                    // On foot meanwhile, if it takes long.
+                    return now.duration_since(since) < Duration::from_millis(1500);
+                }
+                Some(done) => done,
+            },
+            None => match spawner.start_vehicle(hook, ride.m, drawn.p, drawn.h) {
+                Ok(mut pending) => match spawner.poll(&mut pending) {
+                    None => {
+                        puppet.ride_pending = Some((pending, ride.m, now));
+                        return true;
+                    }
+                    Some(done) => done,
+                },
+                Err(why) => Err(why),
+            },
+        };
+        match started {
             Ok(car) => {
                 unsafe {
                     show_ped(hook, car);
@@ -4223,14 +4309,11 @@ unsafe fn ride_along(
                     sit_in(hook, puppet.entity, car, DRIVER_SEAT);
                 }
                 puppet.ride = Some(car);
+                puppet.slip = Default::default();
                 // LinkoArts: a new copy is given all of what the car has.
                 puppet.sync.look = crate::sync::CarLook::default();
-                puppet.p = ride.p;
-                puppet.h = ride.h;
-                puppet.to = ride.p;
-                puppet.to_h = ride.h;
-                puppet.seen_at = now;
-                puppet.vel = [0.0; 3];
+                puppet.p = drawn.p;
+                puppet.h = drawn.h;
                 log_line(hook, &format!("peer's car 0x{:016X}", ride.m));
             }
             Err(why) => {
@@ -4241,39 +4324,35 @@ unsafe fn ride_along(
         return puppet.ride.is_some();
     }
     let Some(car) = puppet.ride else { return false };
-    if ride.p != puppet.to || ride.h != puppet.to_h {
-        // A new packet: where it went, over how long, is how fast it goes.
-        let took = now.duration_since(puppet.seen_at).as_secs_f32().max(1.0e-3);
-        for i in 0..3 {
-            puppet.vel[i] = ((ride.p[i] - puppet.to[i]) / took).clamp(-60.0, 60.0);
-        }
-        puppet.to = ride.p;
-        puppet.to_h = ride.h;
-        puppet.seen_at = now;
-    }
-    let ahead = now.duration_since(puppet.seen_at).as_secs_f32().min(RIDE_LOOK);
-    let k = (dt * RIDE_EASE).min(1.0);
-    let before = puppet.p;
-    let before_h = puppet.h;
-    for i in 0..3 {
-        let goal = puppet.to[i] + puppet.vel[i] * ahead;
-        puppet.p[i] += (goal - puppet.p[i]) * k;
-    }
-    puppet.h = (puppet.h + shortest_angle(puppet.to_h - puppet.h) * k)
-        .rem_euclid(std::f32::consts::TAU);
+    puppet.p = drawn.p;
+    puppet.h = drawn.h;
     unsafe {
-        // LinkoArts: the car is driven, not placed: its velocity takes it toward where the
-        // packets say it is going, so the engine turns its wheels; it is placed only when it is
-        // far off. A car standing still is left alone.
-        let moving = apart(before, puppet.p) > 0.001 || shortest_angle(puppet.h - before_h).abs() > 0.001;
+        // LinkoArts: the car is driven, not placed: its velocity takes it along its line, so the
+        // engine turns its wheels; placed only when it is far off, and left alone when it stands
+        // where it should.
         let at = coords(hook, car);
-        if apart(at, puppet.p) > RIDE_SNAP {
-            place(hook, car, puppet.p);
-            set_heading(hook, car, puppet.h);
-            push(hook, car, puppet.vel);
-        } else if moving {
-            push(hook, car, ride_velocity(at, puppet.p, puppet.vel));
-            set_heading(hook, car, puppet.h);
+        let not_ours = || {
+            let me = entity_of(hook, id::PLAYER_PED_ID, &[]);
+            !me.valid() || vehicle_in(hook, me) == Some(car) || distance(coords(hook, me), at) > 8.0
+        };
+        if let Some(through) = puppet.slip.frame(at, &drawn, now, not_ours) {
+            let [a, b] = car.cells();
+            call(hook, id::SET_ENTITY_COLLISION, &[a, b, u64::from(!through), 1, 1]);
+            if through {
+                log_line(hook, &format!("play: {}'s car is held up {:.1} m off its line: let through", puppet.name, distance(at, drawn.p)));
+            }
+        }
+        match crate::glide::drive(at, &drawn) {
+            Drive::Leave => {}
+            Drive::Push(v) => {
+                turn_car(hook, car, &drawn);
+                push(hook, car, v);
+            }
+            Drive::Place => {
+                place(hook, car, drawn.p);
+                turn_car(hook, car, &drawn);
+                push(hook, car, drawn.v);
+            }
         }
         // A crash can throw the driver out; put it back now and then, or the car
         // drives on with nobody in it.
@@ -4289,8 +4368,30 @@ unsafe fn ride_along(
         police_act::heard(car, &ride);
         // LinkoArts: its nitro's flame (`crate::nitro`).
         nitro_act::heard(car, &ride);
+        // LinkoArts: its garage's parts (`crate::garage`).
+        garage_act::heard(hook, car, &ride);
     }
     true
+}
+
+/// LinkoArts: the copy of a player's car is taken away, their double out of it first: deleted with
+/// the double in its seat, the car took it along, and whoever got out of a car vanished until
+/// another double was made (`remote ped for ...` at every end of a drive, in game 22.12).
+unsafe fn out_of_ride(hook: &Hook, puppet: &mut Puppet) {
+    let Some(car) = puppet.ride.take() else { return };
+    unsafe {
+        if exists(hook, puppet.entity) && riding(hook, puppet.entity) {
+            rp_act::get_up(hook, puppet.entity);
+        }
+        delete(hook, car);
+    }
+}
+
+/// LinkoArts: the car being made for a player is not wanted any more: what comes of it is deleted.
+fn leave_ride(puppet: &mut Puppet) {
+    if let Some((pending, ..)) = puppet.ride_pending.take() {
+        leave_create(pending);
+    }
 }
 
 /// A remote player drawn in this world.
@@ -4309,8 +4410,19 @@ struct Puppet {
     /// game would not take it.
     gun: u32,
     gun_at: Instant,
-    /// The two packets the puppet is drawn between.
-    glide: Glide,
+    /// LinkoArts: their packets, played back: where the double and its car are drawn.
+    play: Playback,
+    /// LinkoArts: to be put on its spot this frame, moved or not (up from lying, out of a car).
+    settle: bool,
+    /// LinkoArts: their car's create under way, of which model and since when; the car last said
+    /// in the log (it was said every frame while its model was not in memory).
+    ride_pending: Option<(create::Pending, u64, Instant)>,
+    ride_said: u64,
+    /// LinkoArts: when the log next says how far behind they are drawn.
+    play_said: Instant,
+    measured: crate::glide::Measured,
+    /// LinkoArts: the car's copy held up by something, let through it.
+    slip: crate::glide::Slip,
     /// The walk this double is on, when `gait` asks for one.
     stride: Option<Stride>,
     /// How fast the peer is going and on which gait, read off every packet it
@@ -4325,20 +4437,8 @@ struct Puppet {
     ride: Option<Entity>,
     /// The model that car was made of, so a different car replaces it.
     ride_model: u64,
-    /// Where the last packet put the car, which way, and when it arrived: the
-    /// gap between two packets is what says how fast it is going.
-    to: [f32; 3],
-    to_h: f32,
-    seen_at: Instant,
-    vel: [f32; 3],
-    /// LinkoArts: the model the ped was made of, and a model of the player's that this game
-    /// would not make (drawn with `ped_model` instead).
+    /// LinkoArts: the model the ped was made of.
     model: u64,
-    refused: u64,
-    /// The last packet's position and heading on foot, so a packet that repeats
-    /// the previous one costs no native call at all.
-    last_p: [f32; 3],
-    last_h: f32,
     /// When the puppet's entity is checked to still exist.
     checked: Instant,
     /// When the ped riding in a car is checked to still be in it.
@@ -4347,6 +4447,8 @@ struct Puppet {
     /// making one again if the game would not.
     guide: Option<Guide>,
     guide_retry: Instant,
+    /// LinkoArts: the guide's create under way ([`create::Pending`]).
+    guide_coming: Option<create::Pending>,
     /// Which way the automatic way (`gait=11`) has this double on.
     auto: legs::Auto,
     /// The extra velocity this frame's push gave it (`gait=12`, `13`).
@@ -4367,8 +4469,6 @@ struct Puppet {
 /// like in the last packet, and where it is drawn.
 struct Remote {
     entity: Entity,
-    p: [f32; 3],
-    h: f32,
     seen: entities::Seen,
     retry: Instant,
     /// The weapon this copy has been given, when to try again, and the health
@@ -4397,6 +4497,14 @@ struct Remote {
     pending: Option<create::Pending>,
     driver_pending: Option<create::Pending>,
     made_at: Instant,
+    /// LinkoArts: a car's packets, played back (`crate::glide`).
+    play: Playback,
+}
+
+/// LinkoArts: a street's car (or ped) as its packet has it, for [`Playback`].
+fn copy_move(seen: &entities::Seen, ts: Option<u32>, at: Instant) -> Move {
+    let car = (seen.k == entities::VEHICLE).then_some(CarAt { m: seen.m, p: seen.p, h: seen.h, tilt: None });
+    Move { ts, at, p: seen.p, h: seen.h, car }
 }
 
 /// Takes a client's copy of one of the host's entities away: the car and the
@@ -4411,30 +4519,35 @@ unsafe fn retire(hook: &Hook, remote: &mut Remote) {
     remote.entity = Entity::default();
     // LinkoArts: a create under way finishes in [`Neighbourhood::orphans`], and its entity goes.
     if let Some(pending) = remote.pending.take() {
-        ORPHANS.with(|o| o.borrow_mut().push(pending));
+        leave_create(pending);
     }
     if let Some(pending) = remote.driver_pending.take() {
-        ORPHANS.with(|o| o.borrow_mut().push(pending));
+        leave_create(pending);
     }
 }
 
 thread_local! {
-    /// LinkoArts: creates whose copy went before they were done: looked at each pass, and what
-    /// they make deleted at once.
-    static ORPHANS: std::cell::RefCell<Vec<create::Pending>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// LinkoArts, research only: a test run (`LINKOARTS_TEST_ORDERS=1`).
+    static TESTING: bool = crate::places::test_orders();
+}
+
+/// LinkoArts: creates whose copy went before they were done: looked at each pass, and what they
+/// make deleted at once. The process's: the fiber comes back from WAIT on any of the game's threads.
+static ORPHANS: Mutex<Vec<create::Pending>> = Mutex::new(Vec::new());
+
+fn leave_create(pending: create::Pending) {
+    ORPHANS.lock().unwrap_or_else(|e| e.into_inner()).push(pending);
 }
 
 /// LinkoArts: the creates left behind ([`ORPHANS`]) looked at once; what they made is deleted.
 unsafe fn let_orphans_go(hook: &Hook, spawner: &mut create::Spawner) {
-    ORPHANS.with(|o| {
-        o.borrow_mut().retain_mut(|pending| match spawner.poll(pending) {
-            None => true,
-            Some(Ok(entity)) => {
-                unsafe { delete(hook, entity) };
-                false
-            }
-            Some(Err(_)) => false,
-        })
+    ORPHANS.lock().unwrap_or_else(|e| e.into_inner()).retain_mut(|pending| match spawner.poll(pending) {
+        None => true,
+        Some(Ok(entity)) => {
+            unsafe { delete(hook, entity) };
+            false
+        }
+        Some(Err(_)) => false,
     });
 }
 
@@ -4498,6 +4611,8 @@ struct Neighbourhood {
     heard: Option<Instant>,
     /// Arrival time of the last host packet already applied to the tracker.
     last_packet: Option<Instant>,
+    /// LinkoArts: and the sender's clock it said.
+    last_ts: Option<u32>,
     /// When we last read our own neighbourhood.
     next_read: Instant,
     /// A client: when its own street is next swept; what the sweeps took and
@@ -4525,6 +4640,7 @@ impl Neighbourhood {
             stream: Stream::default(),
             heard: None,
             last_packet: None,
+            last_ts: None,
             next_read: Instant::now(),
             next_sweep: Instant::now(),
             taken: 0,
@@ -4543,7 +4659,9 @@ impl Neighbourhood {
             return;
         }
         self.next_read = now + Duration::from_millis(1000 / cfg.ent_hz.clamp(1, 10) as u64);
-        if shared.status().role != "host" || !ped.valid() {
+        // LinkoArts: with one street for everyone it is not the lobby host's (`street_act`).
+        let off = crate::street::role() == crate::street::Role::Off;
+        if !off || shared.status().role != "host" || !ped.valid() {
             shared.set_local_remotes(None);
             return;
         }
@@ -4630,12 +4748,11 @@ impl Neighbourhood {
         spawner: &mut create::Spawner,
         shared: &Shared,
         cfg: &Config,
-        dt: f32,
         now: Instant,
     ) {
         let list = shared.remotes_stamped();
         let me = shared.local().map(|l| l.p);
-        unsafe { self.follow_list(hook, spawner, cfg, list, !cfg.local_population, me, dt, now) };
+        unsafe { self.follow_list(hook, spawner, cfg, list, !cfg.local_population, me, now) };
     }
 
     /// The puppets this copy has drawn: the peds, the cars and their drivers.
@@ -4656,10 +4773,9 @@ impl Neighbourhood {
         hook: &Hook,
         spawner: &mut create::Spawner,
         cfg: &Config,
-        list: Option<(Vec<entities::Seen>, Instant)>,
+        list: Option<crate::share::Street>,
         quiet: bool,
         me: Option<[f32; 3]>,
-        dt: f32,
         now: Instant,
     ) {
         unsafe { let_orphans_go(hook, spawner) };
@@ -4677,18 +4793,21 @@ impl Neighbourhood {
             unsafe { quiet_city(hook) };
         }
         match list {
-            Some((list, stamp)) => {
+            Some(crate::share::Street { list, at: stamp, ts }) => {
                 self.heard = Some(now);
                 // `remotes()` returns the same list every frame: stepping the
                 // tracker on it each frame marked every entity "fresh" each
                 // frame, read every speed as 0 and counted misses in frames.
                 // Step once per host packet.
                 let fresh_packet = self.last_packet != Some(stamp);
-                let packet_gap = self
-                    .last_packet
-                    .map(|at| stamp.saturating_duration_since(at).as_secs_f32())
-                    .unwrap_or(0.0)
-                    .clamp(0.05, 1.0);
+                // LinkoArts: by the sender's clock when it is said: two packets that land together
+                // are not one long stride.
+                let packet_gap = match (self.last_ts, ts) {
+                    (Some(was), Some(ts)) if fresh_packet => ts.wrapping_sub(was) as i32 as f32 / 1000.0,
+                    _ => self.last_packet.map_or(0.0, |at| stamp.saturating_duration_since(at).as_secs_f32()),
+                }
+                .clamp(0.05, 1.0);
+                self.last_ts = ts;
                 self.last_packet = Some(stamp);
                 let drawing = self.puppets.values().filter(|r| r.entity.valid()).count();
                 ent_line(
@@ -4708,8 +4827,6 @@ impl Neighbourhood {
                                 at,
                                 Remote {
                                     entity: Entity::default(),
-                                    p: slot.seen.p,
-                                    h: slot.seen.h,
                                     seen: slot.seen,
                                     retry: now,
                                     gun: 0,
@@ -4725,8 +4842,12 @@ impl Neighbourhood {
                                     pending: None,
                                     driver_pending: None,
                                     made_at: now,
+                                    play: Playback::new(now),
                                 },
                             );
+                            if let Some(remote) = self.puppets.get_mut(&at) {
+                                remote.play.heard(&copy_move(&slot.seen, ts, stamp));
+                            }
                         }
                         entities::Change::Moved(at) => {
                             let Some(slot) = self.tracker.slot(at) else { continue };
@@ -4737,6 +4858,7 @@ impl Neighbourhood {
                                 remote.speed = (gone / packet_gap).clamp(1.0, 30.0);
                                 remote.seen = slot.seen;
                                 remote.fresh = true;
+                                remote.play.heard(&copy_move(&slot.seen, ts, stamp));
                             }
                         }
                         entities::Change::Died(at) => {
@@ -4859,9 +4981,14 @@ impl Neighbourhood {
                 }
                 continue;
             }
-            // A packet is the only thing worth a native call: between two of
-            // them the engine animates what it drives and walks, so touching the
-            // entity every frame only cost the fiber its rate.
+            // LinkoArts: a car goes along its line every frame.
+            if remote.seen.k == entities::VEHICLE {
+                remote.play.frame(now);
+                unsafe { drive_copy(hook, remote) };
+            }
+            // For the rest a packet is the only thing worth a native call: between two of
+            // them the engine animates what it walks, so touching the entity every frame
+            // only cost the fiber its rate.
             let fresh = std::mem::take(&mut remote.fresh);
             if !fresh && now < remote.next_check {
                 continue;
@@ -4879,7 +5006,6 @@ impl Neighbourhood {
             if remote.seen.k == entities::VEHICLE {
                 unsafe { world_sync::dress_copy(hook, cfg, &mut remote.look, remote.entity, &remote.seen) };
                 unsafe { seat_driver(hook, stream, spawner, remote, cfg, now) };
-                unsafe { drive_to(hook, remote, dt, now, fresh) };
             } else {
                 // What the host's ped has left, and what it is carrying: the
                 // health is what makes a body fall here too, the weapon is
@@ -4982,7 +5108,8 @@ impl Spawns {
         }
         self.next_read = now + Duration::from_millis(1000 / cfg.ent_hz.clamp(1, 10) as u64);
         // The host's own spawns are in its street already; its police is not.
-        let host = shared.status().role == "host";
+        // LinkoArts: with one street for everyone nobody's are in a street: they go here.
+        let host = shared.status().role == "host" && crate::street::role() == crate::street::Role::Off;
         let mut mine = if host { Vec::new() } else { crate::addon::spawned() };
         for &car in bought {
             if !host && !mine.iter().any(|s| s.entity == [car.a, car.b]) && unsafe { exists(hook, car) } {
@@ -5033,19 +5160,18 @@ impl Spawns {
         spawner: &mut create::Spawner,
         shared: &Shared,
         cfg: &Config,
-        dt: f32,
         now: Instant,
     ) {
         let fresh = shared.peer_spawns();
         let me = shared.local().map(|l| l.p);
-        for (uid, list, at) in &fresh {
+        for (uid, street) in &fresh {
             let crowd = self.crowds.entry(uid.clone()).or_insert_with(Neighbourhood::new);
-            unsafe { crowd.follow_list(hook, spawner, cfg, Some((list.clone(), *at)), false, me, dt, now) };
+            unsafe { crowd.follow_list(hook, spawner, cfg, Some(street.clone()), false, me, now) };
         }
         for (uid, crowd) in self.crowds.iter_mut() {
-            if !fresh.iter().any(|(u, _, _)| u == uid) {
+            if !fresh.iter().any(|(u, _)| u == uid) {
                 // Gone quiet: the puppets stay a moment, then go (as the host's street does).
-                unsafe { crowd.follow_list(hook, spawner, cfg, None, false, me, dt, now) };
+                unsafe { crowd.follow_list(hook, spawner, cfg, None, false, me, now) };
             }
         }
         self.crowds.retain(|_, crowd| crowd.heard.is_some() || !crowd.puppets.is_empty());
@@ -5305,6 +5431,9 @@ unsafe fn boot(module: Module) {
         && let Some(folder) = settings.parent()
     {
         let _ = story_debug::DIR.set(folder.to_path_buf());
+        if let Err(e) = rp_act::game_words_back() {
+            log_line(hook, &format!("rp: the labels' file not begun again: {e}"));
+        }
         crate::pack::set_dir(folder);
         crate::uniform::set_dir(folder);
         let (car, air, place) = crate::perks::load(folder);
@@ -5414,7 +5543,7 @@ fn list_held() -> bool {
 unsafe extern "system" fn on_key(key: u32, _repeats: u16, _scan: u8, _extended: i32, _alt: i32, was_down: i32, up_now: i32) {
     let hud_key = HUD_KEY.load(Ordering::Relaxed);
     if hud_key != 0 && key == hud_key && was_down == 0 && up_now != 0 {
-        HUD.fetch_xor(true, Ordering::Relaxed);
+        hud_switch().fetch_xor(true, Ordering::Relaxed);
     }
 }
 
@@ -5527,11 +5656,8 @@ unsafe extern "system" fn script_main() {
     // LinkoArts: ViceHook's console and plugin reload, off on a server locked against menus.
     let mut hook_keys = unsafe { hook_keys::HookKeys::new(hook, story_debug::DIR.get().map(|p| p.as_path())) };
     let mut next_keys = Instant::now();
-    let mut last = Instant::now();
     loop {
         let now = Instant::now();
-        let dt = now.duration_since(last).as_secs_f32().min(0.25);
-        last = now;
         spawner.new_pass();
         unsafe {
             tick(
@@ -5551,7 +5677,6 @@ unsafe extern "system" fn script_main() {
                 &mut perks,
                 &mut progress,
                 &mut rp,
-                dt,
                 now,
             )
         };
@@ -5585,7 +5710,7 @@ unsafe extern "system" fn script_main() {
 }
 
 /// LinkoArts: Jason or Lucia (`crate::lead`): who the player is, and a swap asked for, to Kerosene
-/// (four times a second; the kept lead only once the player is back in the world and in place).
+/// (four times a second; the kept lead once the player is in the world, before they are put back).
 unsafe fn lead_tick(hook: &Hook, shared: &Shared, ped: Entity, now: Instant) {
     thread_local! {
         static LEAD_NEXT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
@@ -5598,7 +5723,9 @@ unsafe fn lead_tick(hook: &Hook, shared: &Shared, ped: Entity, now: Instant) {
     let model = local.as_ref().map_or(0, |l| l.model);
     let in_vehicle = local.as_ref().is_some_and(|l| l.vehicle.is_some() || l.seat.is_some());
     let placed = shared.status().in_world && !crate::progress::restore_waiting();
-    crate::lead::seen(crate::lead::Lead::of_model(model), in_vehicle || !placed, crate::addon::lead_supported());
+    // The swap comes before the putting back, never during it (`progress::waits_for_lead`).
+    let may_swap = shared.status().in_world && !crate::progress::moving();
+    crate::lead::seen(crate::lead::Lead::of_model(model), in_vehicle || !may_swap, crate::addon::lead_supported());
     if let Some(to) = crate::lead::take_ask() {
         log_line(hook, &format!("lead: swapping into {} (Kerosene)", to.word()));
         if let Err(why) = crate::addon::switch_lead(to)
@@ -5628,6 +5755,8 @@ unsafe fn lead_tick(hook: &Hook, shared: &Shared, ped: Entity, now: Instant) {
         }
     } else if placed
         && !in_vehicle
+        // The uniform goes on last: over the right hero, the base look and the clothes kept.
+        && uniform_turn(shared, now)
         && let Some((item, on)) = crate::uniform::step_items(crate::lead::now(), crate::addon::items_supported())
     {
         // A uniform without Modmee: its wardrobe pieces, one a pass (`crate::uniform`).
@@ -5636,6 +5765,19 @@ unsafe fn lead_tick(hook: &Hook, shared: &Shared, ped: Entity, now: Instant) {
             crate::uniform::piece_done(false, why);
         }
     }
+    if let Some(keys) = shared.restore_outfit().filter(|keys| !keys.is_empty()) {
+        crate::uniform::going_on(&keys);
+    }
+    // The uniform is off: the player's own clothes (`Dresser` puts them on).
+    if let Some(keys) = crate::uniform::take_own() {
+        shared.set_restore_outfit(keys);
+    }
+}
+
+/// LinkoArts: whether the shift's uniform may go on now (`crate::dressing`).
+fn uniform_turn(shared: &Shared, now: Instant) -> bool {
+    let busy = crate::dressing::base_going() || shared.restore_outfit().is_some_and(|keys| !keys.is_empty());
+    crate::dressing::uniform_turn(shared.status().in_world, busy, now)
 }
 
 /// LinkoArts: a single-player start's pass: four times a second the player (its model and car, for
@@ -5694,7 +5836,6 @@ unsafe fn tick(
     perks: &mut perks_act::PerksAct,
     progress: &mut progress_act::ProgressAct,
     rp: &mut rp_act::RpAct,
-    dt: f32,
     now: Instant,
 ) {
     // LinkoArts: a single-player start (`crate::saves::solo`): Home's Jason or Lucia only.
@@ -5738,6 +5879,8 @@ unsafe fn tick(
         let vehicle = vehicle.map(|ride| police_act::outgoing(car_in, ride));
         // And with its nitro's flame (`crate::nitro`).
         let vehicle = vehicle.map(nitro_act::outgoing);
+        // And with its garage's id (`crate::garage`).
+        let vehicle = vehicle.map(|ride| garage_act::outgoing(car_in, ride));
         PART_WORST[17].fetch_max(car_at.elapsed().as_nanos() as u64, Ordering::Relaxed);
         own_car = if seat.is_none() { car_in } else { None };
         if car_in.is_none() && !dead {
@@ -5793,16 +5936,25 @@ unsafe fn tick(
         })
         .collect();
     made.extend(spawns.made());
+    made.extend(street_act::copies());
+    // LinkoArts: the garages' parked copies (`garage_act`): the mod's own, not the street's.
+    made.extend(garage_act::entities());
     // LinkoArts: what a hot reload would leave behind ([`let_go_of_world`]).
     if let Ok(mut ours) = OURS.lock() {
         ours.clear();
         ours.extend(made.iter().copied().filter(Entity::valid));
         ours.extend(neighbourhood.made());
+        ours.extend(street_act::made());
+        if let Ok(npcs) = NPCS.lock() {
+            ours.extend(npcs.iter().flat_map(|n| n.made()));
+        }
     }
     part_done(2, &mut part_at);
     // LinkoArts: the police around this player while they have stars: on the packet of this
     // player's spawns, not in the host's street (whose copies would have no siren).
     unsafe { sync.police(hook, cfg, shared, ped, wanted, &made, now) };
+    let players: Vec<Entity> = puppets.values().map(|p| p.entity).filter(Entity::valid).collect();
+    unsafe { sync.cops(hook, cfg, ped, &players, now) };
     made.extend(sync.police_entities());
     part_done(16, &mut part_at);
     // LinkoArts: what the Home menu sold (`crate::perks`): a car, a teleport.
@@ -5815,10 +5967,14 @@ unsafe fn tick(
     // repair, a weapon.
     unsafe { biz_act::tick(hook, spawner, perks, ped, now) };
     // LinkoArts: an RP server's knockout, hospital and jail (`crate::rp`).
-    unsafe { rp.tick(hook, perks, ped, now) };
+    unsafe { rp.tick(hook, cfg, perks, ped, now) };
     // LinkoArts: a car's nitro (`crate::nitro`): in a lobby any car, on an RP server a tuned one.
     if let Ok(mut nitro) = NITRO.lock() {
         unsafe { nitro.get_or_insert_with(Default::default).tick(hook, cfg, ped, perks.bought(), now) };
+    }
+    // LinkoArts: the garage's cars: their look, their places, the parked ones (`crate::garage`).
+    if let Ok(mut garage) = GARAGE.lock() {
+        unsafe { garage.get_or_insert_with(Default::default).tick(hook, cfg, spawner, ped, now) };
     }
     // LinkoArts: the police's tools (`crate::police`).
     if let Ok(mut police) = POLICE.lock() {
@@ -5828,21 +5984,36 @@ unsafe fn tick(
     if let Ok(mut crime) = CRIME.lock() {
         unsafe { crime.get_or_insert_with(Default::default).tick(hook, spawner, ped, now) };
     }
-    // LinkoArts: the arrival guide where the server has one (`crate::rpstart`).
-    if let Ok(mut host) = HOST.lock() {
-        unsafe { host.get_or_insert_with(Default::default).tick(hook, spawner, ped, shared.in_world(), now) };
+    // LinkoArts: the people at the server's places (`crate::npcs`): each player's own, so not of the
+    // street a host sends (`made`).
+    if let Ok(mut npcs) = NPCS.lock() {
+        let npcs = npcs.get_or_insert_with(Default::default);
+        unsafe { npcs.tick(hook, spawner, ped, shared.in_world(), now) };
+        made.extend(npcs.made());
     }
     // LinkoArts: a civil job's work vehicle, and a repair for the mechanic's call (`crate::jobs`).
     let mut own: Vec<Entity> = perks.bought().into_iter().collect();
+    let mut apart_seen: Vec<entities::Seen> = sync.police_seen();
     if let Ok(mut jobcar) = JOBCAR.lock() {
         let jobcar = jobcar.get_or_insert_with(Default::default);
         unsafe { jobcar.tick(hook, spawner, ped, now) };
         own.extend(jobcar.made());
+        // A city's call's broken car: out of the host's street and its sweep, on the packet of
+        // this player's own spawns, as the police are.
+        if let Some(car) = jobcar.broken() {
+            made.push(car);
+            apart_seen.push(unsafe { seen_of(hook, car) });
+        }
     }
     if let Ok(mut taxi) = TAXI.lock() {
         let taxi = taxi.get_or_insert_with(Default::default);
         unsafe { taxi.tick(hook, spawner, ped, now) };
         own.extend(taxi.made());
+    }
+    // LinkoArts: the RP voice (`crate::voice_net`): where each voice heard is, the line while
+    // talking, a call ringing.
+    if let Ok(mut voice) = VOICE.lock() {
+        unsafe { voice.get_or_insert_with(Default::default).tick(hook, ped, puppets, now) };
     }
     unsafe { lead_tick(hook, shared, ped, now) };
     // LinkoArts: the veil over a place still loading after the way in or a move (`crate::veil`).
@@ -5850,22 +6021,31 @@ unsafe fn tick(
         let in_world = shared.status().in_world;
         let veil = veil.get_or_insert_with(Default::default);
         unsafe { veil.tick(hook, ped, in_world, now) };
-        // An RP player without a character yet stands still until one is made (larp's editor).
-        unsafe { veil.keep_still(hook, in_world && crate::rp::is_rp() && !crate::rp::has_char()) };
+        // An RP player without a character yet, or yet to say where it came from, stands still (larp's windows).
+        unsafe { veil.keep_still(hook, in_world && crate::rp::is_rp() && !crate::rpstart::away() && (!crate::rp::has_char() || crate::rpstart::choosing())) };
     }
     part_done(19, &mut part_at);
+    // LinkoArts: the street's share of the game's own traffic, before the neighbourhood's (`traffic_act`).
+    unsafe { traffic_act::tick(hook, shared, ped, &[made.as_slice(), own.as_slice()].concat(), now) };
     // The world's peds and vehicles: ours out when we are the host, the host's
     // in when we are a client.
     unsafe { neighbourhood.publish(hook, shared, ped, cfg, now, &made) };
     part_done(3, &mut part_at);
-    unsafe { neighbourhood.follow(hook, spawner, shared, cfg, dt, now) };
+    unsafe { neighbourhood.follow(hook, spawner, shared, cfg, now) };
     part_done(4, &mut part_at);
     // What the players' mods spawned: ours out when we are a client, the others' in.
-    unsafe { spawns.publish(hook, shared, ped, cfg, now, &sync.police_seen(), &own) };
+    unsafe { spawns.publish(hook, shared, ped, cfg, now, &apart_seen, &own) };
     part_done(5, &mut part_at);
-    unsafe { spawns.follow(hook, spawner, shared, cfg, dt, now) };
+    unsafe { spawns.follow(hook, spawner, shared, cfg, now) };
     part_done(6, &mut part_at);
     unsafe { neighbourhood.sweep(hook, cfg, ped, &made, now) };
+    // LinkoArts: one street for everyone (`crate::street`), beside what is not the street's.
+    let mut not_street = made.clone();
+    not_street.extend(own.iter().copied());
+    not_street.extend(neighbourhood.made());
+    not_street.extend(crate::addon::spawned().iter().map(|s| Entity { a: s.entity[0], b: s.entity[1] }));
+    let driven = neighbourhood.mine.clone();
+    unsafe { street_act::tick(hook, spawner, &mut neighbourhood.stream, shared, cfg, ped, &not_street, &driven, now) };
     part_done(7, &mut part_at);
 
     if let Some(note) = unsafe { models.poll(hook, now) } {
@@ -5927,7 +6107,13 @@ unsafe fn tick(
             retry: now,
             gun: 0,
             gun_at: now,
-            glide: Glide::new(peer.p, peer.h, now),
+            play: Playback::new(now),
+            settle: true,
+            ride_pending: None,
+            ride_said: 0,
+            play_said: now + Duration::from_secs(10),
+            measured: Default::default(),
+            slip: Default::default(),
             stride: None,
             pacer: Pacer::new(),
             heard: peer.seen,
@@ -5935,18 +6121,12 @@ unsafe fn tick(
             note_at: now,
             ride: None,
             ride_model: 0,
-            to: peer.p,
-            to_h: peer.h,
-            seen_at: now,
-            vel: [0.0; 3],
             model: 0,
-            refused: 0,
-            last_p: peer.p,
-            last_h: peer.h,
             checked: now,
             seat_at: now,
             guide: None,
             guide_retry: now,
+            guide_coming: None,
             auto: legs::Auto::new(AUTO_RUNG.load(Ordering::Relaxed)),
             pushed: None,
             aloft: legs::Aloft::new(),
@@ -5958,7 +6138,51 @@ unsafe fn tick(
         });
         // The look the player has: their own model, when their mod says it and this game makes
         // it; on foot only (a ped is not swapped out of a car it sits in).
-        let wanted = if peer.model != 0 && peer.model != puppet.refused { peer.model } else { models.key() };
+        // By the server's word on an RP server (`crate::peer_looks`).
+        let body = crate::peer_looks::body(uid, peer.model);
+        let wanted = if body != 0 { body } else { models.key() };
+        // LinkoArts: every packet since the last frame onto their line, and the line on to now.
+        let mut landed = shared.take_moves(uid);
+        if uid.starts_with("legs-test-") && peer.seen != puppet.heard {
+            landed.push(Move { ts: None, at: peer.seen, p: peer.p, h: peer.h, car: None });
+        }
+        puppet.heard = peer.seen;
+        let fresh = !landed.is_empty();
+        for m in &landed {
+            // The pacer counts the metres of a packet over the time since the last: with the
+            // link's jitter taken out.
+            if let Some(even) = puppet.play.heard(m) {
+                puppet.pacer.heard(m.p, even);
+            }
+        }
+        puppet.play.frame(now);
+        // How they are drawn, now and then, for whoever reads the log; in a test run every frame
+        // is looked at: where the engine has the copy against its line, a leap, a step back.
+        let (there, line) = match (puppet.ride, puppet.play.car()) {
+            (Some(car), Some(d)) => (car, Some(d)),
+            _ => (puppet.entity, puppet.play.foot()),
+        };
+        if let Some(d) = line
+            && there.valid()
+        {
+            let test = TESTING.with(|t| *t);
+            if test {
+                puppet.measured.frame(there.cells(), unsafe { coords(hook, there) }, &d, now);
+            }
+            if now >= puppet.play_said {
+                puppet.play_said = now + Duration::from_secs(if test { 5 } else { 30 });
+                let off = apart(unsafe { coords(hook, there) }, d.p);
+                let clock = if puppet.play.timed() { "their clock" } else { "arrivals" };
+                let more = if test { puppet.measured.said() } else { String::new() };
+                let tilt = match (d.tilt.filter(|_| test), unsafe { tilt_of(hook, there) }) {
+                    (Some(t), Some(own)) if puppet.ride.is_some() => {
+                        format!(", tilt {:.2} {:.2} of {:.2} {:.2}", own[0], own[1], t[0], t[1])
+                    }
+                    _ => String::new(),
+                };
+                log_line(hook, &format!("play: {} drawn {:.2} s behind ({clock}), {off:.2} m off the line{more}{tilt}", peer.name, puppet.play.behind()));
+            }
+        }
         if puppet.entity.valid() && puppet.model != 0 && puppet.model != wanted && peer.vehicle.is_none() && peer.seat.is_none() {
             unsafe { delete(hook, puppet.entity) };
             puppet.entity = Entity::default();
@@ -5967,24 +6191,27 @@ unsafe fn tick(
         }
         if !puppet.entity.valid() {
             // A guide outlives no double: a new one gets a new guide.
-            unsafe { drop_guide(hook, puppet.entity, puppet.guide.take()) };
+            unsafe { leave_guide(hook, puppet.entity, puppet) };
             // The legs test's far copy is made of a street model of its own; a player who
             // sent a model of their own is drawn with it (LinkoArts); every other double of
             // the model remote players are drawn with.
             let far_copy = is_far_copy(uid);
-            let own_look = !far_copy && wanted != models.key();
+            let own_look = !far_copy && body != 0;
             let (key, streamed) = if far_copy {
                 let key = model::key_of(LEGS_STREET_MODEL).unwrap_or(0);
                 (key, unsafe { neighbourhood.stream.ready(hook, key, now) })
             } else if own_look {
-                (wanted, unsafe { neighbourhood.stream.ready(hook, wanted, now) })
+                let ready = unsafe { neighbourhood.stream.ready(hook, wanted, now) };
+                if let Some(been) = crate::peer_looks::waited(uid, wanted, ready, now) {
+                    let known = unsafe { cell(hook, id::IS_MODEL_VALID, &[wanted]) } & 0xFF != 0;
+                    let why = if known { "it is still not in memory" } else { "this game has no such model" };
+                    log_line(hook, &format!("no body for {} yet, {} s: model 0x{wanted:016X}: {why}", peer.name, been.as_secs()));
+                }
+                (wanted, ready)
             } else {
                 (models.key(), ready)
             };
-            if own_look && !streamed && now >= puppet.retry + Duration::from_secs(10) {
-                // Ten seconds and the player's model is not in memory: draw the usual one.
-                puppet.refused = wanted;
-            }
+            // (Their model slow to come into memory is waited for: nobody is drawn in their place.)
             // LinkoArts: the create runs over the next passes instead of holding this one
             // (`load: ... players 231.4 ms`, 15.12).
             let mut made = None;
@@ -6016,7 +6243,7 @@ unsafe fn tick(
                         puppet.entity = entity;
                         puppet.p = peer.p;
                         puppet.h = peer.h;
-                        puppet.glide = Glide::new(peer.p, peer.h, now);
+                        puppet.settle = true;
                         puppet.stride = None;
                         let line = format!(
                             "remote ped for {} (0x{:016X}) at {:.1},{:.1},{:.1}",
@@ -6035,9 +6262,10 @@ unsafe fn tick(
                         spawn_note(hook, &format!("ped for {}: {why}", peer.name));
                         // The far copy's model is not the one other players
                         // are drawn with: its refusal says nothing about that.
-                        if own_look {
-                            puppet.refused = wanted;
-                        } else if !far_copy
+                        // The same model again; its files asked for anew, they may be gone.
+                        neighbourhood.stream.loaded.remove(&key);
+                        if !far_copy
+                            && crate::peer_looks::next_model(own_look, &why)
                             && let Some(note) = models.refused(now)
                         {
                             log_line(hook, &note);
@@ -6047,23 +6275,13 @@ unsafe fn tick(
             }
             continue;
         }
-        // One packet is one thing to copy: between two of them the puppet walks,
-        // or the car drives, on its own, so nothing is touched.
-        let fresh = puppet.last_p != peer.p || puppet.last_h != peer.h;
-        if fresh {
-            puppet.last_p = peer.p;
-            puppet.last_h = peer.h;
-            // A new position starts a new segment: the one being walked is over
-            // here, and the frame sits at the head of the next.
-            puppet.glide.packet(peer.p, peer.h, now);
-        }
         if fresh || now >= puppet.checked {
             puppet.checked = now + Duration::from_millis(1000);
             if !unsafe { exists(hook, puppet.entity) } {
                 if let Some(car) = puppet.ride.take() {
                     unsafe { delete(hook, car) };
                 }
-                unsafe { drop_guide(hook, Entity::default(), puppet.guide.take()) };
+                unsafe { leave_guide(hook, Entity::default(), puppet) };
                 puppet.entity = Entity::default();
                 continue;
             }
@@ -6075,6 +6293,10 @@ unsafe fn tick(
         }
         // The gun this player is carrying, in the puppet's hands: what is
         // pointed at you across the street is what their game says is there.
+        if peer.vehicle.is_none() {
+            puppet.ride_said = 0;
+            leave_ride(puppet);
+        }
         if peer.gun.w != puppet.gun && now >= puppet.gun_at {
             puppet.gun_at = now + Duration::from_secs(4);
             if unsafe { arm_puppet(hook, spawner, puppet.entity, peer.gun.w) } {
@@ -6087,26 +6309,80 @@ unsafe fn tick(
         }
         // LinkoArts: the player reloads: so does the double.
         unsafe { world_sync::reload(hook, cfg, &mut puppet.sync, puppet.entity, peer.gun.rl) };
-        // LinkoArts: an RP player knocked out lies where they fell (`crate::rp`), checked again
-        // now and then (a double made anew stands).
-        if crate::rp::is_peer_down(uid) {
-            if puppet.sync.lying.is_none_or(|at| now >= at) {
-                if puppet.sync.lying.is_none() {
-                    puppet.stride = None;
-                    unsafe { drop_guide(hook, puppet.entity, puppet.guide.take()) };
-                    unsafe { place(hook, puppet.entity, peer.p) };
-                    log_line(hook, &format!("rp: {} lies knocked out", peer.name));
+        // LinkoArts: an RP player knocked out lies where their own game has them (`crate::downed`),
+        // frozen and held on their packets' spot: slid, carried off or pushed, both games have the
+        // body in one place. (In a car's seat, a medic's, they sit there as any passenger.)
+        if crate::rp::is_peer_down(uid) && peer.seat.is_none() {
+            let lies = puppet.play.foot().unwrap_or(Drawn { p: peer.p, h: peer.h, ..Drawn::default() });
+            let new = puppet.sync.laid != puppet.entity;
+            if new {
+                puppet.sync.laid = puppet.entity;
+                puppet.stride = None;
+                puppet.passenger_of = None;
+                unsafe {
+                    leave_guide(hook, puppet.entity, puppet);
+                    out_of_ride(hook, puppet);
+                    place(hook, puppet.entity, lies.p);
+                    set_heading(hook, puppet.entity, lies.h);
+                    let [a, b] = puppet.entity.cells();
+                    call(hook, id::SET_PED_CAN_RAGDOLL, &[a, b, 1]);
+                    puppet.sync.lying = Some(rp_act::lie_down(hook, puppet.entity, now));
                 }
-                if puppet.sync.lying.is_none() || !unsafe { rp_act::lying(hook, puppet.entity) } {
-                    unsafe { rp_act::lie_down(hook, puppet.entity) };
+                puppet.ride_model = 0;
+                log_line(hook, &format!("rp: {} lies knocked out at {:.1} {:.1} {:.1}", peer.name, lies.p[0], lies.p[1], lies.p[2]));
+                puppet.sync.hold = Default::default();
+            } else if puppet.sync.lying.is_some_and(|l| l.done()) || distance(unsafe { coords(hook, puppet.entity) }, lies.p) > 2.5 {
+                // (While it lies down the scenario moves it, as it moved its player.)
+                use crate::downed::Way;
+                let going = lies.v.iter().any(|v| v.abs() > 0.1);
+                let was = puppet.sync.hold.way();
+                let way = puppet.sync.hold.next(unsafe { coords(hook, puppet.entity) }, lies.p, going, now);
+                if puppet.sync.hold.way() != was {
+                    log_line(hook, &format!("rp: {}'s body did not follow ({was:?}): now {:?}", peer.name, puppet.sync.hold.way()));
                 }
-                puppet.sync.lying = Some(now + Duration::from_secs(2));
+                unsafe {
+                    match way {
+                        None if puppet.sync.hold.way() == Way::Loose && !going && puppet.sync.lying.is_some_and(|l| l.may_freeze()) => freeze(hook, puppet.entity, true),
+                        None => {}
+                        Some(Way::Kept) => place_walking(hook, puppet.entity, lies.p),
+                        Some(Way::Loose) => {
+                            freeze(hook, puppet.entity, false);
+                            place_walking(hook, puppet.entity, lies.p);
+                        }
+                        Some(Way::Again) => {
+                            freeze(hook, puppet.entity, false);
+                            place(hook, puppet.entity, lies.p);
+                            set_heading(hook, puppet.entity, lies.h);
+                            puppet.sync.lying = Some(rp_act::lie_down(hook, puppet.entity, now));
+                        }
+                    }
+                }
+            }
+            (puppet.p, puppet.h) = (lies.p, lies.h);
+            if let Some(lay) = &mut puppet.sync.lying
+                && lay.due(now)
+            {
+                unsafe { rp_act::see_lying(hook, puppet.entity, lay, &peer.name, now) };
+                // (Frozen on its feet it would stay on them; one followed loose, when its body rests.)
+                if lay.may_freeze() && (puppet.sync.hold.way() != crate::downed::Way::Loose || !lies.v.iter().any(|v| v.abs() > 0.1)) {
+                    unsafe { freeze(hook, puppet.entity, true) };
+                }
             }
             continue;
         }
+        // LinkoArts: an emote this player plays, on their double where it stands (`emote_act`).
+        if peer.vehicle.is_none() && peer.seat.is_none() && unsafe { emote_act::double(hook, uid, puppet, now) } {
+            continue;
+        }
         if puppet.sync.lying.take().is_some() {
-            unsafe { rp_act::get_up(hook, puppet.entity) };
-            puppet.glide = Glide::new(peer.p, peer.h, now);
+            puppet.sync.laid = Entity::default();
+            unsafe {
+                freeze(hook, puppet.entity, false);
+                rp_act::get_up(hook, puppet.entity);
+                let [a, b] = puppet.entity.cells();
+                call(hook, id::SET_PED_CAN_RAGDOLL, &[a, b, 0]);
+            }
+            puppet.settle = true;
         }
         if puppet.name != peer.name {
             puppet.name = peer.name.clone();
@@ -6116,8 +6392,8 @@ unsafe fn tick(
         if let Some(seat) = &peer.seat {
             let car = if !my_name.is_empty() && seat.o == my_name { own_car } else { cars.get(&seat.o).copied() };
             if let Some(car) = car.filter(|&car| unsafe { exists(hook, car) }) {
-                if let Some(old) = puppet.ride.take() {
-                    unsafe { delete(hook, old) };
+                if puppet.ride.is_some() {
+                    unsafe { out_of_ride(hook, puppet) };
                     puppet.ride_model = 0;
                 }
                 if puppet.passenger_of.as_deref() != Some(seat.o.as_str()) {
@@ -6134,7 +6410,7 @@ unsafe fn tick(
                     }
                 }
                 puppet.stride = None;
-                unsafe { drop_guide(hook, puppet.entity, puppet.guide.take()) };
+                unsafe { leave_guide(hook, puppet.entity, puppet) };
                 continue;
             }
         }
@@ -6142,43 +6418,42 @@ unsafe fn tick(
             // Out of the other player's car: back on its feet where the packet says.
             let [a, b] = puppet.entity.cells();
             unsafe { call(hook, id::CLEAR_PED_TASKS_IMMEDIATELY, &[a, b, 0, 0]) };
-            puppet.glide = Glide::new(peer.p, peer.h, now);
+            puppet.settle = true;
             log_line(hook, &format!("passenger: {} got out", peer.name));
         }
         if let Some(ride) = peer.vehicle {
             // This player is in a car: the car is what moves and the puppet
             // rides in it, so the other side sees a car drive up rather than
             // a pedestrian running after one.
-            if ride.m != 0 && puppet.ride_model != ride.m {
+            if ride.m != 0 && puppet.ride_said != ride.m {
+                puppet.ride_said = ride.m;
                 log_line(
                     hook,
                     &format!("{} is in a car 0x{:016X}", peer.name, ride.m),
                 );
             }
             let along = unsafe {
-                ride_along(hook, cfg, &mut neighbourhood.stream, spawner, puppet, ride, dt, now)
+                ride_along(hook, cfg, &mut neighbourhood.stream, spawner, puppet, ride, now)
             };
             if along {
                 // Seated: whatever walk it was on ended at the door, and the
                 // guide it followed is no use in a car.
                 puppet.stride = None;
-                unsafe { drop_guide(hook, puppet.entity, puppet.guide.take()) };
+                unsafe { leave_guide(hook, puppet.entity, puppet) };
                 continue;
             }
             // The car's model never streamed (a peer's game may name one this
             // build does not have): fall through and draw them on foot.
-            if let Some(car) = puppet.ride.take() {
-                unsafe { delete(hook, car) };
-            }
+            unsafe { out_of_ride(hook, puppet) };
             puppet.ride_model = 0;
-            puppet.glide = Glide::new(peer.p, peer.h, now);
+            puppet.settle = true;
         }
-        if let Some(car) = puppet.ride.take() {
+        if puppet.ride.is_some() {
             // Out of the car: it is not ours any more, and the ped is back on
             // its own feet wherever the packet says.
-            unsafe { delete(hook, car) };
+            unsafe { out_of_ride(hook, puppet) };
             puppet.ride_model = 0;
-            puppet.glide = Glide::new(peer.p, peer.h, now);
+            puppet.settle = true;
         }
         // Between two packets the puppet walks the segment they describe, one
         // frame at a time: no placement is left to a whole packet's worth of
@@ -6187,7 +6462,8 @@ unsafe fn tick(
         // what read as a teleport: the engine's task starts after the packet's
         // position is already stale, and a task that never finishes is only
         // corrected by a placement -- which is a jump.
-        let (goal, goal_h) = puppet.glide.sample(now);
+        let drawn = puppet.play.foot().unwrap_or(Drawn { p: peer.p, h: peer.h, cut: true, ..Drawn::default() });
+        let (goal, goal_h) = (drawn.p, drawn.h);
         // One placement per frame, on the segment the last two packets
         // describe: that is what reads as a walk instead of a jump, and it
         // stays.  What it lacked is legs.  The two earlier attempts at a walk
@@ -6201,22 +6477,15 @@ unsafe fn tick(
         // task is the long one, given once and re-aimed only when the peer
         // turns or changes pace, and the placement keeps it (`carry_walking`):
         // the task plays the gait, the placement keeps the spot.
-        if peer.seen != puppet.heard {
-            // A packet landed, whether or not it moved the peer.  The glide is
-            // only shown the ones that did, so it never learns of a stop: its
-            // last segment stays a walking one.  The pacer is shown them all.
-            puppet.heard = peer.seen;
-            puppet.pacer.heard(peer.p, peer.seen);
-        }
         let going = puppet.pacer.pace(now);
-        let velocity = puppet.glide.velocity();
+        let velocity = drawn.v;
         // The automatic way (`gait=11`, in the settings or the legs test's
         // tour) puts each double on the way it has found for it.
         let asked = mode;
         let mode = if asked == legs::AUTO { puppet.auto.mode() } else { asked };
         // Set when the ped must be put on its spot whether or not that spot
         // has moved: its legs may have carried it off.
-        let mut settle = false;
+        let mut settle = std::mem::take(&mut puppet.settle) || drawn.cut;
         if puppet.mode != mode {
             // Another way of giving a double legs (the legs test moves on):
             // what the last one left on the ped goes first, its guide too.
@@ -6225,7 +6494,7 @@ unsafe fn tick(
                 if matches!(puppet.mode, 2 | 3 | 13 | 16) {
                     force_motion(hook, puppet.entity, id::MOTION_IDLE);
                 }
-                drop_guide(hook, puppet.entity, puppet.guide.take());
+                leave_guide(hook, puppet.entity, puppet);
             }
             puppet.stride = None;
             puppet.mode = mode;
@@ -6283,7 +6552,7 @@ unsafe fn tick(
                                     || flat(goal, stride.to) < STRIDE_LEFT)
                         }
                     };
-                    if due && let Some(ahead) = puppet.glide.carrot(STRIDE_AHEAD) {
+                    if due && let Some(ahead) = crate::glide::carrot(&drawn, STRIDE_AHEAD) {
                         unsafe {
                             if puppet.stride.is_none() {
                                 keep_task(hook, puppet.entity);
@@ -6428,15 +6697,16 @@ unsafe fn tick(
             return true;
         }
         unsafe {
-            drop_guide(hook, puppet.entity, puppet.guide.take());
+            leave_guide(hook, puppet.entity, puppet);
             delete(hook, puppet.entity);
             if let Some(car) = puppet.ride {
                 delete(hook, car);
             }
         }
         if let Some((pending, _)) = puppet.pending.take() {
-            ORPHANS.with(|o| o.borrow_mut().push(pending));
+            leave_create(pending);
         }
+        leave_ride(puppet);
         false
     });
 
@@ -6463,35 +6733,58 @@ unsafe fn tick(
     }
     // LinkoArts: the server put this player on a floor to be waited for (a home's rooms, its door).
     unsafe { enter_act::tick(hook, ped, now) };
+    // LinkoArts: the RP's public buildings: their places open, their doors (`crate::halls`).
+    if let Ok(mut halls) = HALLS.lock() {
+        unsafe { halls.get_or_insert_with(Default::default).tick(hook, ped, now) };
+    }
     if !shared.previewing() {
         // LinkoArts: none over larp's windows or the game's map (`crate::cover`).
-        if !crate::cover::covered() {
-            unsafe { name_tags(hook, &peers, puppets) };
+        // On an RP server nothing of it before the way in, nor over a veil (`crate::entry`).
+        let open = !crate::rp::is_rp() || crate::entry::open(now);
+        if open && !crate::cover::covered() {
+            if let Ok(mut tags) = TAGS.lock() {
+                unsafe { tags.get_or_insert_with(Default::default).tick(hook, &peers, puppets, now) };
+            }
             if let Ok(mut ranks) = RANKS.lock() {
                 unsafe { ranks.get_or_insert_with(Default::default).tick(hook, ped, &peers, puppets, now) };
             }
         }
         // LinkoArts: the RP places: rings, signs, the key to hold, the shift's waypoint.
-        if let Ok(mut places) = PLACES.lock() {
+        if open && let Ok(mut places) = PLACES.lock() {
+            crate::places::set_use_key(&cfg.use_key);
             unsafe { places.get_or_insert_with(Default::default).tick(hook, ped, now) };
         }
         // LinkoArts: the RP server's fires: the game's own flames, the engine's water.
-        if let Ok(mut fires) = FIRES.lock() {
+        if open && let Ok(mut fires) = FIRES.lock() {
             unsafe { fires.get_or_insert_with(Default::default).tick(hook, ped, now) };
         }
     }
+    if !shared.previewing()
+        && let Ok(mut cuffs) = CUFFS.lock()
+    {
+        unsafe { cuffs.get_or_insert_with(Default::default).tick(hook, cfg, ped, puppets, &shared.self_uid(), now) };
+    }
+    if let Ok(mut colleagues) = COLLEAGUES.lock() {
+        unsafe { colleagues.get_or_insert_with(Default::default).tick(hook, cfg, puppets, now) };
+    }
+    // LinkoArts: the emote wheel, this player's emote, dancing along (`emote_act`).
+    if !shared.previewing()
+        && let Ok(mut emotes) = EMOTES.lock()
+    {
+        unsafe { emotes.get_or_insert_with(Default::default).tick(hook, cfg, ped, puppets, &shared.self_uid(), now) };
+    }
     if let Ok(mut convoy) = CONVOY.lock() {
-        unsafe { convoy.get_or_insert_with(Default::default).tick(hook, ped, puppets, now) };
+        unsafe { convoy.get_or_insert_with(Default::default).tick(hook, cfg, ped, puppets, now) };
     }
     if let Ok(mut ems) = EMS.lock() {
-        unsafe { ems.get_or_insert_with(Default::default).tick(hook, ped, now) };
+        unsafe { ems.get_or_insert_with(Default::default).tick(hook, cfg, ped, now) };
     }
     part_done(12, &mut part_at);
     if !shared.previewing() {
         unsafe { hud(hook, shared) };
     }
     part_done(13, &mut part_at);
-    if cfg.outfit_sync {
+    if crate::peer_looks::synced(cfg.outfit_sync) {
         unsafe { dresser.tick(hook, shared, ped, puppets, &peers, now) };
         part_done(14, &mut part_at);
         unsafe { dresser.shaper.tick(hook, shared, puppets, &peers, now) };
@@ -6915,10 +7208,10 @@ impl Shaper {
         let mut walked = false;
         for (uid, peer) in peers {
             let Some(puppet) = puppets.get(uid) else { continue };
-            if !puppet.entity.valid() || puppet.ride.is_some() || (peer.model != 0 && puppet.model != peer.model) {
+            if !puppet.entity.valid() || !in_own_body(uid, peer, puppet) {
                 continue;
             }
-            let shape = shared.peer_shape(uid).unwrap_or_default();
+            let shape = crate::peer_looks::shape(uid, shared.peer_shape(uid)).unwrap_or_default();
             let entry = self.copies.entry(uid.clone()).or_default();
             if entry.entity != puppet.entity {
                 *entry = Shaped { entity: puppet.entity, since: Some(now), ..Shaped::default() };
@@ -7172,10 +7465,26 @@ unsafe extern "C" fn face_step(skel: u64) {
         }
         let before: Vec<crate::face::Pose> = set.slots.iter().map(|s| unsafe { pose_at(buf, s.slot) }).collect();
         unsafe { run_prior(skel) };
+        let mut wrote = false;
         for (s, b) in set.slots.iter().zip(&before) {
             if let Ok(mut st) = s.state.try_lock() {
-                st.1.observe(b, &unsafe { pose_at(buf, s.slot) });
+                let after = unsafe { pose_at(buf, s.slot) };
+                st.1.observe(b, &after);
+                // The saved face, on the bones the editor leaves alone.
+                if !s.bone.still()
+                    && !st.1.edited()
+                    && let Some(out) = st.0.apply(&after, &s.bone)
+                {
+                    unsafe { pose_put(buf, s.slot, &out) };
+                    // What it holds now is ours, not a pose of the game's.
+                    st.1.observe_put(&out);
+                    wrote = true;
+                }
             }
+        }
+        let update = SKEL_UPDATE.load(Ordering::Acquire);
+        if wrote && update != 0 {
+            unsafe { std::mem::transmute::<u64, FnSkelUpdate>(update)(skel) };
         }
         return;
     }
@@ -7479,8 +7788,9 @@ impl Facer {
             self.hook = unsafe { registered_hook(base) }.unwrap_or(0);
         }
         let faces: Vec<(String, u64, crate::face::Face)> =
-            copies.iter().map(|(uid, ped)| (uid.clone(), *ped, shared.peer_face(uid).unwrap_or_default())).collect();
-        if self.hook == 0 && !self.hook_tried && faces.iter().any(|(_, _, f)| !f.bones.is_empty()) {
+            copies.iter().map(|(uid, ped)| (uid.clone(), *ped, crate::peer_looks::face(uid, shared.peer_face(uid)).unwrap_or_default())).collect();
+        let saved = shared.saved_face();
+        if self.hook == 0 && !self.hook_tried && (!saved.bones.is_empty() || faces.iter().any(|(_, _, f)| !f.bones.is_empty())) {
             self.hook_tried = true;
             match unsafe { install_hook(base) } {
                 Ok(at) => {
@@ -7502,14 +7812,18 @@ impl Facer {
             && let Some(skel) = unsafe { skeleton_of(base, image_end, me) }
         {
             let slots = unsafe { slots_of(index, skel, &ids) };
-            key.push((skel.0, skel.2, true, slots.len() as u64));
+            key.push((skel.0, skel.2, true, slots.len() as u64 ^ saved.fold()));
             sets.push(FaceSkel {
                 skel: skel.0,
                 slots_in_pose: skel.2,
                 mine: true,
                 slots: slots
                     .into_iter()
-                    .map(|(id, slot)| FaceSlot { slot, bone: crate::face::Bone { id, t: [0.0; 3], s: [1.0; 3] }, state: Mutex::default() })
+                    .map(|(id, slot)| {
+                        let plain = crate::face::Bone { id, t: [0.0; 3], s: [1.0; 3] };
+                        let bone = saved.bones.iter().find(|b| b.id == id).copied().unwrap_or(plain);
+                        FaceSlot { slot, bone, state: Mutex::default() }
+                    })
                     .collect(),
             });
         }
@@ -7992,14 +8306,25 @@ struct Dressed {
     since: Option<Instant>,
     /// The list it was last dressed in (0: none).
     fold: u64,
-    /// Failed tries for the list it is being dressed in, and when to try again.
-    tries: u8,
-    tries_fold: u64,
+    /// The failed tries and the passes for the list it is being dressed in, and when to try again.
+    rounds: crate::outfit::Rounds,
     next: Option<Instant>,
-    /// When its worn list is read back, the keys it should have, and the passes so far.
+    /// When its worn list is read back, and the keys it should have.
     check_at: Option<Instant>,
     wanted: Vec<u64>,
-    passes: u8,
+    /// The pieces the game would not take the last time (`crate::outfit::refused`).
+    refused: Vec<u64>,
+    /// Since when the base their pieces come with is waited for.
+    base_since: Option<Instant>,
+    /// Hidden until its clothes are on (`crate::peer_looks::shown`): since when; when they went on.
+    bare: Option<Instant>,
+    on_at: Option<Instant>,
+}
+
+/// Whether a player's double is made of the model they are (or says none).
+fn in_own_body(uid: &str, peer: &crate::share::Peer, puppet: &Puppet) -> bool {
+    let body = crate::peer_looks::body(uid, peer.model);
+    body == 0 || puppet.model == body
 }
 
 /// A dressing under way: the outfit made for it, waiting for its items to be in.
@@ -8009,6 +8334,8 @@ struct DressJob {
     handle: u32,
     fold: u64,
     wanted: Vec<u64>,
+    /// Put on without some pieces the game would not take: they are asked for again later.
+    short: bool,
     since: Instant,
 }
 
@@ -8025,7 +8352,13 @@ struct Dresser {
     bodies: Option<Option<BodyFns>>,
     bodies_seen: std::collections::HashSet<u64>,
     copies: HashMap<String, Dressed>,
+    /// The bases asked for (`base_ready`), and when each is asked for again.
+    bases: HashMap<u64, Instant>,
+    /// The clothes kept wait for the hero and the base look they go on.
+    base_wait: crate::dressing::Wait,
     job: Option<DressJob>,
+    /// The slot of each item asked about (`OUTFIT_SLOT`).
+    slots: HashMap<u32, u32>,
     /// The bodies' shapes, alongside the clothes.
     shaper: Shaper,
     /// LinkoArts: a new look seen before it is kept (`crate::preview`, `preview_cam`).
@@ -8050,7 +8383,27 @@ const DRESS_SETTLE: Duration = Duration::from_millis(800);
 const DRESS_TIMEOUT: Duration = Duration::from_secs(8);
 const DRESS_CHECK: Duration = Duration::from_millis(1500);
 const DRESS_PASSES: u8 = 3;
+/// This player's own clothes are looked at again this long after they were on: Kerosene's watcher
+/// looks once a second and puts its look back at most every 3 s (`crate::outfit::Rounds::later`).
+const DRESS_LATER: Duration = Duration::from_secs(5);
 const DRESS_TRIES: u8 = 3;
+/// A copy waits this long for its player's base to be in memory, then is dressed without it.
+const DRESS_BASE: Duration = Duration::from_secs(6);
+
+/// Whether the model `key` is in memory, asked for (and so held) when it was not asked for yet or
+/// has gone. The game knows a character's own pieces only while that character's model is in memory:
+/// without it `OUTFIT_ADD` refuses each of them (23.12: 29 of 44, the copy stayed in Lucia's own).
+/// Not let go of again, as every model of this mod: the bases are the few of the server's list.
+unsafe fn base_ready(bases: &mut HashMap<u64, Instant>, hook: &Hook, key: u64, now: Instant) -> bool {
+    let loaded = unsafe { cell(hook, id::HAS_MODEL_LOADED, &[key]) } & 0xFF != 0;
+    let first = !bases.contains_key(&key);
+    let ask = bases.entry(key).or_insert(now);
+    if first || (!loaded && now >= *ask) {
+        *ask = now + Duration::from_secs(1);
+        unsafe { call(hook, id::REQUEST_MODEL, &[key, 0]) };
+    }
+    loaded
+}
 
 impl Dresser {
     #[allow(clippy::too_many_arguments)]
@@ -8074,6 +8427,7 @@ impl Dresser {
                         self.mine = fold;
                         log_line(hook, &format!("outfit: we wear {} items", keys.len()));
                     }
+                    crate::uniform::wearing(crate::lead::now(), &keys);
                     shared.set_local_outfit(keys);
                 }
                 None => {
@@ -8085,6 +8439,28 @@ impl Dresser {
             }
         }
         self.copies.retain(|uid, _| uid == SELF_COPY || peers.iter().any(|(u, _)| u == uid));
+        // A new double the server told of is hidden until its clothes are on.
+        for (uid, puppet) in peers.iter().filter_map(|(uid, _)| Some((uid, puppets.get(uid)?))) {
+            if !puppet.entity.valid() || uid.starts_with("legs-test-") {
+                continue;
+            }
+            let [a, b] = puppet.entity.cells();
+            let entry = self.copies.entry(uid.clone()).or_default();
+            if entry.ped != puppet.entity {
+                *entry = Dressed { ped: puppet.entity, since: Some(now), ..Dressed::default() };
+                if crate::peer_looks::known(uid) && !matches!(self.request, Some(None)) {
+                    entry.bare = Some(now);
+                    unsafe { call(hook, id::SET_ENTITY_VISIBLE, &[a, b, 0]) };
+                }
+            } else if let Some(at) = entry.bare
+                && crate::peer_looks::shown(now.duration_since(at), entry.on_at.map(|on| now.duration_since(on)))
+            {
+                entry.bare = None;
+                unsafe { call(hook, id::SET_ENTITY_VISIBLE, &[a, b, 1]) };
+                let how = if entry.on_at.is_some() { "dressed" } else { "not dressed in time, as the game made it" };
+                log_line(hook, &format!("outfit: {uid}'s copy shown after {:.1} s ({how})", now.duration_since(at).as_secs_f32()));
+            }
+        }
         // The dressing under way.
         if let Some(job) = self.job.take() {
             let entry = self.copies.entry(job.uid.clone()).or_default();
@@ -8098,17 +8474,19 @@ impl Dresser {
                 let [a, b] = job.ped.cells();
                 let put = unsafe { cell(hook, id::OUTFIT_APPLY, &[a, b, rid[0], rid[1], 0]) } & 0xFF != 0;
                 unsafe { outfit_release(hook, job.handle) };
-                entry.fold = job.fold;
+                // Short of some pieces: this player is left at that, a copy is tried again (`next`).
+                entry.fold = if job.short && job.uid != SELF_COPY { 0 } else { job.fold };
                 entry.wanted = job.wanted;
                 entry.check_at = Some(now + DRESS_CHECK);
-                if !put {
+                if put {
+                    entry.on_at = Some(now);
+                } else {
                     log_line(hook, "outfit: the game would not put a player's clothes on");
                 }
             } else if now.duration_since(job.since) > DRESS_TIMEOUT {
                 unsafe { outfit_release(hook, job.handle) };
-                entry.tries = entry.tries.saturating_add(1);
-                entry.tries_fold = job.fold;
-                entry.next = Some(now + Duration::from_secs(3));
+                entry.rounds.failed();
+                entry.next = Some(now + crate::peer_looks::dress_again(entry.rounds.tries));
                 log_line(hook, &format!("outfit: a player's {} items did not load in time", job.wanted.len()));
             } else {
                 self.job = Some(job);
@@ -8122,17 +8500,36 @@ impl Dresser {
                 continue;
             }
             entry.check_at = None;
-            let Some(have) = (unsafe { worn(hook, entry.ped) }) else { continue };
+            let Some(have) = (unsafe { worn(hook, entry.ped) }) else {
+                // Not to be read this moment: looked at again, or its clothes would count as on.
+                if entry.rounds.again(DRESS_PASSES) {
+                    entry.check_at = Some(now + DRESS_CHECK);
+                }
+                continue;
+            };
             let have: Vec<u64> = have.iter().map(|w| w.key).collect();
             let miss = crate::outfit::missing(&entry.wanted, &have);
-            if miss > 0 && entry.passes + 1 < DRESS_PASSES {
-                entry.passes += 1;
+            // Looked at later: a piece or two the player changed since is theirs to change.
+            let changed = uid == SELF_COPY && entry.rounds.is_late() && !crate::outfit::undone(miss, entry.wanted.len());
+            if miss > 0 && !changed && entry.rounds.again(DRESS_PASSES) {
                 entry.fold = 0;
                 log_line(hook, &format!("outfit: {miss} of {} items missing on {uid}'s copy: dressing it again", entry.wanted.len()));
             } else {
                 log_line(hook, &format!("outfit: {uid}'s copy dressed ({} of {} items)", entry.wanted.len() - miss, entry.wanted.len()));
+                if miss > 0 && !changed {
+                    let gone: Vec<u64> = entry.wanted.iter().copied().filter(|k| !have.contains(k)).collect();
+                    log_line(hook, &format!("outfit: left as it is; not on it: {}", crate::outfit::some(&gone)));
+                }
                 if uid == SELF_COPY {
+                    if miss == 0 && entry.rounds.later() {
+                        entry.check_at = Some(now + DRESS_LATER);
+                        return;
+                    }
                     shared.restored_outfit(entry.fold);
+                    crate::uniform::own_back();
+                    // The same clothes may be asked for again (the next shift's end).
+                    entry.fold = 0;
+                    entry.rounds = crate::outfit::Rounds::default();
                 }
             }
             return;
@@ -8143,19 +8540,30 @@ impl Dresser {
         }
         // LinkoArts: the character saved on a LinkoArts server goes on this player first
         // (`crate::account`), then each copy gets its player's clothes.
-        let mine = shared.restore_outfit().filter(|keys| me.valid() && !keys.is_empty()).map(|keys| (SELF_COPY.to_string(), me, keys));
-        let theirs = peers.iter().filter_map(|(uid, peer)| {
-            let puppet = puppets.get(uid)?;
-            if !puppet.entity.valid() || puppet.ride.is_some() {
-                return None;
-            }
-            // A copy drawn in another body (the player's model would not load) is left as it is.
-            if peer.model != 0 && puppet.model != peer.model {
-                return None;
-            }
-            let keys = shared.peer_outfit(uid)?;
-            (!keys.is_empty()).then(|| (uid.clone(), puppet.entity, keys))
-        });
+        // After the hero's swap and the base look, which would take them off again (`crate::dressing`).
+        let mine = shared
+            .restore_outfit()
+            .filter(|keys| me.valid() && !keys.is_empty())
+            .filter(|_| self.base_wait.over(crate::dressing::base_going(), now))
+            .map(|keys| (SELF_COPY.to_string(), me, keys));
+        // In a car as on foot; the nearest first (one is dressed at a time).
+        let at = if me.valid() { unsafe { coords(hook, me) } } else { [0.0; 3] };
+        let slots = &mut self.slots;
+        let mut slot_of = |item: u32| *slots.entry(item).or_insert_with(|| unsafe { cell(hook, id::OUTFIT_SLOT, &[u64::from(item)]) } as u32);
+        let mut theirs: Vec<(f32, (String, Entity, Vec<u64>))> = peers
+            .iter()
+            .filter_map(|(uid, peer)| {
+                let puppet = puppets.get(uid)?;
+                // A copy still in another body is left as it is: it is being made anew.
+                if !puppet.entity.valid() || !in_own_body(uid, peer, puppet) {
+                    return None;
+                }
+                let keys = crate::peer_looks::clothes(uid, shared.peer_outfit(uid), &mut slot_of)?;
+                (!keys.is_empty()).then(|| (distance(at, puppet.p), (uid.clone(), puppet.entity, keys)))
+            })
+            .collect();
+        theirs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let theirs = theirs.into_iter().map(|(_, one)| one);
         for (uid, ped, keys) in mine.into_iter().chain(theirs) {
             let uid = &uid;
             let fold = crate::outfit::fold(&keys);
@@ -8164,21 +8572,30 @@ impl Dresser {
                 *entry = Dressed { ped, since: Some(now), ..Dressed::default() };
             }
             // This player dressed in it already, or given up on: nothing left to put on.
-            if uid == SELF_COPY && ((entry.fold == fold && entry.check_at.is_none()) || (entry.tries_fold == fold && entry.tries >= DRESS_TRIES)) {
+            if uid == SELF_COPY && ((entry.fold == fold && entry.check_at.is_none()) || (entry.rounds.of(fold) && entry.rounds.tries >= DRESS_TRIES)) {
                 shared.restored_outfit(fold);
+                crate::uniform::own_back();
+                entry.fold = 0;
+                entry.rounds = crate::outfit::Rounds::default();
                 continue;
             }
             if entry.fold == fold
                 || entry.check_at.is_some()
                 || entry.since.is_some_and(|at| now < at + DRESS_SETTLE)
                 || entry.next.is_some_and(|at| now < at)
-                || (entry.tries_fold == fold && entry.tries >= DRESS_TRIES)
             {
                 continue;
             }
-            if entry.tries_fold != fold {
-                entry.tries = 0;
-                entry.passes = 0;
+            if !entry.rounds.of(fold) {
+                entry.rounds = crate::outfit::Rounds::new(fold);
+                entry.refused.clear();
+                entry.base_since = None;
+            }
+            // Their pieces are known to the game only with their base in memory.
+            let base = if uid == SELF_COPY { None } else { crate::peer_looks::base(uid) };
+            let base_in = base.is_none_or(|key| unsafe { base_ready(&mut self.bases, hook, key, now) });
+            if !base_in && now.duration_since(*entry.base_since.get_or_insert(now)) < DRESS_BASE {
+                continue;
             }
             let request = *self.request.get_or_insert_with(|| {
                 let found = unsafe { outfit_request_fn() };
@@ -8204,95 +8621,53 @@ impl Dresser {
             let Some(h) = (unsafe { outfit_create(hook) }) else { return };
             let [a, b] = ped.cells();
             unsafe { call(hook, id::OUTFIT_BODY, &[a, b, u64::from(h)]) };
-            let mut wanted = Vec::new();
+            let mut asked = Vec::new();
             for key in &keys {
                 let slot = unsafe { cell(hook, id::OUTFIT_SLOT, &[*key & 0xFFFF_FFFF]) } as u32;
                 if slot != 0 {
-                    unsafe { call(hook, id::OUTFIT_ADD, &[u64::from(h), *key]) };
-                    wanted.push(*key);
+                    asked.push((*key, unsafe { cell(hook, id::OUTFIT_ADD, &[u64::from(h), *key]) } & 0xFF != 0));
                 }
             }
+            let on: Vec<u64> = unsafe { worn(hook, ped) }.unwrap_or_default().iter().map(|w| w.key).collect();
+            let refused = crate::outfit::refused(&asked, &on);
+            let short = !refused.is_empty();
+            if short {
+                // Their bodies were not to be read either: looked up again with the next try.
+                refused.iter().for_each(|k| {
+                    self.bodies_seen.remove(k);
+                });
+                entry.rounds.failed();
+                entry.next = Some(now + crate::peer_looks::dress_again(entry.rounds.tries));
+                let news = refused.len() != entry.refused.len();
+                if news {
+                    let of = match base {
+                        Some(key) => format!("; their base {key:016X} is {}in memory", if base_in { "" } else { "not " }),
+                        None => String::new(),
+                    };
+                    let who = if uid == SELF_COPY { "our own" } else { uid.as_str() };
+                    log_line(hook, &format!("outfit: the game would not take {} of {} items for {who}{of}: {}", refused.len(), asked.len(), crate::outfit::some(&refused)));
+                }
+                entry.refused = refused;
+                // Half a look is put on only when the rest does not come, and once.
+                if !(entry.rounds.tries == DRESS_TRIES || (news && entry.rounds.tries > DRESS_TRIES)) {
+                    unsafe { outfit_release(hook, h) };
+                    return;
+                }
+            }
+            let wanted: Vec<u64> = asked.iter().map(|(k, _)| *k).filter(|k| !short || !entry.refused.contains(k)).collect();
             let done = [0u64; 4];
             let failed = [0u64; 4];
-            let asked = unsafe { request(h, OUTFIT_OWNER_SCRIPT, done.as_ptr(), failed.as_ptr()) };
-            if !asked {
+            let loading = unsafe { request(h, OUTFIT_OWNER_SCRIPT, done.as_ptr(), failed.as_ptr()) };
+            if !loading {
                 unsafe { outfit_release(hook, h) };
-                entry.tries = entry.tries.saturating_add(1);
-                entry.tries_fold = fold;
-                entry.next = Some(now + Duration::from_secs(3));
+                entry.rounds.failed();
+                entry.next = Some(now + crate::peer_looks::dress_again(entry.rounds.tries));
                 return;
             }
-            self.job = Some(DressJob { uid: uid.clone(), ped, handle: h, fold, wanted, since: now });
+            self.job = Some(DressJob { uid: uid.clone(), ped, handle: h, fold, wanted, short, since: now });
             return;
         }
     }
-}
-
-/// How far away a player's name is still drawn, in metres.
-const NAME_RANGE: f32 = 150.0;
-
-/// LinkoArts: each player's name over the head of their double, smaller the farther away it
-/// is, and none for a double behind the camera, off the screen or out of range.
-unsafe fn name_tags(hook: &Hook, peers: &[(String, crate::share::Peer)], puppets: &HashMap<String, Puppet>) {
-    if !NAMES.load(Ordering::Relaxed) || peers.is_empty() {
-        return;
-    }
-    let me = unsafe { entity_of(hook, id::PLAYER_PED_ID, &[]) };
-    if !me.valid() {
-        return;
-    }
-    let at = unsafe { coords(hook, me) };
-    for (uid, peer) in peers {
-        let Some(puppet) = puppets.get(uid) else { continue };
-        if !puppet.entity.valid() {
-            continue;
-        }
-        // LinkoArts: on an RP server, the RP name and passport number the server gives.
-        let label = crate::rp::tag_of(uid).unwrap_or_else(|| tag_label(&peer.name));
-        if label.is_empty() {
-            continue;
-        }
-        let p = unsafe { coords(hook, puppet.entity) };
-        if p == [0.0; 3] {
-            continue;
-        }
-        let d = distance(at, p);
-        if d > NAME_RANGE {
-            continue;
-        }
-        let head = [p[0], p[1], p[2] + 1.10 + d * 0.006];
-        let Some((x, y)) = (unsafe { screen_of(hook, head) }) else { continue };
-        let (size, alpha) = tag_look(d, peer.alive);
-        unsafe {
-            text(hook, &label, x + 0.0012, y + 0.0016, size, alpha.min(0xB0), 1); // black, a shadow
-            text(hook, &label, x, y, size, (ink::TEXT & 0xFFFF_FF00) | alpha, 1);
-        }
-        // LinkoArts: a member's rank on duty, over their name (`ranks_act`).
-        let rows = unsafe { ranks_act::over_name(hook, uid, x, y, size, alpha) };
-        // LinkoArts: the player's stars, over their name.
-        let stars = crate::sync::stars(peer.gun.wl);
-        if !stars.is_empty() {
-            let up = y - size * 1.35 * (1.0 + rows);
-            unsafe {
-                text(hook, &stars, x + 0.0012, up + 0.0016, size, alpha.min(0xB0), 1);
-                text(hook, &stars, x, up, size, (ink::WARN & 0xFFFF_FF00) | alpha, 1);
-            }
-        }
-    }
-}
-
-/// The text size and opacity of a name `d` metres away: full up close, fading out towards
-/// [`NAME_RANGE`]; a dead player's name is dimmed.
-fn tag_look(d: f32, alive: bool) -> (f32, u32) {
-    let size = (0.0175 - d * 0.00004).clamp(0.0120, 0.0175);
-    let fade = if d <= NAME_RANGE * 0.6 { 1.0 } else { ((NAME_RANGE - d) / (NAME_RANGE * 0.4)).clamp(0.0, 1.0) };
-    let alpha = (fade * if alive { 255.0 } else { 140.0 }) as u32;
-    (size, alpha.max(1))
-}
-
-/// A player's name as the overlay can draw it: printable ASCII only, at most 20 characters.
-fn tag_label(name: &str) -> String {
-    name.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(20).collect::<String>().trim().to_string()
 }
 
 fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -8431,16 +8806,49 @@ mod ink {
     pub const WARN: u32 = 0xFFB65CFF;
     pub const BAD: u32 = 0xFF6E6EFF;
     /// LinkoArts RP's look (the server banner's): orange on black, the build's windows' own.
+    #[allow(dead_code)]
     pub const RP_ACCENT: u32 = 0xFF7A00FF;
+    #[allow(dead_code)]
     pub const RP_GLASS: u32 = 0x0B0B0CE0;
+    #[allow(dead_code)]
     pub const RP_INK: u32 = 0x0B0B0CFF;
 
     /// The accent and the glass of what the mod draws: the banner's on an RP server.
+    #[allow(dead_code)]
     pub fn accent() -> u32 {
         if crate::rp::is_rp() { RP_ACCENT } else { ACCENT }
     }
+    #[allow(dead_code)]
     pub fn glass() -> u32 {
         if crate::rp::is_rp() { RP_GLASS } else { GLASS }
+    }
+}
+
+/// What of the status line and the player list is drawn. The list goes with the line where that is on
+/// by default; on an RP server, where the line is hidden till its key, the list has its own key alone.
+fn hud_parts(rp: bool, line: bool, held: bool, covered: bool) -> (bool, bool) {
+    (line && !covered, held && (line || rp) && !covered)
+}
+
+unsafe fn strip_of(hook: &Hook, status: &crate::share::Status, left: f32, top: f32, edge: u32, detail: &str, tint: u32) {
+    unsafe {
+        rect(hook, left, top, STATUS_WIDTH, STATUS_HEIGHT, ink::GLASS);
+        rect(hook, left, top, 0.0032, STATUS_HEIGHT, edge);
+        rect(hook, left, top + STATUS_HEIGHT - 0.0012, STATUS_WIDTH, 0.0012, ink::LINE);
+        let y = top + (STATUS_HEIGHT - STATUS_SIZE) * 0.5;
+        text(hook, "MULTI", left + 0.016, y, STATUS_SIZE, ink::ACCENT, 0);
+        text(hook, detail, left + 0.080, y, STATUS_SIZE, tint, 0);
+        if status.connected && !status.node.is_empty() {
+            text(
+                hook,
+                &short_node(&status.node),
+                left + STATUS_WIDTH - 0.014,
+                y,
+                STATUS_SIZE - 0.002,
+                ink::MUTED,
+                2,
+            );
+        }
     }
 }
 
@@ -8460,7 +8868,8 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
         }
     }
     // LinkoArts: the strip is not drawn over larp's windows or the game's map (`crate::cover`).
-    if !HUD.load(Ordering::Relaxed) || crate::cover::covered() {
+    let (strip, list) = hud_parts(crate::rp::is_rp(), hud_switch().load(Ordering::Relaxed), list_held(), crate::cover::covered());
+    if !strip && !list {
         return;
     }
     let peers = shared.peers();
@@ -8478,27 +8887,11 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
     let (edge, detail, tint) = status_parts(&status, players, max);
     let left = (1.0 - STATUS_WIDTH) * 0.5;
     let top = 0.010;
-    unsafe {
-        rect(hook, left, top, STATUS_WIDTH, STATUS_HEIGHT, ink::GLASS);
-        rect(hook, left, top, 0.0032, STATUS_HEIGHT, edge);
-        rect(hook, left, top + STATUS_HEIGHT - 0.0012, STATUS_WIDTH, 0.0012, ink::LINE);
-        let y = top + (STATUS_HEIGHT - STATUS_SIZE) * 0.5;
-        text(hook, "MULTI", left + 0.016, y, STATUS_SIZE, ink::ACCENT, 0);
-        text(hook, &detail, left + 0.080, y, STATUS_SIZE, tint, 0);
-        if status.connected && !status.node.is_empty() {
-            text(
-                hook,
-                &short_node(&status.node),
-                left + STATUS_WIDTH - 0.014,
-                y,
-                STATUS_SIZE - 0.002,
-                ink::MUTED,
-                2,
-            );
-        }
+    if strip {
+        unsafe { strip_of(hook, &status, left, top, edge, &detail, tint) };
     }
 
-    if !list_held() {
+    if !list {
         return;
     }
 
@@ -8510,7 +8903,7 @@ unsafe fn hud(hook: &Hook, shared: &Shared) {
     let mut names: Vec<(&str, bool, u8)> = Vec::with_capacity(players);
     names.push(("you", true, mine));
     names.extend(peers.iter().map(|(_, peer)| (peer.name.as_str(), false, peer.gun.wl)));
-    let top = top + STATUS_HEIGHT + 0.006;
+    let top = if strip { top + STATUS_HEIGHT + 0.006 } else { top };
     let height = LIST_HEAD + names.len() as f32 * LIST_LINE + 0.006;
     unsafe {
         rect(hook, left, top, LIST_WIDTH, height, ink::GLASS);
@@ -8699,27 +9092,20 @@ fn module_dir(module: Module) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod ride_tests {
-    use super::*;
-
-    #[test]
-    fn a_car_on_its_track_keeps_the_packets_speed() {
-        let v = ride_velocity([10.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 0.0, 0.0]);
-        assert_eq!(v, [20.0, 0.0, 0.0]);
-    }
-
-    #[test]
-    fn a_car_behind_its_track_is_pulled_on_and_the_pull_is_capped() {
-        let v = ride_velocity([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [20.0, 0.0, 0.0]);
-        assert_eq!(v[0], 23.0);
-        let v = ride_velocity([0.0, 0.0, 0.0], [7.0, -7.0, 0.0], [0.0, 0.0, 0.0]);
-        assert_eq!(v, [RIDE_PULL_MAX, -RIDE_PULL_MAX, 0.0]);
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_player_list_has_its_key_on_rp_without_the_status_line() {
+        // (RP, the line shown, the list's key held, something over the game) -> (line, list)
+        assert_eq!(hud_parts(true, false, true, false), (false, true));
+        assert_eq!(hud_parts(true, false, false, false), (false, false));
+        assert_eq!(hud_parts(true, true, true, false), (true, true));
+        assert_eq!(hud_parts(true, true, true, true), (false, false));
+        // Elsewhere as before: hidden together.
+        assert_eq!(hud_parts(false, false, true, false), (false, false));
+        assert_eq!(hud_parts(false, true, true, false), (true, true));
+    }
 
     #[test]
     fn memory_is_judged_readable_without_walking_the_region() {
@@ -8895,22 +9281,5 @@ mod tests {
         );
         assert!(!models.ready());
         assert_eq!(models.key(), model::key("player_story000_00"));
-    }
-
-    #[test]
-    fn a_name_tag_keeps_printable_ascii_and_twenty_characters() {
-        assert_eq!(tag_label("  Linko_Arts-1  "), "Linko_Arts-1");
-        assert_eq!(tag_label("Иван\u{0}Pro"), "Pro");
-        assert_eq!(tag_label(&"x".repeat(40)).len(), 20);
-        assert_eq!(tag_label(""), "");
-    }
-
-    #[test]
-    fn a_name_tag_shrinks_and_fades_with_distance_and_dims_for_the_dead() {
-        let (near, a) = tag_look(2.0, true);
-        let (far, b) = tag_look(NAME_RANGE - 1.0, true);
-        assert!(near > far && a == 255 && b < 40);
-        assert!(tag_look(2.0, false).1 < a);
-        assert!(tag_look(NAME_RANGE, true).1 >= 1);
     }
 }
